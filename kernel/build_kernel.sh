@@ -140,6 +140,13 @@ PY
     export PATH="${BIN_DIR}:${PATH}"
 fi
 
+INPUT_PATCH="${SCRIPT_DIR}/../patches/linux-6.1-virtio-input-512.patch"
+if ! git -C "${SRC}" apply --reverse --check "${INPUT_PATCH}" >/dev/null 2>&1; then
+    echo "[qp-kernel] Applying virtio-input-512 patch..."
+    git -C "${SRC}" apply "${INPUT_PATCH}"
+fi
+grep -q 'evts\[512\]' "${SRC}/drivers/virtio/virtio_input.c"
+
 echo "[qp-kernel] Merging gki_defconfig + qemuplay-6.1.fragment..."
 "${SRC}/scripts/kconfig/merge_config.sh" -m -O "${OUT}" \
     "${SRC}/arch/x86/configs/gki_defconfig" \
@@ -168,8 +175,7 @@ required = [
     "# CONFIG_INIT_ON_ALLOC_DEFAULT_ON is not set",
     "# CONFIG_INIT_ON_FREE_DEFAULT_ON is not set",
     "# CONFIG_SHUFFLE_PAGE_ALLOCATOR is not set",
-    "# CONFIG_PAGE_TABLE_ISOLATION is not set",
-    "# CONFIG_RETPOLINE is not set",
+    "# CONFIG_CPU_MITIGATIONS is not set",
     "CONFIG_VIRTIO_PCI=y",
     "CONFIG_VIRTIO_BLK=y",
     "CONFIG_VIRTIO_CONSOLE=y",
@@ -178,16 +184,32 @@ required = [
     "CONFIG_FAILOVER=y",
     "CONFIG_NET_FAILOVER=y",
     "CONFIG_VIRTIO_NET=y",
-    "CONFIG_VIRTIO_BALLOON=y",
+    "# CONFIG_VIRTIO_BALLOON is not set",
     "CONFIG_HW_RANDOM_VIRTIO=y",
     "CONFIG_VIRTIO_INPUT=y",
     "CONFIG_SND_VIRTIO=y",
     "CONFIG_DMABUF_HEAPS_SYSTEM=y",
     "CONFIG_ZSMALLOC=y",
     "CONFIG_ZRAM=y",
+    "CONFIG_ZRAM_DEF_COMP_LZ4=y",
     "CONFIG_TCP_CONG_BBR=y",
     'CONFIG_DEFAULT_TCP_CONG="bbr"',
     "CONFIG_NET_SCH_FQ=y",
+    "CONFIG_NET_SCH_DEFAULT=y",
+    "CONFIG_DEFAULT_FQ=y",
+    "CONFIG_LTO_CLANG_THIN=y",
+    "CONFIG_MCORE2=y",
+    "CONFIG_NR_CPUS=16",
+    "# CONFIG_KFENCE is not set",
+    "# CONFIG_DEBUG_LIST is not set",
+    "# CONFIG_BUG_ON_DATA_CORRUPTION is not set",
+    "# CONFIG_X86_DEBUG_FPU is not set",
+    "CONFIG_INIT_STACK_NONE=y",
+    "# CONFIG_SOFTLOCKUP_DETECTOR is not set",
+    "# CONFIG_DETECT_HUNG_TASK is not set",
+    "CONFIG_READ_ONLY_THP_FOR_FS=y",
+    "CONFIG_CRYPTO_GHASH_CLMUL_NI_INTEL=y",
+    "CONFIG_CRYPTO_SHA1_SSSE3=y",
     "CONFIG_DEBUG_INFO_BTF=y",
     "CONFIG_EROFS_FS=y",
     "CONFIG_OVERLAY_FS=y",

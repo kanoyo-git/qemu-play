@@ -72,10 +72,23 @@ static pfn_get_props2 g_real_get_props2 = NULL;
 static pfn_get_props2 g_real_get_props2_khr = NULL;
 static hw_module_t *g_real_hmi = NULL;
 
+static volatile int g_init_lock = 0;
 static int g_conf_loaded = 0;
 static char g_device_name[256] = "Adreno (TM) 660";
 static uint32_t g_vendor_id = 0x5143;
 static uint32_t g_device_id = 0x06060001;
+
+static void qp_lock_acquire(void) {
+    while (__atomic_exchange_n(&g_init_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+static void qp_lock_release(void) {
+    __atomic_store_n(&g_init_lock, 0, __ATOMIC_RELEASE);
+}
 
 static uint32_t qp_parse_u32(const char *s) {
     uint32_t val = 0;
@@ -111,58 +124,73 @@ static void qp_copy_cstr(char *dst, size_t cap, const char *src) {
     dst[i] = '\0';
 }
 
-static void qp_load_conf(void) {
-    if (g_conf_loaded) {
+static void qp_load_conf_locked(void) {
+    if (__atomic_load_n(&g_conf_loaded, __ATOMIC_RELAXED)) {
         return;
     }
-    g_conf_loaded = 1;
     int fd = open(QP_GPU_CONF_VENDOR, QP_O_RDONLY);
     if (fd < 0) {
         fd = open(QP_GPU_CONF, QP_O_RDONLY);
     }
-    if (fd < 0) {
-        return;
-    }
-    char buf[1024];
-    long n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) {
-        return;
-    }
-    buf[n] = '\0';
-    char *p = buf;
-    while (*p) {
-        char *eol = p;
-        while (*eol && *eol != '\n') ++eol;
-        char saved = *eol;
-        *eol = '\0';
-        if (strncmp(p, "VK_DEVICE_NAME=", 15) == 0 && p[15] != '\0') {
-            qp_copy_cstr(g_device_name, sizeof(g_device_name), p + 15);
-        } else if (strncmp(p, "VK_VENDOR_ID=", 13) == 0 && p[13] != '\0') {
-            uint32_t v = qp_parse_u32(p + 13);
-            if (v != 0) g_vendor_id = v;
-        } else if (strncmp(p, "VK_DEVICE_ID=", 13) == 0 && p[13] != '\0') {
-            uint32_t v = qp_parse_u32(p + 13);
-            if (v != 0) g_device_id = v;
+    if (fd >= 0) {
+        char buf[1024];
+        long n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            char *p = buf;
+            while (*p) {
+                char *eol = p;
+                while (*eol && *eol != '\n') ++eol;
+                char saved = *eol;
+                *eol = '\0';
+                if (strncmp(p, "VK_DEVICE_NAME=", 15) == 0 && p[15] != '\0') {
+                    qp_copy_cstr(g_device_name, sizeof(g_device_name), p + 15);
+                } else if (strncmp(p, "VK_VENDOR_ID=", 13) == 0 && p[13] != '\0') {
+                    uint32_t v = qp_parse_u32(p + 13);
+                    if (v != 0) g_vendor_id = v;
+                } else if (strncmp(p, "VK_DEVICE_ID=", 13) == 0 && p[13] != '\0') {
+                    uint32_t v = qp_parse_u32(p + 13);
+                    if (v != 0) g_device_id = v;
+                }
+                *eol = saved;
+                if (!saved) break;
+                p = eol + 1;
+            }
         }
-        *eol = saved;
-        if (!saved) break;
-        p = eol + 1;
     }
+    __atomic_store_n(&g_conf_loaded, 1, __ATOMIC_RELEASE);
+}
+
+static void qp_load_conf(void) {
+    if (__atomic_load_n(&g_conf_loaded, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    qp_lock_acquire();
+    qp_load_conf_locked();
+    qp_lock_release();
 }
 
 static int qp_ensure_backend(void) {
-    if (g_vk_handle) {
+    if (__atomic_load_n(&g_vk_handle, __ATOMIC_ACQUIRE) != NULL) {
         return 1;
     }
-    qp_load_conf();
-    g_vk_handle = dlopen(QP_VK_BACKEND, QP_RTLD_NOW_LOCAL);
-    if (!g_vk_handle) {
+    qp_lock_acquire();
+    if (__atomic_load_n(&g_vk_handle, __ATOMIC_RELAXED) != NULL) {
+        qp_lock_release();
+        return 1;
+    }
+    qp_load_conf_locked();
+    void *handle = dlopen(QP_VK_BACKEND, QP_RTLD_NOW_LOCAL);
+    if (!handle) {
+        qp_lock_release();
         return 0;
     }
-    g_real_gipa = (pfn_icd_gipa)dlsym(g_vk_handle, "vk_icdGetInstanceProcAddr");
-    g_real_neg = (pfn_icd_neg)dlsym(g_vk_handle, "vk_icdNegotiateLoaderICDInterfaceVersion");
-    g_real_hmi = (hw_module_t *)dlsym(g_vk_handle, "HMI");
+    g_real_gipa = (pfn_icd_gipa)dlsym(handle, "vk_icdGetInstanceProcAddr");
+    g_real_neg = (pfn_icd_neg)dlsym(handle, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    g_real_hmi = (hw_module_t *)dlsym(handle, "HMI");
+    __atomic_store_n(&g_vk_handle, handle, __ATOMIC_RELEASE);
+    qp_lock_release();
     return 1;
 }
 
@@ -298,6 +326,7 @@ static int qp_hal_open(const hw_module_t *module, const char *id, hw_device_t **
     if (rc != 0 || !real_dev) {
         return rc;
     }
+    qp_lock_acquire();
     g_real_dev = (qp_hwvulkan_device_t *)real_dev;
     memcpy(&g_dev_wrapper, g_real_dev, sizeof(g_dev_wrapper));
     g_dev_wrapper.common.close = qp_wrap_dev_close;
@@ -305,6 +334,7 @@ static int qp_hal_open(const hw_module_t *module, const char *id, hw_device_t **
     g_dev_wrapper.CreateInstance = qp_wrap_create_inst;
     g_dev_wrapper.GetInstanceProcAddr = qp_wrap_hal_gipa;
     *device = &g_dev_wrapper.common;
+    qp_lock_release();
     return 0;
 }
 

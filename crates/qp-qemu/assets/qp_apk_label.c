@@ -4,6 +4,8 @@
  *   qp_apk_label <apk> [lang]               — prints app display label
  *   qp_apk_label --icon <base.apk> [splits] — prints launcher icon (PNG/WebP) as base64 lines
  *   qp_apk_label --serial-rx [dev_path]     — forwards QP_CMD:* lines from tty without echo
+ *   qp_apk_label --meminfo-once <target_kb> <src> <dst>
+ *   qp_apk_label --meminfo-loop <target_kb> <src> <dst> <interval_sec>
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -1051,6 +1053,92 @@ static int run_serial_rx_mode(const char *dev_path) {
     return 0;
 }
 
+static char g_mem_in[16384];
+static char g_mem_out[16384];
+
+static int write_meminfo_once(uint64_t target_kb, const char *src_path, const char *dst_path) {
+    int rfd = open(src_path, O_RDONLY);
+    if (rfd < 0) return 1;
+    size_t in_len = 0;
+    while (in_len + 1 < sizeof(g_mem_in)) {
+        ssize_t r = read(rfd, g_mem_in + in_len, (sizeof(g_mem_in) - 1) - in_len);
+        if (r <= 0) break;
+        in_len += (size_t)r;
+    }
+    close(rfd);
+    if (in_len == 0) return 1;
+    g_mem_in[in_len] = '\0';
+
+    uint64_t real_total = 0;
+    uint64_t real_avail = 0;
+    const char *p = g_mem_in;
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n') ++eol;
+        if (strncmp(p, "MemTotal:", 9) == 0) {
+            real_total = strtoull(p + 9, NULL, 10);
+        } else if (strncmp(p, "MemAvailable:", 13) == 0) {
+            real_avail = strtoull(p + 13, NULL, 10);
+        }
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    if (real_total == 0) return 1;
+
+    uint64_t avail = real_avail;
+    if (target_kb > real_total && real_avail > 0) {
+        uint64_t delta = target_kb - real_total;
+        uint64_t ramp = (real_avail >= 786432ULL) ? 786432ULL : real_avail;
+        uint64_t scaled = (delta * ramp) / 786432ULL;
+        avail = real_avail + scaled;
+        uint64_t used = (real_total > real_avail) ? (real_total - real_avail) : 0;
+        uint64_t cap = (target_kb > used) ? (target_kb - used) : real_avail;
+        if (avail > cap) avail = cap;
+    }
+
+    size_t out_len = 0;
+    p = g_mem_in;
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n') ++eol;
+        size_t line_len = (size_t)(eol - p);
+        size_t rem = (sizeof(g_mem_out) - 1) - out_len;
+        if (strncmp(p, "MemTotal:", 9) == 0) {
+            int n = snprintf(g_mem_out + out_len, rem, "%-16s%8llu kB\n",
+                             "MemTotal:", (unsigned long long)target_kb);
+            if (n > 0 && (size_t)n < rem) out_len += (size_t)n;
+        } else if (strncmp(p, "MemAvailable:", 13) == 0) {
+            int n = snprintf(g_mem_out + out_len, rem, "%-16s%8llu kB\n",
+                             "MemAvailable:", (unsigned long long)avail);
+            if (n > 0 && (size_t)n < rem) out_len += (size_t)n;
+        } else {
+            size_t need = line_len + ((*eol == '\n') ? 1u : 0u);
+            if (need <= rem) {
+                memcpy(g_mem_out + out_len, p, line_len);
+                out_len += line_len;
+                if (*eol == '\n') g_mem_out[out_len++] = '\n';
+            }
+        }
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    if (out_len == 0) return 1;
+
+    /* Overwrite in-place via pwrite before ftruncate so readers never observe a 0-byte file. */
+    int wfd = open(dst_path, O_WRONLY | O_CREAT, 0644);
+    if (wfd < 0) return 1;
+    size_t off = 0;
+    while (off < out_len) {
+        ssize_t w = pwrite(wfd, g_mem_out + off, out_len - off, (off_t)off);
+        if (w <= 0) {
+            close(wfd);
+            return 1;
+        }
+        off += (size_t)w;
+    }
+    (void)ftruncate(wfd, (off_t)out_len);
+    close(wfd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     if (strcmp(argv[1], "--icon") == 0) {
@@ -1059,6 +1147,20 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "--serial-rx") == 0) {
         const char *dev = (argc >= 3 && argv[2][0]) ? argv[2] : "/dev/ttyS0";
         return run_serial_rx_mode(dev);
+    }
+    if (strcmp(argv[1], "--meminfo-once") == 0 && argc >= 5) {
+        uint64_t target_kb = strtoull(argv[2], NULL, 10);
+        if (target_kb == 0) return 1;
+        return write_meminfo_once(target_kb, argv[3], argv[4]);
+    }
+    if (strcmp(argv[1], "--meminfo-loop") == 0 && argc >= 6) {
+        uint64_t target_kb = strtoull(argv[2], NULL, 10);
+        unsigned int interval = (unsigned int)strtoul(argv[5], NULL, 10);
+        if (target_kb == 0 || interval == 0) return 1;
+        for (;;) {
+            (void)write_meminfo_once(target_kb, argv[3], argv[4]);
+            sleep(interval);
+        }
     }
     const char *apk_path = argv[1];
     const char *lang_pref = (argc >= 3 && argv[2][0]) ? argv[2] : NULL;

@@ -162,8 +162,8 @@ pub fn resolve_custom_qemu_lib_dir(paths: &AppPaths) -> Option<PathBuf> {
 }
 
 /// Schema revision embedded inside repacked `initrd-gki61.img` archives so older images rebuild.
-pub const INITRD_SCHEMA_VERSION: u32 = 27;
-pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v27";
+pub const INITRD_SCHEMA_VERSION: u32 = 28;
+pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v28";
 
 const INIT_PATCH_MARKER_V1: &str = "# QemuPlay GKI initrd hook";
 const INIT_PATCH_MARKER: &str = "# QemuPlay GKI initrd hook v27";
@@ -209,10 +209,13 @@ if [ -r "$REAL_MEM" ] && ! grep -q " /proc/meminfo " /proc/mounts 2>/dev/null; t
         }
         $1 == "MemAvailable:" {
             avail = $2 + 0
-            if (real_avail >= 786432 && target > real_total) {
+            if (target > real_total && real_avail > 0) {
                 delta = target - real_total
-                avail = real_avail + delta
-                cap = target - (real_total - real_avail)
+                ramp = (real_avail >= 786432) ? 786432 : real_avail
+                scaled = int((delta * ramp) / 786432)
+                avail = real_avail + scaled
+                used = (real_total > real_avail) ? (real_total - real_avail) : 0
+                cap = (target > used) ? (target - used) : real_avail
                 if (avail > cap) avail = cap
             }
             printf "%-16s%8d kB\n", "MemAvailable:", avail
@@ -448,7 +451,8 @@ settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
 settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
 settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
-settings put global cached_apps_freezer disabled >/dev/null 2>&1 || true
+settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true
+settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1 || true
 dumpsys deviceidle disable >/dev/null 2>&1 || true
 cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
 setprop persist.sys.timezone "$TIMEZONE" >/dev/null 2>&1 || true
@@ -498,26 +502,50 @@ pm uninstall --user 0 me.weishu.kernelsu >/dev/null 2>&1 || true
 
 echo fq > /proc/sys/net/core/default_qdisc 2>/dev/null || true
 echo bbr > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
-echo 1 > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null || true
-echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
+echo 20 > /proc/sys/vm/swappiness 2>/dev/null || true
 echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-echo 1000000 > /proc/sys/kernel/sched_min_granularity_ns 2>/dev/null || true
-echo 1000000 > /proc/sys/kernel/sched_wakeup_granularity_ns 2>/dev/null || true
-echo 0 > /proc/sys/kernel/sched_autogroup_enabled 2>/dev/null || true
-if [ -d /sys/kernel/debug/sched ]; then
-    echo 1000000 > /sys/kernel/debug/sched/min_granularity_ns 2>/dev/null || true
-    echo 1000000 > /sys/kernel/debug/sched/wakeup_granularity_ns 2>/dev/null || true
-    echo 4000000 > /sys/kernel/debug/sched/latency_ns 2>/dev/null || true
+if [ -b /dev/block/zram0 ] && ! grep -q '/dev/block/zram0' /proc/swaps 2>/dev/null; then
+    _z_real_kb=$(awk '/^MemTotal:/{print $2; exit}' /dev/.qp_realproc/meminfo 2>/dev/null)
+    [ -n "$_z_real_kb" ] || _z_real_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    case "$_z_real_kb" in ''|*[!0-9]*) _z_real_kb=0 ;; esac
+    if [ "$_z_real_kb" -gt 0 ]; then
+        _z_kb=$((_z_real_kb / 4))
+        [ "$_z_kb" -lt 524288 ] && _z_kb=524288
+        [ "$_z_kb" -gt 2097152 ] && _z_kb=2097152
+        _z_bytes=$((_z_kb * 1024))
+        echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        if echo "$_z_bytes" > /sys/block/zram0/disksize 2>/dev/null; then
+            mkswap /dev/block/zram0 >/dev/null 2>&1 || true
+            swapon /dev/block/zram0 -p 100 >/dev/null 2>&1 || true
+        fi
+    fi
 fi
-mkdir -p /data/cache/mesa_shader_cache 2>/dev/null || true
-chmod 0777 /data/cache/mesa_shader_cache 2>/dev/null || true
+if [ -w /dev/cpuctl/top-app/cpu.uclamp.min ]; then
+    echo 20 > /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null || true
+fi
+if [ -w /dev/cpuctl/top-app/cpu.shares ]; then
+    echo 2048 > /dev/cpuctl/top-app/cpu.shares 2>/dev/null || true
+fi
+if [ -w /dev/cpuctl/background/cpu.uclamp.max ]; then
+    echo 30 > /dev/cpuctl/background/cpu.uclamp.max 2>/dev/null || true
+fi
+if [ -w /dev/cpuctl/background/cpu.shares ]; then
+    echo 128 > /dev/cpuctl/background/cpu.shares 2>/dev/null || true
+fi
+if [ -w /dev/cpuset/background/cpus ]; then
+    _ncpu=$(nproc 2>/dev/null || echo 4)
+    case "$_ncpu" in ''|*[!0-9]*) _ncpu=4 ;; esac
+    if [ "$_ncpu" -ge 4 ]; then
+        echo 0-1 > /dev/cpuset/background/cpus 2>/dev/null || true
+    fi
+fi
 for _q in /sys/block/vd*/queue; do
     [ -d "$_q" ] || continue
     echo none > "$_q/scheduler" 2>/dev/null || true
     echo 2 > "$_q/rq_affinity" 2>/dev/null || true
     echo 0 > "$_q/add_random" 2>/dev/null || true
     echo 0 > "$_q/iostats" 2>/dev/null || true
-    echo 64 > "$_q/read_ahead_kb" 2>/dev/null || true
+    echo 128 > "$_q/read_ahead_kb" 2>/dev/null || true
 done
 
 if [ ! -f /data/local/tmp/.qp_notif_defaults_v1 ]; then
@@ -615,8 +643,8 @@ QP_LOCALE=$(getprop persist.sys.locale 2>/dev/null)
 [ -n "$QP_LOCALE" ] || QP_LOCALE=$(getprop ro.product.locale 2>/dev/null)
 QP_LANG=$(printf '%s' "$QP_LOCALE" | cut -c1-2 | tr 'A-Z' 'a-z')
 LABEL_CACHE="/dev/.qp_app_labels"
-ICON_SENT="/dev/.qp_app_icons_sent"
-touch "$LABEL_CACHE" "$ICON_SENT" 2>/dev/null || true
+ICON_SENT_SET="|"
+touch "$LABEL_CACHE" 2>/dev/null || true
 
 is_protected_pkg() {
     case "$1" in
@@ -637,12 +665,13 @@ emit_app_icon() {
             ;;
     esac
     [ -x /data/local/tmp/qp_apk_label ] || return 0
-    if grep -Fxq "$_pkg" "$ICON_SENT" 2>/dev/null; then
-        return 0
-    fi
-    _apks=$(pm path "$_pkg" 2>/dev/null | sed -n 's/^package://p' | tr -d '\r')
-    [ -n "$_apks" ] || return 0
+    case "$ICON_SENT_SET" in
+        *"|${_pkg}|"*) return 0 ;;
+    esac
+    ICON_SENT_SET="${ICON_SENT_SET}${_pkg}|"
     (
+        _apks=$(pm path "$_pkg" 2>/dev/null | sed -n 's/^package://p' | tr -d '\r')
+        [ -n "$_apks" ] || exit 0
         IFS='
 '
         set -f
@@ -663,8 +692,7 @@ emit_app_icon() {
                 printf 'QP_APP_ICON_END=%s\n' "$_pkg" > /dev/ttyS0 2>/dev/null || true
             fi
         }
-    )
-    printf '%s\n' "$_pkg" >> "$ICON_SENT" 2>/dev/null || true
+    ) &
 }
 
 is_ignored_pkg() {
@@ -685,10 +713,13 @@ resolve_label() {
             return 0
             ;;
     esac
-    _cached=$(awk -F'|' -v p="$_pkg" '$1==p{print $2; exit}' "$LABEL_CACHE" 2>/dev/null)
-    if [ -n "$_cached" ]; then
-        printf '%s' "$_cached"
-        return 0
+    if [ -r "$LABEL_CACHE" ]; then
+        while IFS='|' read -r _cp _cl; do
+            if [ "$_cp" = "$_pkg" ] && [ -n "$_cl" ]; then
+                printf '%s' "$_cl"
+                return 0
+            fi
+        done < "$LABEL_CACHE"
     fi
     if [ -x /data/local/tmp/qp_apk_label ]; then
         _apk=$(pm path "$_pkg" 2>/dev/null | sed -n 's/^package://p' | head -n 1 | tr -d '\r')
@@ -743,11 +774,15 @@ case "$comp" in
         ;;
 esac
 
-# Lightweight background loop: IME check every 2s (no WMS lock) and meminfo mask refresh every 30s.
+# Persistent atomic-in-place /proc/meminfo mask refresh (zero fork/exec churn).
+if [ -n "$RAM_KB" ] && [ -x /data/local/tmp/qp_apk_label ] && [ -r /dev/.qp_realproc/meminfo ] && [ -f /dev/.qp_mask/meminfo ]; then
+    /data/local/tmp/qp_apk_label --meminfo-loop "$RAM_KB" /dev/.qp_realproc/meminfo /dev/.qp_mask/meminfo 30 >/dev/null 2>&1 &
+fi
+
+# Lightweight background loop: IME check every 2s (no WMS lock).
 (
-    mem_tick=0
     while true; do
-        ime_line=$(dumpsys input_method 2>/dev/null | awk '/mInputShown=/{if(!f){print; f=1}}')
+        ime_line=$(dumpsys input_method 2>/dev/null | grep -m1 'mInputShown=')
         ime_val=""
         case "$ime_line" in
             *mInputShown=true*) ime_val="1" ;;
@@ -756,41 +791,6 @@ esac
         if [ -n "$ime_val" ] && [ "$ime_val" != "$last_ime" ]; then
             last_ime="$ime_val"
             printf 'QP_IME=%s\n' "$ime_val" > /dev/ttyS0 2>/dev/null || true
-        fi
-
-        mem_tick=$((mem_tick + 1))
-        if [ "$mem_tick" -ge 15 ]; then
-            mem_tick=0
-            if [ -n "$RAM_KB" ] && [ -r /dev/.qp_realproc/meminfo ] && [ -f /dev/.qp_mask/meminfo ]; then
-                awk -v target="$RAM_KB" '
-                    NR == FNR {
-                        if ($1 == "MemTotal:") real_total = $2 + 0
-                        if ($1 == "MemAvailable:") real_avail = $2 + 0
-                        next
-                    }
-                    $1 == "MemTotal:" {
-                        printf "%-16s%8d kB\n", "MemTotal:", target
-                        next
-                    }
-                    $1 == "MemAvailable:" {
-                        avail = $2 + 0
-                        if (real_avail >= 786432 && target > real_total) {
-                            delta = target - real_total
-                            avail = real_avail + delta
-                            cap = target - (real_total - real_avail)
-                            if (avail > cap) avail = cap
-                        }
-                        printf "%-16s%8d kB\n", "MemAvailable:", avail
-                        next
-                    }
-                    { print }
-                ' /dev/.qp_realproc/meminfo /dev/.qp_realproc/meminfo > /dev/.qp_mask/.meminfo.tmp 2>/dev/null || true
-                if [ -s /dev/.qp_mask/.meminfo.tmp ]; then
-                    # Write in-place so the /proc/meminfo bind-mount keeps pointing to the same inode.
-                    cat /dev/.qp_mask/.meminfo.tmp > /dev/.qp_mask/meminfo 2>/dev/null || true
-                    rm -f /dev/.qp_mask/.meminfo.tmp 2>/dev/null || true
-                fi
-            fi
         fi
         sleep 2
     done
@@ -1001,7 +1001,18 @@ pub fn generate_profile_apply_script() -> String {
     s.push_str("case \"$QP_DEX2OAT_THREADS\" in ''|*[!0-9]*) QP_DEX2OAT_THREADS=4 ;; esac\n");
     s.push_str("QP_DEX2OAT_THREADS=$((QP_DEX2OAT_THREADS - 1))\n");
     s.push_str("[ \"$QP_DEX2OAT_THREADS\" -lt 2 ] && QP_DEX2OAT_THREADS=2\n");
-    s.push_str("[ \"$QP_DEX2OAT_THREADS\" -gt 6 ] && QP_DEX2OAT_THREADS=6\n\n");
+    s.push_str("[ \"$QP_DEX2OAT_THREADS\" -gt 6 ] && QP_DEX2OAT_THREADS=6\n");
+    s.push_str("QP_REAL_RAM_KB=$(busybox awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)\n");
+    s.push_str("case \"$QP_REAL_RAM_KB\" in ''|*[!0-9]*) QP_REAL_RAM_KB=0 ;; esac\n");
+    // Cap heapsize at 512m: ART's low-4GB RegionSpace mmaps 2 * heapsize (1024 MB);
+    // 768m (1536 MB) fails anonymous mmap with ENOMEM in zygote64 on x86_64.
+    s.push_str("if [ \"$QP_REAL_RAM_KB\" -ge 3670016 ]; then\n");
+    s.push_str("    QP_HEAP_GROWTH=\"384m\"\n");
+    s.push_str("    QP_HEAP_SIZE=\"512m\"\n");
+    s.push_str("else\n");
+    s.push_str("    QP_HEAP_GROWTH=\"256m\"\n");
+    s.push_str("    QP_HEAP_SIZE=\"512m\"\n");
+    s.push_str("fi\n\n");
 
     s.push_str("cat <<QP_PROP_EOF > /tmp/device.prop\n");
     for prefix in [
@@ -1114,10 +1125,19 @@ pub fn generate_profile_apply_script() -> String {
     s.push_str("debug.sf.predict_hwc_composition_strategy=0\n");
     s.push_str("ro.input.resampling=0\n");
     s.push_str("persist.sys.sf.native_mode=1\n");
-    s.push_str("dalvik.vm.heapgrowthlimit=256m\n");
-    s.push_str("dalvik.vm.heapsize=512m\n");
+    s.push_str("ro.sf.disable_blurs=1\n");
+    s.push_str("ro.surface_flinger.enable_frame_rate_override=false\n");
+    s.push_str("dalvik.vm.usejitprofiles=true\n");
+    s.push_str("dalvik.vm.heapgrowthlimit=$QP_HEAP_GROWTH\n");
+    s.push_str("dalvik.vm.heapsize=$QP_HEAP_SIZE\n");
+    s.push_str("dalvik.vm.heapminfree=8m\n");
+    s.push_str("dalvik.vm.heapmaxfree=32m\n");
     s.push_str("dalvik.vm.heaptargetutilization=0.75\n");
+    s.push_str("dalvik.vm.image-dex2oat-filter=speed\n");
+    s.push_str("dalvik.vm.dex2oat64.enabled=true\n");
     s.push_str("dalvik.vm.dex2oat-threads=$QP_DEX2OAT_THREADS\n");
+    s.push_str("pm.dexopt.install=speed-profile\n");
+    s.push_str("pm.dexopt.bg-dexopt=speed-profile\n");
     s.push_str("QP_PROP_EOF\n\n");
 
     s.push_str("cat <<QP_GPU_EOF > /tmp/qp_gpu_profile.conf\n");
@@ -1212,6 +1232,7 @@ done
 \t\t\tbusybox sed -i \\\n\
 \t\t\t\t-e 's|^\\(ro\\.dalvik\\.vm\\.native\\.bridge\\)=.*|\\1=libqp_bridge.so|' \\\n\
 \t\t\t\t-e 's|^\\(ro\\.dalvik\\.vm\\.isa\\.arm\\)=.*|\\1=x86|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.dalvik\\.vm\\.isa\\.arm64\\)=.*|\\1=x86_64|' \\\n\
 \t\t\t\t-e 's|^\\(ro\\.vendor\\.enable\\.native\\.bridge\\.exec\\)=.*|\\1=0|' \\\n\
 \t\t\t\t-e 's|^\\(ro\\.vendor\\.enable\\.native\\.bridge\\.exec64\\)=.*|\\1=0|' \\\n\
 \t\t\t\t-e 's|^\\(ro\\.enable\\.native\\.bridge\\.exec\\)=.*|\\1=0|' \\\n\
@@ -1254,13 +1275,14 @@ if [ -f system/build.prop ] && ! grep -q " /android/system/build.prop " /proc/mo
 		-e "s|^\(ro\.bliss\.fingerprint\)=.*|\1=$P_FP|" \
 		-e "s|^\(ro\.bliss\.build\)=.*|\1=$P_DISPLAY_ID|" \
 		-e "s|^\(ro\.hardware\.vulkan\)=.*|\1=$VK_HAL|" \
-		-e "s|^\(dalvik\.vm\.heapgrowthlimit\)=.*|\1=256m|" \
-		-e "s|^\(dalvik\.vm\.heapsize\)=.*|\1=512m|" \
+		-e "s|^\(dalvik\.vm\.heapgrowthlimit\)=.*|\1=$QP_HEAP_GROWTH|" \
+		-e "s|^\(dalvik\.vm\.heapsize\)=.*|\1=$QP_HEAP_SIZE|" \
 		system/build.prop > "$tmpnb"
 	if grep -q "QP_BRIDGE=teto" /proc/cmdline && [ -s "$tmpnb" ]; then
 		busybox sed -i \
 			-e 's|^ro\.dalvik\.vm\.native\.bridge=.*|ro.dalvik.vm.native.bridge=libqp_bridge.so|' \
 			-e 's|^ro\.dalvik\.vm\.isa\.arm=.*|ro.dalvik.vm.isa.arm=x86|' \
+			-e 's|^ro\.dalvik\.vm\.isa\.arm64=.*|ro.dalvik.vm.isa.arm64=x86_64|' \
 			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec=.*|ro.vendor.enable.native.bridge.exec=0|' \
 			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec64=.*|ro.vendor.enable.native.bridge.exec64=0|' \
 			-e 's|^ro\.enable\.native\.bridge\.exec=.*|ro.enable.native.bridge.exec=0|' \
@@ -1286,8 +1308,8 @@ if [ -f system/vendor/build.prop ] && ! grep -q " /android/system/vendor/build.p
 		-e "s|^\(ro\.vendor\.build\.security_patch\)=.*|\1=$P_PATCH|" \
 		-e "s|^\(ro\.product\.board\)=.*|\1=$P_BOARD|" \
 		-e "s|^\(ro\.hardware\.vulkan\)=.*|\1=$VK_HAL|" \
-		-e "s|^\(dalvik\.vm\.heapgrowthlimit\)=.*|\1=256m|" \
-		-e "s|^\(dalvik\.vm\.heapsize\)=.*|\1=512m|" \
+		-e "s|^\(dalvik\.vm\.heapgrowthlimit\)=.*|\1=$QP_HEAP_GROWTH|" \
+		-e "s|^\(dalvik\.vm\.heapsize\)=.*|\1=$QP_HEAP_SIZE|" \
 		-e "/[Qq][Ee][Mm][Uu]/d" \
 		-e "/[Vv][Ii][Rr][Tt][Ii][Oo]/d" \
 		system/vendor/build.prop > "$tmpvb"
@@ -1295,6 +1317,7 @@ if [ -f system/vendor/build.prop ] && ! grep -q " /android/system/vendor/build.p
 		busybox sed -i \
 			-e 's|^ro\.dalvik\.vm\.native\.bridge=.*|ro.dalvik.vm.native.bridge=libqp_bridge.so|' \
 			-e 's|^ro\.dalvik\.vm\.isa\.arm=.*|ro.dalvik.vm.isa.arm=x86|' \
+			-e 's|^ro\.dalvik\.vm\.isa\.arm64=.*|ro.dalvik.vm.isa.arm64=x86_64|' \
 			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec=.*|ro.vendor.enable.native.bridge.exec=0|' \
 			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec64=.*|ro.vendor.enable.native.bridge.exec64=0|' \
 			-e 's|^ro\.enable\.native\.bridge\.exec=.*|ro.enable.native.bridge.exec=0|' \
@@ -1913,7 +1936,7 @@ fi
 \techo \"ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi\" >> /tmp/device.prop\n\
 \techo \"ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi\" >> /tmp/device.prop\n\
 \techo \"ro.product.cpu.abilist64=x86_64,arm64-v8a\" >> /tmp/device.prop\n\
-\techo \"ro.berberis.flags=android-mmap-noreserve\" >> /tmp/device.prop\n\
+\techo \"ro.berberis.flags=android-mmap-noreserve,disable-ir-check\" >> /tmp/device.prop\n\
 \techo \"log.tag.berberis=W\" >> /tmp/device.prop\n\
 \techo \"persist.log.tag.berberis=W\" >> /tmp/device.prop\n\
 fi\n\
@@ -1925,34 +1948,6 @@ fi\n\
 busybox chmod 0644 /tmp/device.prop\n\
 if [ -f system/vendor/etc/device.prop ] && ! grep -q \" /android/system/vendor/etc/device.prop \" /proc/mounts; then\n\
 \tmount --bind /tmp/device.prop system/vendor/etc/device.prop\n\
-fi\n",
-    );
-
-    // Only rewrite native-bridge/ABI keys in system/build.prop and system/vendor/build.prop;
-    // altering ro.product.vendor.* in system/vendor/build.prop crash-loops surfaceflinger.
-    prop_block.push_str(
-        "if grep -q \"QP_BRIDGE=teto\" /proc/cmdline; then\n\
-\tfor nb_bp in system/build.prop system/vendor/build.prop; do\n\
-\t\tif [ -f \"$nb_bp\" ] && ! grep -q \" /android/$nb_bp \" /proc/mounts; then\n\
-\t\t\ttmpnb=\"/tmp/nb_$(echo \"$nb_bp\" | busybox tr / _)\"\n\
-\t\t\tbusybox sed \\\n\
-\t\t\t\t-e 's|^ro\\.dalvik\\.vm\\.native\\.bridge=.*|ro.dalvik.vm.native.bridge=libqp_bridge.so|' \\\n\
-\t\t\t\t-e 's|^ro\\.dalvik\\.vm\\.isa\\.arm=.*|ro.dalvik.vm.isa.arm=x86|' \\\n\
-\t\t\t\t-e 's|^ro\\.vendor\\.enable\\.native\\.bridge\\.exec=.*|ro.vendor.enable.native.bridge.exec=0|' \\\n\
-\t\t\t\t-e 's|^ro\\.vendor\\.enable\\.native\\.bridge\\.exec64=.*|ro.vendor.enable.native.bridge.exec64=0|' \\\n\
-\t\t\t\t-e 's|^ro\\.enable\\.native\\.bridge\\.exec=.*|ro.enable.native.bridge.exec=0|' \\\n\
-\t\t\t\t-e 's|^ro\\.enable\\.native\\.bridge\\.exec64=.*|ro.enable.native.bridge.exec64=0|' \\\n\
-\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist\\)=.*|\\1=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi|' \\\n\
-\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist32\\)=.*|\\1=x86,armeabi-v7a,armeabi|' \\\n\
-\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist64\\)=.*|\\1=x86_64,arm64-v8a|' \\\n\
-\t\t\t\t\"$nb_bp\" > \"$tmpnb\"\n\
-\t\t\tif [ -s \"$tmpnb\" ]; then\n\
-\t\t\t\tbusybox chmod 0644 \"$tmpnb\"\n\
-\t\t\t\tmount --bind \"$tmpnb\" \"$nb_bp\"\n\
-\t\t\t\techo \"[gki61] switched native bridge in $nb_bp to libqp_bridge.so\"\n\
-\t\t\tfi\n\
-\t\tfi\n\
-\tdone\n\
 fi\n",
     );
 
@@ -2017,6 +2012,7 @@ service qp_poweroff /system/bin/sh /data/local/tmp/qp_poweroff.sh
 
 on init
     export MESA_NO_ERROR 1
+    export MESA_SHADER_CACHE_MAX_SIZE 1G
 
 on post-fs-data
     exec_start qp_proc_spoof
@@ -2082,23 +2078,23 @@ if mountpoint -q /android/data; then
 	mkdir -p /android/data/local/tmp
 	if [ -f /gki-mods/qp_proc_spoof.sh ]; then
 		cp -f /gki-mods/qp_proc_spoof.sh /android/data/local/tmp/qp_proc_spoof.sh
-		busybox chmod 755 /android/data/local/tmp/qp_proc_spoof.sh
+		busybox chmod 0700 /android/data/local/tmp/qp_proc_spoof.sh
 	fi
 	if [ -f /gki-mods/qp_post_boot.sh ]; then
 		cp -f /gki-mods/qp_post_boot.sh /android/data/local/tmp/qp_post_boot.sh
-		busybox chmod 755 /android/data/local/tmp/qp_post_boot.sh
+		busybox chmod 0700 /android/data/local/tmp/qp_post_boot.sh
 	fi
 	if [ -f /gki-mods/qp_fg_watch.sh ]; then
 		cp -f /gki-mods/qp_fg_watch.sh /android/data/local/tmp/qp_fg_watch.sh
-		busybox chmod 755 /android/data/local/tmp/qp_fg_watch.sh
+		busybox chmod 0700 /android/data/local/tmp/qp_fg_watch.sh
 	fi
 	if [ -f /gki-mods/qp_apk_label ]; then
 		cp -f /gki-mods/qp_apk_label /android/data/local/tmp/qp_apk_label
-		busybox chmod 755 /android/data/local/tmp/qp_apk_label
+		busybox chmod 0700 /android/data/local/tmp/qp_apk_label
 	fi
 	if [ -f /gki-mods/qp_poweroff.sh ]; then
 		cp -f /gki-mods/qp_poweroff.sh /android/data/local/tmp/qp_poweroff.sh
-		busybox chmod 755 /android/data/local/tmp/qp_poweroff.sh
+		busybox chmod 0700 /android/data/local/tmp/qp_poweroff.sh
 	fi
 	_qp_vid_w=""
 	_qp_vid_h=""
@@ -3600,7 +3596,9 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(once.contains("if [ ! -d /sys/bus/virtio/drivers/virtio_blk ]; then"));
         assert!(once.contains("insmod /gki-mods/virtio_snd.ko"));
         assert!(QP_POST_BOOT_SCRIPT.contains("tcp_congestion_control"));
-        assert!(QP_POST_BOOT_SCRIPT.contains("sched_min_granularity_ns"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("cached_apps_freezer enabled"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/dev/block/zram0"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("cpu.uclamp.min"));
         assert!(QP_POST_BOOT_SCRIPT.contains("/sys/block/vd*/queue"));
         assert!(once.contains("mount -t erofs -o ro /dev/vdb /sfs"));
 
@@ -3649,7 +3647,7 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(once.contains("ro.dalvik.vm.isa.arm=x86"));
         assert!(once.contains("ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi"));
         assert!(once.contains("ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi"));
-        assert!(once.contains("ro.berberis.flags=android-mmap-noreserve"));
+        assert!(once.contains("ro.berberis.flags=android-mmap-noreserve,disable-ir-check"));
         assert!(once.contains("log.tag.berberis=W"));
         assert!(once.contains("persist.log.tag.berberis=W"));
         assert!(once.contains("log.tag.android.hardware.thermal@2.0-service.intel=S"));
@@ -3706,7 +3704,8 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(QP_FG_WATCH_SCRIPT.contains("--serial-rx /dev/ttyS0"));
         assert!(QP_FG_WATCH_SCRIPT.contains("QP_CMD:STOP:"));
         assert!(QP_FG_WATCH_SCRIPT.contains("QP_IME="));
-        assert!(QP_FG_WATCH_SCRIPT.contains("/dev/.qp_mask/.meminfo.tmp"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("--meminfo-loop"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("ICON_SENT_SET"));
         assert!(QP_FG_WATCH_SCRIPT.contains("qp_apk_label"));
         assert!(QP_FG_WATCH_SCRIPT.contains("FallbackHome"));
         assert!(QP_POST_BOOT_SCRIPT.contains("VID_W_ALIGNED"));
@@ -3734,14 +3733,9 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(once.contains("    setprop persist.sys.usb.config none"));
         assert!(once.contains("    class late_start"));
         assert!(once.contains("    write /dev/ttyS0 \"QP_BOOT_COMPLETED sys.boot_completed=1\\n\""));
-        let nb_section = once
-            .split("for nb_bp in system/build.prop system/vendor/build.prop; do")
-            .nth(1)
-            .expect("nb_bp section");
-        let nb_end = nb_section.find("done\n").expect("nb_bp end");
-        assert!(!nb_section[..nb_end].contains("ro\\.product\\.[a-z0-9_.]*brand"));
-        assert!(!nb_section[..nb_end].contains("ro\\.product\\.[a-z0-9_.]*manufacturer"));
-        assert!(!nb_section[..nb_end].contains("ro\\.product\\.[a-z0-9_.]*model"));
+        assert!(!once.contains("for nb_bp in system/build.prop system/vendor/build.prop; do"));
+        assert!(once.contains("busybox chmod 0700 /android/data/local/tmp/qp_apk_label"));
+        assert!(once.contains("export MESA_SHADER_CACHE_MAX_SIZE 1G"));
 
         let twice = patch_bliss16_init_script(&once, &patch).expect("patch idempotent");
         assert_eq!(once, twice);
@@ -3903,7 +3897,12 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(profile_script.contains("debug.sf.auto_latch_unsignaled=true"));
         assert!(profile_script.contains("debug.sf.predict_hwc_composition_strategy=0"));
         assert!(profile_script.contains("ro.input.resampling=0"));
-        assert!(profile_script.contains("dalvik.vm.heapsize=512m"));
+        assert!(profile_script.contains("dalvik.vm.heapsize=$QP_HEAP_SIZE"));
+        assert!(profile_script.contains("QP_HEAP_SIZE=\"512m\""));
+        assert!(profile_script.contains("QP_HEAP_GROWTH=\"384m\""));
+        assert!(profile_script.contains("ro.sf.disable_blurs=1"));
+        assert!(profile_script.contains("pm.dexopt.install=speed-profile"));
+        assert!(profile_script.contains("ro.dalvik.vm.isa.arm64"));
         assert!(profile_script.contains("ro.csc.country_code=$P_REGION"));
         assert!(profile_script.contains("RAM_KB=$P_RAM_KB"));
         assert!(profile_script.contains("CPU_CORES=$P_CPU_CORES"));
@@ -4448,5 +4447,56 @@ namespace.sphal.asan.search.paths += /system/${LIB}/arm
 ";
         assert_eq!(first, expected);
         assert_eq!(run_once(), expected);
+    }
+
+    #[test]
+    fn qp_apk_label_meminfo_once_smooths_ramp_and_writes_in_place() {
+        let tmp = tempdir().expect("tempdir");
+        let bin = tmp.path().join("qp_apk_label");
+        compile_qp_apk_label(&bin).expect("compile qp_apk_label");
+
+        let src_hi = tmp.path().join("mem_hi");
+        let dst_hi = tmp.path().join("dst_hi");
+        fs::write(
+            &src_hi,
+            "MemTotal:        4194304 kB\nMemFree:          500000 kB\nMemAvailable:    1048576 kB\nBuffers:           12345 kB\n",
+        )
+        .expect("write hi");
+        let st = Command::new(&bin)
+            .args([
+                "--meminfo-once",
+                "8388608",
+                src_hi.to_str().unwrap(),
+                dst_hi.to_str().unwrap(),
+            ])
+            .status()
+            .expect("run meminfo-once hi");
+        assert!(st.success());
+        let out_hi = fs::read_to_string(&dst_hi).expect("read dst_hi");
+        assert!(out_hi.contains("MemTotal:        8388608 kB\n"), "got: {out_hi}");
+        // real_avail=1048576 >= 786432, delta=4194304 => avail = 1048576 + 4194304 = 5242880
+        assert!(out_hi.contains("MemAvailable:    5242880 kB\n"), "got: {out_hi}");
+        assert!(out_hi.contains("Buffers:           12345 kB\n"), "got: {out_hi}");
+
+        let src_lo = tmp.path().join("mem_lo");
+        fs::write(
+            &src_lo,
+            "MemTotal:        4194304 kB\nMemAvailable:     393216 kB\n",
+        )
+        .expect("write lo");
+        let st_lo = Command::new(&bin)
+            .args([
+                "--meminfo-once",
+                "8388608",
+                src_lo.to_str().unwrap(),
+                dst_hi.to_str().unwrap(),
+            ])
+            .status()
+            .expect("run meminfo-once lo");
+        assert!(st_lo.success());
+        let out_lo = fs::read_to_string(&dst_hi).expect("read dst_lo");
+        // real_avail=393216 (half of 786432), delta=4194304 => avail = 393216 + 2097152 = 2490368
+        assert!(out_lo.contains("MemAvailable:    2490368 kB\n"), "got: {out_lo}");
+        assert!(!out_lo.contains("Buffers:"), "ftruncate must trim shorter rewrite");
     }
 }

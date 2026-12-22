@@ -12,6 +12,7 @@ extern int strcmp(const char *a, const char *b);
 extern int strncmp(const char *a, const char *b, size_t n);
 extern char *strchr(const char *s, int c);
 extern void *dlopen(const char *filename, int flags);
+extern int dlclose(void *handle);
 extern void *dlsym(void *handle, const char *symbol);
 extern int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 
@@ -342,6 +343,7 @@ static bool qp_try_load_backend(const char *path,
     const NativeBridgeCallbacks *itf =
         (const NativeBridgeCallbacks *)dlsym(handle, "NativeBridgeItf");
     if (!itf || !itf->initialize) {
+        dlclose(handle);
         return false;
     }
     *out_handle = handle;
