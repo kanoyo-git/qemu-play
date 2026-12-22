@@ -146,7 +146,7 @@ pub enum FrameEvent {
         width: u32,
         height: u32,
         stride: u32,
-        rgba: Vec<u8>,
+        rgba: Arc<[u8]>,
     },
     Disabled,
 }
@@ -165,7 +165,8 @@ struct FrameMailboxInner {
     latest_frame: Option<FrameEvent>,
     dmabuf_update: bool,
     disabled: bool,
-    expect_paired_update_at: Option<Instant>,
+    pending_paired_updates: u8,
+    last_paired_at: Option<Instant>,
 }
 
 type FrameWaker = Arc<dyn Fn() + Send + Sync>;
@@ -211,14 +212,15 @@ impl FrameMailbox {
 
     pub fn set_waker(&self, waker: Option<FrameWaker>) {
         *self.state.waker.lock() = waker;
-        self.state.wake_armed.store(false, Ordering::SeqCst);
+        self.state.wake_armed.store(false, Ordering::Release);
     }
 
     /// Arms the idle waker. Returns `false` if a frame raced in and the consumer must stay active.
     pub fn arm_waker(&self) -> bool {
+        // SeqCst pair prevents lost wakeups between arm_waker() and notify_if_armed().
         self.state.wake_armed.store(true, Ordering::SeqCst);
         if self.state.pending.load(Ordering::SeqCst) {
-            self.state.wake_armed.store(false, Ordering::SeqCst);
+            self.state.wake_armed.store(false, Ordering::Release);
             return false;
         }
         true
@@ -235,7 +237,7 @@ impl FrameMailbox {
     fn notify_if_armed(&self) {
         self.state.pending.store(true, Ordering::SeqCst);
         if self.state.wake_armed.load(Ordering::SeqCst)
-            && self.state.wake_armed.swap(false, Ordering::SeqCst)
+            && self.state.wake_armed.swap(false, Ordering::AcqRel)
         {
             let waker = self.state.waker.lock().clone();
             if let Some(cb) = waker {
@@ -255,13 +257,22 @@ impl FrameMailbox {
                     }
                     inner.dmabuf_update = false;
                     inner.disabled = false;
-                    inner.expect_paired_update_at = Some(Instant::now());
+                    let now = Instant::now();
+                    if inner
+                        .last_paired_at
+                        .is_some_and(|t| now.duration_since(t) > Duration::from_millis(20))
+                    {
+                        inner.pending_paired_updates = 0;
+                    }
+                    inner.pending_paired_updates = inner.pending_paired_updates.saturating_add(1);
+                    inner.last_paired_at = Some(now);
                 }
                 FrameEvent::SwScanout { .. } => {
                     inner.latest_frame = Some(event);
                     inner.dmabuf_update = false;
                     inner.disabled = false;
-                    inner.expect_paired_update_at = None;
+                    inner.pending_paired_updates = 0;
+                    inner.last_paired_at = None;
                 }
                 FrameEvent::DmabufUpdate => {
                     inner.dmabuf_update = true;
@@ -274,14 +285,24 @@ impl FrameMailbox {
         self.notify_if_armed();
     }
 
-    /// Consumes the 1:1 paired `UpdateDMABUF` marker emitted right after `ScanoutDMABUF`/`ScanoutDMABUF2`.
-    /// Returns `true` when this update belongs to the just-received scanout frame.
+    /// Consumes a 1:1 paired `UpdateDMABUF` marker emitted right after `ScanoutDMABUF`/`ScanoutDMABUF2`.
+    /// Returns `true` when this update belongs to a recently received scanout frame.
     pub fn consume_paired_update(&self, max_age: Duration) -> bool {
         let mut inner = self.state.inner.lock();
-        if let Some(ts) = inner.expect_paired_update_at.take() {
-            return ts.elapsed() <= max_age;
+        if inner.pending_paired_updates == 0 {
+            return false;
         }
-        false
+        let fresh = inner.last_paired_at.is_some_and(|ts| ts.elapsed() <= max_age);
+        if !fresh {
+            inner.pending_paired_updates = 0;
+            inner.last_paired_at = None;
+            return false;
+        }
+        inner.pending_paired_updates -= 1;
+        if inner.pending_paired_updates == 0 {
+            inner.last_paired_at = None;
+        }
+        true
     }
 
     pub fn take(&self) -> DrainedFrames {
@@ -291,7 +312,7 @@ impl FrameMailbox {
         let disabled = inner.disabled;
         inner.dmabuf_update = false;
         inner.disabled = false;
-        self.state.pending.store(false, Ordering::SeqCst);
+        self.state.pending.store(false, Ordering::Release);
         DrainedFrames {
             latest_frame,
             dmabuf_update,
@@ -788,6 +809,7 @@ impl DbusDisplayClient {
         qmp: &mut QmpClient,
         mailbox: FrameMailbox,
         timeout: Duration,
+        vcpu_count: usize,
     ) -> QemuResult<Self> {
         let (main_host_end, main_qemu_end) = UnixStream::pair().map_err(QemuError::io)?;
         let main_qemu_owned: OwnedFd = main_qemu_end.into();
@@ -818,6 +840,7 @@ impl DbusDisplayClient {
         let listener_thread = std::thread::Builder::new()
             .name("qp-dbus-listener".to_string())
             .spawn(move || {
+                crate::lifecycle::apply_host_thread_tuning(vcpu_count, false, false);
                 run_listener_thread(
                     listener_host_end,
                     mailbox,
@@ -1180,7 +1203,7 @@ fn handle_listener_v1_call(
                     width: fb.width,
                     height: fb.height,
                     stride: out_stride,
-                    rgba: fb.rgba.clone(),
+                    rgba: Arc::from(fb.rgba.as_slice()),
                 });
             }
         }
@@ -1205,7 +1228,7 @@ fn handle_listener_v1_call(
                     width: fb.width,
                     height: fb.height,
                     stride: out_stride,
-                    rgba: fb.rgba.clone(),
+                    rgba: Arc::from(fb.rgba.as_slice()),
                 });
             }
         }
@@ -1690,5 +1713,15 @@ mod tests {
         mb.push(make_dmabuf(200));
         mb.push(make_dmabuf(300));
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn frame_mailbox_tracks_back_to_back_paired_updates() {
+        let mb = FrameMailbox::new();
+        mb.push(make_dmabuf(100));
+        mb.push(make_dmabuf(200));
+        assert!(mb.consume_paired_update(Duration::from_millis(20)));
+        assert!(mb.consume_paired_update(Duration::from_millis(20)));
+        assert!(!mb.consume_paired_update(Duration::from_millis(20)));
     }
 }

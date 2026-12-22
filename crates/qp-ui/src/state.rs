@@ -124,7 +124,9 @@ pub enum UiEvent {
         id: InstanceId,
         package: Option<String>,
         label: Option<String>,
+        preloaded_scheme: Option<ControlSchemeFile>,
     },
+    ShortcutsChanged,
     AppIconReady {
         id: InstanceId,
         package: String,
@@ -590,6 +592,8 @@ impl AppStateInner {
     pub fn persist_shortcuts(&self) {
         if let Err(e) = save_shortcuts(&self.paths, &self.shortcuts) {
             error!("failed to save shortcuts: {e}");
+        } else {
+            self.emit(UiEvent::ShortcutsChanged);
         }
     }
 
@@ -631,6 +635,8 @@ impl AppStateInner {
             .images_dir()
             .join(qp_qemu::provision::BLISS16_ISO.filename);
 
+        let enable_cpu_pm = inst.vcpu_count as usize <= qp_qemu::physical_core_count().saturating_sub(2)
+            && !self.eco_controller.is_global_enabled();
         VmLaunchSpec {
             settings: inst.clone(),
             paths: self.paths.clone(),
@@ -645,6 +651,7 @@ impl AppStateInner {
             adb_enabled: inst.adb.enabled && adb_port.is_some(),
             adb_port: adb_port.unwrap_or(inst.adb.host_port),
             host_refresh_hz: self.host_refresh_hz,
+            enable_cpu_pm,
             extra_cmdline: Vec::new(),
         }
     }
@@ -741,10 +748,14 @@ impl AppStateInner {
             self.active_scheme_file.clone(),
             viewport,
         );
+        let vcpu_count_for_input = inst.vcpu_count.max(1) as usize;
         input_rt_cfg.scheme_store = Some(self.scheme_store.clone());
         input_rt_cfg.max_touch_slots = runner.max_slots().max(1) as usize;
         input_rt_cfg.subpixel_touch = resolve_qemu_binary(&self.paths).1;
         input_rt_cfg.sync_registry = Some(Arc::clone(&self.sync_registry));
+        input_rt_cfg.on_thread_start = Some(Box::new(move || {
+            qp_qemu::apply_host_thread_tuning(vcpu_count_for_input, false, true);
+        }));
 
         let (input_runtime, input_handle) = match runner.input_sender() {
             Some(sender) => match InputRuntime::spawn(input_rt_cfg, sender) {
@@ -788,6 +799,7 @@ impl AppStateInner {
         };
         let input_handle_poller = input_handle.clone();
         let cmd_tx_ev = runner.guest_cmd_sender();
+        let scheme_store_ev = self.scheme_store.clone();
 
         let lifecycle_thread = thread::Builder::new()
             .name(format!("qp-ui-lifecycle-{id}"))
@@ -826,6 +838,7 @@ impl AppStateInner {
                                         id: inst_id_ev.clone(),
                                         adb,
                                         paths: paths_ev.clone(),
+                                        scheme_store: scheme_store_ev.clone(),
                                         ui_tx: ui_tx.clone(),
                                         poll_stop: Arc::clone(&poll_stop_ev),
                                         serial_fg_active: Arc::clone(&serial_fg_active),
@@ -880,13 +893,15 @@ impl AppStateInner {
                         }
                         LifecycleEvent::ForegroundAppChanged { package, label } => {
                             serial_fg_active.store(true, Ordering::Release);
+                            let preloaded = load_optional_scheme_file(&scheme_store_ev, &package);
                             if let Some(ref handle) = input_handle_poller {
-                                let _ = handle.set_app_package(package.clone());
+                                let _ = handle.set_scheme_async(preloaded.clone());
                             }
                             let _ = ui_tx.send(UiEvent::ForegroundAppChanged {
                                 id: inst_id_ev.clone(),
                                 package: Some(package),
                                 label,
+                                preloaded_scheme: Some(preloaded),
                             });
                         }
                         LifecycleEvent::AppIconReceived { package, data } => {
@@ -1661,28 +1676,25 @@ impl AppStateInner {
         });
     }
 
-    pub fn load_scheme_for_package(&mut self, package_id: &str) {
-        let (file, has_profile) = match self.scheme_store.load_app_scheme_optional(package_id) {
-            Ok(Some(file)) => {
-                let has = file.active_scheme().is_some_and(|s| !s.controls.is_empty());
-                (file, has)
-            }
-            Ok(None) => (empty_passthrough_scheme_file(package_id), false),
-            Err(err) => {
-                warn!(?err, package_id, "failed to load scheme for app");
-                (empty_passthrough_scheme_file(package_id), false)
-            }
-        };
+    pub fn apply_preloaded_scheme(&mut self, file: ControlSchemeFile, send_to_input: bool) {
+        let has_profile = file.active_scheme().is_some_and(|s| !s.controls.is_empty());
         self.active_scheme_file = file.clone();
         self.has_active_app_profile = has_profile;
-        if let Some(handle) = self.active_input_handle() {
-            let _ = handle.set_scheme(file.clone());
+        if send_to_input {
+            if let Some(handle) = self.active_input_handle() {
+                let _ = handle.set_scheme_async(file.clone());
+            }
         }
         if !has_profile && self.pointer_locked {
             self.pointer_locked = false;
             self.emit(UiEvent::PointerLockChanged(false));
         }
         self.emit(UiEvent::ControlsSchemeChanged(file));
+    }
+
+    pub fn load_scheme_for_package(&mut self, package_id: &str) {
+        let file = load_optional_scheme_file(&self.scheme_store, package_id);
+        self.apply_preloaded_scheme(file, true);
     }
 
     pub fn save_active_scheme_file(&mut self, file: ControlSchemeFile) -> Result<(), String> {
@@ -1867,10 +1879,22 @@ fn finish_recording_handle(mut rec: RecordingHandle, id: InstanceId, ui_tx: Send
     });
 }
 
+fn load_optional_scheme_file(store: &SchemeStore, package_id: &str) -> ControlSchemeFile {
+    match store.load_app_scheme_optional(package_id) {
+        Ok(Some(file)) => file,
+        Ok(None) => empty_passthrough_scheme_file(package_id),
+        Err(err) => {
+            warn!(?err, package_id, "failed to load scheme for app");
+            empty_passthrough_scheme_file(package_id)
+        }
+    }
+}
+
 struct PostBootWorkerArgs {
     id: InstanceId,
     adb: Arc<AdbClient>,
     paths: AppPaths,
+    scheme_store: SchemeStore,
     ui_tx: Sender<UiEvent>,
     poll_stop: Arc<AtomicBool>,
     serial_fg_active: Arc<AtomicBool>,
@@ -1883,6 +1907,7 @@ fn spawn_post_boot_worker(args: PostBootWorkerArgs) -> std::io::Result<JoinHandl
         id,
         adb,
         paths,
+        scheme_store,
         ui_tx,
         poll_stop,
         serial_fg_active,
@@ -1930,17 +1955,24 @@ fn spawn_post_boot_worker(args: PostBootWorkerArgs) -> std::io::Result<JoinHandl
             let sleep_step = Duration::from_millis(250);
             let mut next_poll_at = Instant::now();
             while !poll_stop.load(Ordering::Relaxed) {
-                // Skip redundant dumpsys polling once guest serial logcat watcher is active.
-                if !serial_fg_active.load(Ordering::Acquire) && Instant::now() >= next_poll_at {
+                // Exit ADB polling cleanly once the guest serial watcher takes over.
+                if serial_fg_active.load(Ordering::Acquire) {
+                    break;
+                }
+                if Instant::now() >= next_poll_at {
                     if let Ok(current) = adb.foreground_package() {
                         if current != last_pkg {
-                            if let (Some(ref pkg), Some(ref handle)) = (&current, &input_handle) {
-                                let _ = handle.set_app_package(pkg.clone());
+                            let preloaded = current
+                                .as_deref()
+                                .map(|pkg| load_optional_scheme_file(&scheme_store, pkg));
+                            if let (Some(ref file), Some(ref handle)) = (&preloaded, &input_handle) {
+                                let _ = handle.set_scheme_async(file.clone());
                             }
                             let _ = ui_tx.send(UiEvent::ForegroundAppChanged {
                                 id: id.clone(),
                                 package: current.clone(),
                                 label: None,
+                                preloaded_scheme: preloaded,
                             });
                             last_pkg = current;
                         }

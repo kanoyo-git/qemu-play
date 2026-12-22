@@ -183,6 +183,9 @@ pub struct PlayerWindow {
     last_toast_count: Rc<Cell<usize>>,
     force_close: Rc<Cell<bool>>,
     cached_fullscreen: Rc<Cell<bool>>,
+    cached_editor_open: Rc<Cell<bool>>,
+    cached_escape_exits_fs: Rc<Cell<bool>>,
+    cached_shortcuts: Rc<RefCell<Vec<(gdk4::ModifierType, String, ShortcutAction)>>>,
     shutting_down: Rc<Cell<bool>>,
     shutdown_scrim: GtkBox,
     shutdown_spinner: gtk4::Spinner,
@@ -608,10 +611,13 @@ impl PlayerWindow {
         let win_close = window.clone();
         let pre_w_close = Rc::clone(&pre_editor_window_width);
         let st_ed_close = Arc::clone(&state);
+        let cached_ed_close: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let cached_ed_cb = Rc::clone(&cached_ed_close);
         let editor = ControlsEditor::new(
             Arc::clone(&state),
             move || vp_for_editor.viewport_geometry(),
             move || {
+                cached_ed_cb.set(false);
                 let (maximized, fullscreen) = {
                     let mut st = st_ed_close.lock();
                     st.set_controls_editor_open(false);
@@ -951,7 +957,10 @@ impl PlayerWindow {
 
         window.set_child(Some(&shell_overlay));
 
-        let ui_rx = state.lock().ui_rx.clone();
+        let (ui_rx, cached_shortcuts) = {
+            let guard = state.lock();
+            (guard.ui_rx.clone(), build_shortcut_cache(&guard.shortcuts))
+        };
         let pw = Self {
             window,
             state,
@@ -1019,6 +1028,9 @@ impl PlayerWindow {
             last_toast_count: Rc::new(Cell::new(0)),
             force_close: Rc::new(Cell::new(false)),
             cached_fullscreen: Rc::new(Cell::new(false)),
+            cached_editor_open: cached_ed_close,
+            cached_escape_exits_fs: Rc::new(Cell::new(esc_fs)),
+            cached_shortcuts: Rc::new(RefCell::new(cached_shortcuts)),
             shutting_down: Rc::new(Cell::new(false)),
             shutdown_scrim,
             shutdown_spinner,
@@ -1126,10 +1138,29 @@ impl PlayerWindow {
             max_btn.connect_clicked(move |_| {
                 if w.is_maximized() {
                     w.unmaximize();
-                    set_button_icon(&img, "win-max");
                 } else {
                     w.maximize();
+                }
+                set_button_icon(
+                    &img,
+                    if w.is_maximized() {
+                        "win-restore"
+                    } else {
+                        "win-max"
+                    },
+                );
+            });
+        }
+        {
+            let img = self.max_btn_img.clone();
+            self.window.connect_maximized_notify(move |win| {
+                let maximized = win.is_maximized();
+                if maximized {
+                    win.add_css_class("qp-maximized");
                     set_button_icon(&img, "win-restore");
+                } else {
+                    win.remove_css_class("qp-maximized");
+                    set_button_icon(&img, "win-max");
                 }
             });
         }
@@ -1822,9 +1853,12 @@ impl PlayerWindow {
         }
         {
             let st = Arc::clone(&self.state);
+            let esc_cached = Rc::clone(&self.cached_escape_exits_fs);
             self.fs_esc_check.connect_toggled(move |cb| {
+                let active = cb.is_active();
+                esc_cached.set(active);
                 let mut st = st.lock();
-                st.global.escape_exits_fullscreen = cb.is_active();
+                st.global.escape_exits_fullscreen = active;
                 st.persist_global();
             });
         }
@@ -1857,57 +1891,50 @@ impl PlayerWindow {
         self.window.add_controller(edge_motion);
     }
 
+    fn refresh_shortcut_cache(&self) {
+        let compiled = build_shortcut_cache(&self.state.lock().shortcuts);
+        *self.cached_shortcuts.borrow_mut() = compiled;
+    }
+
     fn wire_shortcuts(&self) {
         let key_ctrl = EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let pw = self.clone();
+        let mod_mask = gdk4::ModifierType::CONTROL_MASK
+            | gdk4::ModifierType::ALT_MASK
+            | gdk4::ModifierType::SHIFT_MASK
+            | gdk4::ModifierType::SUPER_MASK;
         key_ctrl.connect_key_pressed(move |_, keyval, keycode, mods| {
+            if pw.cached_editor_open.get() {
+                return glib::Propagation::Proceed;
+            }
             let raw = keyval.into_glib();
             let Some(canonical) = gdk_event_to_canonical(keycode, raw) else {
                 return glib::Propagation::Proceed;
             };
 
-            enum ShortcutMatch {
-                ExitFullscreen,
-                ToggleCursorLock,
-                Action(ShortcutAction),
+            if pw.cached_fullscreen.get()
+                && pw.cached_escape_exits_fs.get()
+                && canonical == "Escape"
+            {
+                pw.toggle_fullscreen();
+                return glib::Propagation::Stop;
+            }
+            if canonical == "F8" {
+                pw.toggle_cursor_lock();
+                return glib::Propagation::Stop;
             }
 
-            let matched = {
-                let st = pw.state.lock();
-                if st.controls_editor_open {
-                    return glib::Propagation::Proceed;
-                }
-                if st.fullscreen && st.global.escape_exits_fullscreen && canonical == "Escape" {
-                    Some(ShortcutMatch::ExitFullscreen)
-                } else if canonical == "F8" {
-                    Some(ShortcutMatch::ToggleCursorLock)
+            let active_mods = mods & mod_mask;
+            let matched = pw.cached_shortcuts.borrow().iter().find_map(|(m, k, action)| {
+                if *m == active_mods && canonical.eq_ignore_ascii_case(k) {
+                    Some(*action)
                 } else {
-                    let combo = build_combo_string(mods, canonical);
-                    let norm_combo = ShortcutConfig::normalize_combo(&combo).to_ascii_lowercase();
-                    ShortcutAction::ALL.into_iter().find_map(|action| {
-                        let bound = st.shortcuts.effective_binding(action);
-                        if !bound.is_empty()
-                            && ShortcutConfig::normalize_combo(bound).to_ascii_lowercase()
-                                == norm_combo
-                        {
-                            Some(ShortcutMatch::Action(action))
-                        } else {
-                            None
-                        }
-                    })
+                    None
                 }
-            };
+            });
             match matched {
-                Some(ShortcutMatch::ExitFullscreen) => {
-                    pw.toggle_fullscreen();
-                    glib::Propagation::Stop
-                }
-                Some(ShortcutMatch::ToggleCursorLock) => {
-                    pw.toggle_cursor_lock();
-                    glib::Propagation::Stop
-                }
-                Some(ShortcutMatch::Action(action)) => {
+                Some(action) => {
                     pw.dispatch_shortcut(action);
                     glib::Propagation::Stop
                 }
@@ -2061,6 +2088,7 @@ impl PlayerWindow {
             self.state.lock().guide_drawer_open = false;
         }
         self.center_stack.set_visible_child_name("guest");
+        self.cached_editor_open.set(true);
         self.viewport.set_editor_open(true);
         self.editor.open();
         self.sync_viewport_cache();
@@ -2097,42 +2125,54 @@ impl PlayerWindow {
         self.sync_viewport_cache();
         self.viewport.start_frame_pump(Arc::clone(&self.state));
 
-        // 16 ms lock-free UI event drain timer; throttle status pills & cache refresh to ~250 ms
-        // so the GTK4 main thread stays light during high-FPS gameplay.
+        // 16 ms low-priority UI event drain timer (runs after GDK frame clock at 120);
+        // throttle status pills & cache refresh to ~250 ms under a single state lock.
         let pw_ev = self.clone();
         let pill_tick = Rc::new(Cell::new(0u8));
         let mut events: Vec<UiEvent> = Vec::with_capacity(8);
-        glib::timeout_add_local(Duration::from_millis(16), move || {
-            events.clear();
-            while let Ok(ev) = pw_ev.ui_rx.try_recv() {
-                events.push(ev);
-            }
-            for ev in events.drain(..) {
-                pw_ev.handle_ui_event(ev);
-            }
+        glib::timeout_add_local_full(
+            Duration::from_millis(16),
+            glib::Priority::from(130),
+            move || {
+                events.clear();
+                while let Ok(ev) = pw_ev.ui_rx.try_recv() {
+                    events.push(ev);
+                }
+                for ev in events.drain(..) {
+                    pw_ev.handle_ui_event(ev);
+                }
 
-            pw_ev.viewport.refresh_overlay_active(&pw_ev.state);
-            let tick = pill_tick.get().wrapping_add(1);
-            if tick >= 16 {
-                pill_tick.set(0);
-                pw_ev.sync_viewport_cache();
-                pw_ev.update_live_pills();
-                pw_ev.update_sidebar_overflow();
-            } else {
-                pill_tick.set(tick);
-            }
-            glib::ControlFlow::Continue
-        });
+                pw_ev.viewport.refresh_overlay_active(&pw_ev.state);
+                let tick = pill_tick.get().wrapping_add(1);
+                if tick >= 16 {
+                    pill_tick.set(0);
+                    pw_ev.sync_viewport_and_live_pills();
+                    pw_ev.update_sidebar_overflow();
+                } else {
+                    pill_tick.set(tick);
+                }
+                glib::ControlFlow::Continue
+            },
+        );
     }
 
     /// Central event dispatcher for background worker events.
     fn handle_ui_event(&self, ev: UiEvent) {
         match ev {
             UiEvent::Toast { message, is_error } => self.push_toast(&message, is_error),
-            UiEvent::InstanceStateChanged { .. } => {
+            UiEvent::InstanceStateChanged { state, .. } => {
                 self.sync_viewport_cache();
                 self.refresh_sidebar_states();
-                let running = self.state.lock().active_instance_running();
+                let (running, vcpus) = {
+                    let st = self.state.lock();
+                    (
+                        st.active_instance_running(),
+                        st.active_instance().vcpu_count.max(1) as usize,
+                    )
+                };
+                if state == qp_core::models::InstanceState::Running {
+                    qp_qemu::apply_host_thread_tuning(vcpus, true, false);
+                }
                 self.start_vm_btn.set_visible(!running);
                 self.empty_start_btn.set_visible(!running);
                 if !running {
@@ -2337,7 +2377,12 @@ impl PlayerWindow {
                 self.viewport.set_aim_locked(locked);
                 self.refresh_sidebar_states();
             }
-            UiEvent::ForegroundAppChanged { id, package, label } => {
+            UiEvent::ForegroundAppChanged {
+                id,
+                package,
+                label,
+                preloaded_scheme,
+            } => {
                 let mut st = self.state.lock();
                 if let Some(pkg) = package.as_deref() {
                     if let Some((closed_pkg, closed_at)) = &st.recently_closed_pkg {
@@ -2353,7 +2398,11 @@ impl PlayerWindow {
                     if let Some(pkg) = package {
                         if is_launcher_package(&pkg) {
                             st.active_tab_pkg = None;
-                            st.load_scheme_for_package(&pkg);
+                            if let Some(file) = preloaded_scheme {
+                                st.apply_preloaded_scheme(file, false);
+                            } else {
+                                st.load_scheme_for_package(&pkg);
+                            }
                             drop(st);
                             self.rebuild_tabs();
                         } else if !is_transient_system_package(&pkg) {
@@ -2415,12 +2464,19 @@ impl PlayerWindow {
                                 st.active_app_tabs.push(entry);
                             }
                             st.active_tab_pkg = Some(pkg.clone());
-                            st.load_scheme_for_package(&pkg);
+                            if let Some(file) = preloaded_scheme {
+                                st.apply_preloaded_scheme(file, false);
+                            } else {
+                                st.load_scheme_for_package(&pkg);
+                            }
                             drop(st);
                             self.rebuild_tabs();
                         }
                     }
                 }
+            }
+            UiEvent::ShortcutsChanged => {
+                self.refresh_shortcut_cache();
             }
             UiEvent::AppIconReady { id, package, path } => {
                 let mut updated = false;
@@ -2499,18 +2555,36 @@ impl PlayerWindow {
         }
     }
 
-    fn update_live_pills(&self) {
-        let (show_fps, rec_elapsed, macro_txt, sync_active) = {
+    fn sync_viewport_and_live_pills(&self) {
+        let (
+            handle,
+            mailbox,
+            metrics,
+            gfx_ready,
+            recording,
+            sl,
+            ed,
+            pl,
+            hw_gl,
+            rec_fps,
+            esc_fs,
+            show_fps,
+            rec_elapsed,
+            macro_txt,
+            sync_active,
+        ) = {
             let st = self.state.lock();
-            let rec_el = st.recording_elapsed();
-            let handle = st.active_input_handle();
-            let m_txt = handle.as_ref().and_then(|h| {
-                if !h.is_macro_active() {
+            let inst = st.active_instance();
+            let run = st.running.get(&st.active_instance_id);
+            let h = run.and_then(|r| r.input_handle.clone());
+            let rec_el = run.and_then(|r| r.recording.as_ref().map(|rh| rh.started_at.elapsed()));
+            let m_txt = h.as_ref().and_then(|ih| {
+                if !ih.is_macro_active() {
                     None
-                } else if h.is_macro_recording() {
+                } else if ih.is_macro_recording() {
                     Some(tr(st.locale(), "macro.recording_progress").to_string())
                 } else {
-                    let ms = h.macro_status();
+                    let ms = ih.macro_status();
                     if ms.state != qp_input::macro_engine::PlaybackState::Idle {
                         Some(ms.macro_name.unwrap_or_else(|| "Macro".to_string()))
                     } else {
@@ -2518,10 +2592,49 @@ impl PlayerWindow {
                     }
                 }
             });
-            let s_act = handle.as_ref().is_some_and(|h| h.is_sync_leader());
-            (st.active_instance().show_fps_overlay, rec_el, m_txt, s_act)
+            let s_act = h.as_ref().is_some_and(|ih| ih.is_sync_leader());
+            (
+                h,
+                run.map(|r| r.frame_mailbox.clone()),
+                run.and_then(|r| r.runner.display_metrics()),
+                run.is_some_and(|r| r.graphics_ready_notified),
+                run.is_some_and(|r| r.recording.is_some()),
+                st.screen_locked,
+                st.controls_editor_open,
+                st.pointer_locked,
+                inst.graphics.renderer_api.is_hardware(),
+                inst.fps_cap.clamp(15, 60),
+                st.global.escape_exits_fullscreen,
+                inst.show_fps_overlay,
+                rec_el,
+                m_txt,
+                s_act,
+            )
         };
+        self.cached_editor_open.set(ed);
+        self.cached_escape_exits_fs.set(esc_fs);
+        self.viewport.sync_cached_runtime_state(
+            handle,
+            mailbox,
+            metrics,
+            gfx_ready,
+            recording,
+            sl,
+            ed,
+            pl,
+            hw_gl,
+            rec_fps,
+        );
+        self.apply_live_pills(show_fps, rec_elapsed, macro_txt, sync_active);
+    }
 
+    fn apply_live_pills(
+        &self,
+        show_fps: bool,
+        rec_elapsed: Option<Duration>,
+        macro_txt: Option<String>,
+        sync_active: bool,
+    ) {
         self.viewport
             .set_fps_overlay(show_fps, self.viewport.current_fps());
 
@@ -2544,6 +2657,31 @@ impl PlayerWindow {
         }
 
         self.sync_pill.set_visible(sync_active);
+    }
+
+    fn update_live_pills(&self) {
+        let (show_fps, rec_elapsed, macro_txt, sync_active) = {
+            let st = self.state.lock();
+            let rec_el = st.recording_elapsed();
+            let handle = st.active_input_handle();
+            let m_txt = handle.as_ref().and_then(|h| {
+                if !h.is_macro_active() {
+                    None
+                } else if h.is_macro_recording() {
+                    Some(tr(st.locale(), "macro.recording_progress").to_string())
+                } else {
+                    let ms = h.macro_status();
+                    if ms.state != qp_input::macro_engine::PlaybackState::Idle {
+                        Some(ms.macro_name.unwrap_or_else(|| "Macro".to_string()))
+                    } else {
+                        None
+                    }
+                }
+            });
+            let s_act = handle.as_ref().is_some_and(|h| h.is_sync_leader());
+            (st.active_instance().show_fps_overlay, rec_el, m_txt, s_act)
+        };
+        self.apply_live_pills(show_fps, rec_elapsed, macro_txt, sync_active);
     }
 
     fn update_sidebar_overflow(&self) {
@@ -3165,22 +3303,36 @@ fn detect_resize_edge(x: f64, y: f64, w: f64, h: f64) -> Option<SurfaceEdge> {
     }
 }
 
-fn build_combo_string(mods: gdk4::ModifierType, key: &str) -> String {
-    let mut parts = Vec::new();
-    if mods.contains(gdk4::ModifierType::CONTROL_MASK) {
-        parts.push("Ctrl");
+fn build_shortcut_cache(
+    shortcuts: &ShortcutConfig,
+) -> Vec<(gdk4::ModifierType, String, ShortcutAction)> {
+    let mut compiled = Vec::with_capacity(ShortcutAction::ALL.len());
+    for action in ShortcutAction::ALL {
+        let bound = shortcuts.effective_binding(action);
+        if bound.is_empty() {
+            continue;
+        }
+        let norm = ShortcutConfig::normalize_combo(bound);
+        let mut mods = gdk4::ModifierType::empty();
+        let mut key_tok: Option<String> = None;
+        for part in norm.split('+') {
+            let t = part.trim();
+            if t.is_empty() {
+                continue;
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => mods |= gdk4::ModifierType::CONTROL_MASK,
+                "alt" => mods |= gdk4::ModifierType::ALT_MASK,
+                "shift" => mods |= gdk4::ModifierType::SHIFT_MASK,
+                "super" | "meta" | "win" => mods |= gdk4::ModifierType::SUPER_MASK,
+                other => key_tok = Some(other.to_string()),
+            }
+        }
+        if let Some(k) = key_tok {
+            compiled.push((mods, k, action));
+        }
     }
-    if mods.contains(gdk4::ModifierType::ALT_MASK) {
-        parts.push("Alt");
-    }
-    if mods.contains(gdk4::ModifierType::SHIFT_MASK) {
-        parts.push("Shift");
-    }
-    if mods.contains(gdk4::ModifierType::SUPER_MASK) {
-        parts.push("Super");
-    }
-    parts.push(key);
-    parts.join(" + ")
+    compiled
 }
 
 fn is_launcher_package(pkg: &str) -> bool {

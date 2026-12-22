@@ -71,6 +71,63 @@ pub enum AudioDeviceKind {
     IntelHda,
 }
 
+fn sanitize_acpi_oem(raw: &str, max_len: usize, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(max_len)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Returns `true` only when `O_DIRECT` is safe and supported on `path`.
+/// On Btrfs, CoW files can fall back to buffered I/O or trigger extra overhead under `O_DIRECT`,
+/// so we require `FS_NOCOW_FL` (`chattr +C`) to be set on the file.
+pub(crate) fn supports_direct_io_safely(path: &std::path::Path) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+    const FS_IOC_GETFLAGS: nix::libc::Ioctl = 0x8008_6601u32 as nix::libc::Ioctl;
+    const FS_NOCOW_FL: nix::libc::c_long = 0x0080_0000;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: nix::libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `stat` is valid writable memory.
+    let rc = unsafe { nix::libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+    let is_btrfs = (stat.f_type as u64) == BTRFS_SUPER_MAGIC;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECT)
+        .open(path)
+    else {
+        return false;
+    };
+    if is_btrfs {
+        let mut flags: nix::libc::c_long = 0;
+        // SAFETY: FS_IOC_GETFLAGS operates on a valid open regular file fd and a c_long.
+        if unsafe { nix::libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) } != 0 {
+            return false;
+        }
+        if (flags & FS_NOCOW_FL) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Complete launch parameters needed to build a `qemu-system-x86_64` invocation.
 #[derive(Debug, Clone)]
 pub struct VmLaunchSpec {
@@ -88,6 +145,8 @@ pub struct VmLaunchSpec {
     pub adb_port: u16,
     /// Host monitor refresh rate (Hz) used to avoid generating frames above compositor scanout.
     pub host_refresh_hz: Option<u32>,
+    /// Enables `-overcommit cpu-pm=on` when vCPUs leave >= 2 spare physical cores and Eco Mode is off.
+    pub enable_cpu_pm: bool,
     pub extra_cmdline: Vec<String>,
 }
 
@@ -156,11 +215,40 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         .collect::<String>()
         .to_ascii_uppercase();
 
+    let oem_id = sanitize_acpi_oem(&smbios_mfr, 6, "GOOGLE");
+    let oem_table_id = sanitize_acpi_oem(&smbios_board, 8, "ANDROID");
+    let mut machine_arg =
+        "q35,accel=kvm,kernel-irqchip=on,vmport=off,hpet=off,mem-merge=off,dump-guest-core=off,smbus=off"
+            .to_string();
+    if spec.system_efs.is_some() {
+        machine_arg.push_str(",sata=off");
+    }
+    machine_arg.push_str(&format!(
+        ",x-oem-id={oem_id},x-oem-table-id={oem_table_id},memory-backend=qp_ram"
+    ));
+    let prealloc_threads = vcpus.clamp(1, 8);
+    let mem_backend_arg = match spec.settings.graphics.renderer_api {
+        RendererMode::VirGl | RendererMode::Software => {
+            // Anonymous RAM unlocks host THP (2 MiB pages) under default shmem_enabled=advise;
+            // memfd/share=on stays for Venus and Rutabaga which require shared memory mapping.
+            format!(
+                "memory-backend-ram,id=qp_ram,size={ram_mb}M,merge=off,dump=off,prealloc=on,prealloc-threads={prealloc_threads}"
+            )
+        }
+        RendererMode::MesaVenus | RendererMode::RutabagaVulkan => {
+            format!(
+                "memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,dump=off,prealloc=on,prealloc-threads={prealloc_threads}"
+            )
+        }
+    };
+
     let mut args = vec![
         "-name".to_string(),
         format!("QemuPlay-{id}"),
         "-machine".to_string(),
-        "q35,accel=kvm,kernel-irqchip=on,vmport=off,hpet=off,memory-backend=qp_ram".to_string(),
+        machine_arg,
+        "-global".to_string(),
+        "kvm-pit.lost_tick_policy=discard".to_string(),
         "-smbios".to_string(),
         format!("type=0,vendor={smbios_mfr},version={bios_ver},date={bios_date}"),
         "-smbios".to_string(),
@@ -180,15 +268,9 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         "-smbios".to_string(),
         format!("type=17,loc_pfx=DIMM,bank=BANK0,manufacturer=Samsung,serial=DM{serial},speed=4266"),
         "-object".to_string(),
-        if spec.settings.graphics.renderer_api == RendererMode::VirGl {
-            // Anonymous RAM unlocks host THP (2 MiB pages) under default shmem_enabled=advise;
-            // memfd/share=on stays for Venus and Rutabaga which require shared memory mapping.
-            format!("memory-backend-ram,id=qp_ram,size={ram_mb}M,merge=off,prealloc=on,prealloc-threads=4")
-        } else {
-            format!("memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,prealloc=on,prealloc-threads=4")
-        },
+        mem_backend_arg,
         "-cpu".to_string(),
-        "host,kvm=off,-hypervisor,+invtsc,migratable=no,host-cache-info=on,l3-cache=on".to_string(),
+        "host,kvm=off,-hypervisor,+invtsc,migratable=no,host-cache-info=on,l3-cache=on,host-phys-bits=on,pmu=off".to_string(),
         "-smp".to_string(),
         format!("{vcpus},sockets=1,cores={vcpus},threads=1"),
         "-m".to_string(),
@@ -196,6 +278,9 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         "-vga".to_string(),
         "none".to_string(),
     ];
+    if spec.enable_cpu_pm {
+        args.extend(["-overcommit".to_string(), "cpu-pm=on".to_string()]);
+    }
 
     let (gpu_device, display_arg, mut env) = match spec.settings.graphics.renderer_api {
         RendererMode::VirGl => {
@@ -234,7 +319,7 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
             let gpu = spec.gpu.as_ref().ok_or(QemuError::NoGpuAvailable)?;
             (
                 format!(
-                    "virtio-gpu-rutabaga-pci,edid=off,xres={width},yres={height},gfxstream-vulkan=on,hostmem={hostmem_gb}G,max_hostmem={hostmem_gb}G,wsi=surfaceless"
+                    "virtio-gpu-rutabaga-pci,edid=off,xres={width},yres={height},blob=on,ioeventfd=on,gfxstream-vulkan=on,hostmem={hostmem_gb}G,max_hostmem={hostmem_gb}G,wsi=surfaceless"
                 ),
                 format!(
                     "dbus,p2p=yes,gl=on,rendernode={}",
@@ -335,20 +420,30 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
     } else {
         "user,id=qp_net".to_string()
     };
+    let data_cache = if supports_direct_io_safely(&spec.userdata_path) {
+        "none"
+    } else {
+        "writeback"
+    };
+    let data_queues = vcpus.clamp(2, 4);
     args.extend([
         "-netdev".to_string(),
         netdev,
         "-device".to_string(),
         format!("virtio-net-pci,netdev=qp_net,mac={mac}"),
         "-object".to_string(),
-        "iothread,id=io1".to_string(),
+        "iothread,id=io_data,aio-max-batch=128".to_string(),
+        "-object".to_string(),
+        "iothread,id=io_ro,poll-max-ns=0".to_string(),
         "-drive".to_string(),
         format!(
-            "id=qp_data,if=none,file={},format=raw,cache=writeback,aio=io_uring,discard=unmap",
+            "id=qp_data,if=none,file={},format=raw,cache={data_cache},aio=io_uring,discard=unmap",
             spec.userdata_path.display()
         ),
         "-device".to_string(),
-        format!("virtio-blk-pci,drive=qp_data,iothread=io1,num-queues=4,serial=UFS001{disk_tag}"),
+        format!(
+            "virtio-blk-pci,drive=qp_data,iothread=io_data,num-queues={data_queues},physical_block_size=4096,discard_granularity=4096,serial=UFS001{disk_tag}"
+        ),
     ]);
 
     if let Some(ref system_efs) = spec.system_efs {
@@ -359,7 +454,7 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
                 system_efs.display()
             ),
             "-device".to_string(),
-            format!("virtio-blk-pci,drive=qp_sys,iothread=io1,serial=UFS002{disk_tag}"),
+            format!("virtio-blk-pci,drive=qp_sys,iothread=io_ro,num-queues=2,serial=UFS002{disk_tag}"),
         ]);
     } else if let Some(ref iso) = spec.iso_fallback {
         args.extend([
@@ -383,7 +478,7 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
                     ov.display()
                 ),
                 "-device".to_string(),
-                format!("virtio-blk-pci,drive=qp_ov,iothread=io1,serial=UFS003{disk_tag}"),
+                format!("virtio-blk-pci,drive=qp_ov,iothread=io_ro,num-queues=1,serial=UFS003{disk_tag}"),
             ]);
         }
     }
@@ -418,7 +513,7 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         let carrier = DeviceProfileCatalog::resolve_carrier(&spec.settings.device_profile.carrier_code);
         let mut cmdline = format!(
             "root=/dev/ram0 8250.nr_uarts=1 console=ttyS0,115200n8 loglevel=3 mitigations=off \
-nowatchdog nmi_watchdog=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc SRC= DATA=vda \
+nowatchdog nmi_watchdog=0 kfence.sample_interval=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc SRC= DATA=vda \
 HWC=drm_minigbm GRALLOC=minigbm_gbm_mesa GRALLOC4_MINIGBM=1 FFMPEG_HWACCEL_DISABLE=1 SETUPWIZARD=0 \
 DPI={dpi} video=Virtual-1:{width}x{height}MR@{fps} QP_TARGET_FPS={fps} QP_BRIDGE={bridge_flag} \
 QP_BRIDGE_RULES={rules_arg} QP_PROFILE={} QP_CARRIER={} QP_SERIAL={serial}",
@@ -482,7 +577,7 @@ fn resolve_audiodev_arg_from_env(
     if pw_runtime_dir.is_some_and(|d| d.join("pipewire-0").exists())
         || xdg_runtime_dir.is_some_and(|d| d.join("pipewire-0").exists())
     {
-        return "pipewire,id=qp_audio,out.buffer-length=21333,out.mixing-engine=on".to_string();
+        return "pipewire,id=qp_audio,out.mixing-engine=off,out.fixed-settings=off,out.latency=10667,out.buffer-length=10667".to_string();
     }
     if pulse_server.is_some_and(|s| !s.trim().is_empty())
         || xdg_runtime_dir.is_some_and(|d| d.join("pulse/native").exists())
@@ -548,6 +643,7 @@ mod tests {
             adb_enabled,
             adb_port: 5565,
             host_refresh_hz: None,
+            enable_cpu_pm: false,
             extra_cmdline: Vec::new(),
         }
     }
@@ -557,8 +653,10 @@ mod tests {
         let cmd = build_qemu_command(&sample_spec(RendererMode::MesaVenus, false)).expect("build");
         let joined = cmd.args.join(" ");
 
-        assert!(joined.contains("q35,accel=kvm,kernel-irqchip=on,vmport=off,hpet=off,memory-backend=qp_ram"));
-        assert!(joined.contains("memory-backend-memfd,id=qp_ram,size=6144M,share=on,prealloc=on,prealloc-threads=4"));
+        assert!(joined.contains("q35,accel=kvm,kernel-irqchip=on,vmport=off,hpet=off,mem-merge=off,dump-guest-core=off,smbus=off,sata=off,x-oem-id=ASUS,x-oem-table-id=LAHAINA,memory-backend=qp_ram"));
+        assert!(joined.contains("-global kvm-pit.lost_tick_policy=discard"));
+        assert!(!joined.contains("-overcommit cpu-pm=on"));
+        assert!(joined.contains("memory-backend-memfd,id=qp_ram,size=6144M,share=on,dump=off,prealloc=on,prealloc-threads=6"));
         assert!(joined.contains("virtio-gpu-gl-pci,edid=off,xres=1600,yres=900,blob=on,ioeventfd=on,venus=on,hostmem=2G,max_hostmem=2G"));
         assert!(joined.contains("dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD129"));
         assert!(joined.contains("virtio-multitouch-pci,serial=FTS3528A01"));
@@ -567,16 +665,19 @@ mod tests {
         assert!(joined.contains("virtio-rng-pci"));
         assert!(joined.contains("virtio-sound-pci,audiodev=qp_audio"));
         assert!(joined.contains("8250.nr_uarts=1"));
-        assert!(joined.contains("loglevel=3 mitigations=off nowatchdog nmi_watchdog=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc"));
+        assert!(joined.contains("loglevel=3 mitigations=off nowatchdog nmi_watchdog=0 kfence.sample_interval=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc"));
         assert!(joined.contains("GRALLOC=minigbm_gbm_mesa"));
         assert!(joined.contains("GRALLOC4_MINIGBM=1"));
         assert!(joined.contains("QP_DISABLE_ADB=1"));
         assert!(!joined.contains("QP_DEV_ADB=1"));
-        assert!(joined.contains("-cpu host,kvm=off,-hypervisor,+invtsc,migratable=no,host-cache-info=on,l3-cache=on"));
+        assert!(joined.contains("-cpu host,kvm=off,-hypervisor,+invtsc,migratable=no,host-cache-info=on,l3-cache=on,host-phys-bits=on,pmu=off"));
         assert!(joined.contains("mac=ac:37:43:"));
         assert!(!joined.contains("52:54:00"));
-        assert!(joined.contains("serial=UFS001TEST1"));
-        assert!(joined.contains("num-queues=4"));
+        assert!(joined.contains("iothread,id=io_data,aio-max-batch=128"));
+        assert!(joined.contains("iothread,id=io_ro,poll-max-ns=0"));
+        assert!(joined.contains("virtio-blk-pci,drive=qp_data,iothread=io_data,num-queues=4,physical_block_size=4096,discard_granularity=4096,serial=UFS001TEST1"));
+        assert!(joined.contains("virtio-blk-pci,drive=qp_sys,iothread=io_ro,num-queues=2,serial=UFS002TEST1"));
+        assert!(joined.contains("virtio-blk-pci,drive=qp_ov,iothread=io_ro,num-queues=1,serial=UFS003TEST1"));
         assert!(joined.contains("QP_PROFILE=rog_phone_5_a13"));
         assert!(joined.contains("QP_CARRIER=310260"));
         assert!(joined.contains("QP_SERIAL="));
@@ -593,8 +694,10 @@ mod tests {
         // With teto_overlay present, dual-bridge stays active with default64:ndk so per-game rules still apply.
         let mut ndk_spec = sample_spec(RendererMode::VirGl, false);
         ndk_spec.settings.native_bridge = NativeBridgeMode::NdkTranslation;
+        ndk_spec.enable_cpu_pm = true;
         let ndk_joined = build_qemu_command(&ndk_spec).expect("ndk").args.join(" ");
-        assert!(ndk_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,prealloc=on,prealloc-threads=4"));
+        assert!(ndk_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,dump=off,prealloc=on,prealloc-threads=6"));
+        assert!(ndk_joined.contains("-overcommit cpu-pm=on"));
         assert!(ndk_joined.contains("QP_BRIDGE=teto"));
         assert!(ndk_joined.contains("QP_BRIDGE_RULES=default64:ndk,com.axlebolt.standoff2:ndk"));
         assert!(ndk_joined.contains("id=qp_ov"));
@@ -627,7 +730,15 @@ mod tests {
         assert!(ruta
             .args
             .join(" ")
-            .contains("virtio-gpu-rutabaga-pci,edid=off,xres=1600,yres=900,gfxstream-vulkan=on,hostmem=2G,max_hostmem=2G,wsi=surfaceless"));
+            .contains("virtio-gpu-rutabaga-pci,edid=off,xres=1600,yres=900,blob=on,ioeventfd=on,gfxstream-vulkan=on,hostmem=2G,max_hostmem=2G,wsi=surfaceless"));
+
+        let mut efs_and_iso = sample_spec(RendererMode::MesaVenus, false);
+        efs_and_iso.iso_fallback = Some(PathBuf::from("/tmp/cache/bliss.iso"));
+        let efs_iso_joined = build_qemu_command(&efs_and_iso)
+            .expect("efs+iso")
+            .args
+            .join(" ");
+        assert!(efs_iso_joined.contains(",sata=off"));
 
         let mut sw_spec = sample_spec(RendererMode::Software, false);
         sw_spec.gpu = None;
@@ -636,6 +747,8 @@ mod tests {
         sw_spec.iso_fallback = Some(PathBuf::from("/tmp/cache/bliss.iso"));
         let sw = build_qemu_command(&sw_spec).expect("software");
         let sw_joined = sw.args.join(" ");
+        assert!(sw_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,dump=off,prealloc=on,prealloc-threads=6"));
+        assert!(!sw_joined.contains(",sata=off"));
         assert!(sw_joined.contains("virtio-gpu-pci,edid=off,xres=1600,yres=900"));
         assert!(sw_joined.contains("dbus,p2p=yes,gl=off"));
         assert!(!sw_joined.contains("rendernode="));
@@ -781,13 +894,13 @@ mod tests {
         std::fs::write(pw_dir.join("pipewire-0"), b"").expect("touch pw");
         std::fs::write(pa_dir.join("pulse/native"), b"").expect("touch pa");
 
-        assert!(
-            resolve_audiodev_arg_from_env(Some(&pw_dir), Some(&empty), None)
-                .starts_with("pipewire,id=qp_audio")
+        assert_eq!(
+            resolve_audiodev_arg_from_env(Some(&pw_dir), Some(&empty), None),
+            "pipewire,id=qp_audio,out.mixing-engine=off,out.fixed-settings=off,out.latency=10667,out.buffer-length=10667"
         );
-        assert!(
-            resolve_audiodev_arg_from_env(None, Some(&pw_dir), None)
-                .starts_with("pipewire,id=qp_audio")
+        assert_eq!(
+            resolve_audiodev_arg_from_env(None, Some(&pw_dir), None),
+            "pipewire,id=qp_audio,out.mixing-engine=off,out.fixed-settings=off,out.latency=10667,out.buffer-length=10667"
         );
         assert_eq!(
             resolve_audiodev_arg_from_env(None, Some(&pa_dir), None),

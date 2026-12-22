@@ -468,6 +468,7 @@ struct AimState {
     pan_settle_until: Option<Instant>,
     pending_dx: f64,
     pending_dy: f64,
+    pending_from_recenter: bool,
     recenter_dir: (i8, i8),
     ema_vel_pct_per_ms: f64,
     last_pan_emit_at: Option<Instant>,
@@ -493,6 +494,7 @@ struct SwipeState {
     active: bool,
     key_held: bool,
     started_at: Instant,
+    last_tick_at: Option<Instant>,
     duration_ms: f64,
     holding_end: bool,
     cur_x: f64,
@@ -537,6 +539,7 @@ struct MobaSkillState {
     effective_mode: MobaCastMode,
     started_at: Option<Instant>,
     phase_at: Option<Instant>,
+    last_tick_at: Option<Instant>,
     cur_x: f64,
     cur_y: f64,
     cancel_start_x: f64,
@@ -569,6 +572,7 @@ struct EdgeScrollState {
 struct ScrollGestureState {
     active: bool,
     started_at: Instant,
+    last_tick_at: Option<Instant>,
     duration_ms: f64,
     start_x: f64,
     start_y: f64,
@@ -682,6 +686,7 @@ struct ScriptFrame {
 struct ScriptSwipeState {
     points: Vec<(f64, f64)>,
     started_at: Instant,
+    last_tick_at: Option<Instant>,
     duration_ms: f64,
     slot: u8,
 }
@@ -709,13 +714,11 @@ struct ScriptState {
 
 enum RuntimeControl {
     Tap {
-        id: String,
         anchor: Point2D,
         bindings: Vec<ComboBinding>,
         active: bool,
     },
     RepeatedTap {
-        id: String,
         anchor: Point2D,
         bindings: Vec<ComboBinding>,
         count: u32,
@@ -724,7 +727,6 @@ enum RuntimeControl {
         state: RepeatState,
     },
     DPad {
-        id: String,
         center: Point2D,
         radius: f32,
         speed: f32,
@@ -738,7 +740,6 @@ enum RuntimeControl {
         state: DPadState,
     },
     AimPanShoot {
-        id: String,
         anchor: Point2D,
         toggle_bindings: Vec<ComboBinding>,
         suspend_bindings: Vec<ComboBinding>,
@@ -759,7 +760,6 @@ enum RuntimeControl {
         state: AimState,
     },
     FreeLook {
-        id: String,
         anchor: Point2D,
         input_mode: FreeLookInputMode,
         hold_bindings: Vec<ComboBinding>,
@@ -771,7 +771,6 @@ enum RuntimeControl {
         state: FreeLookState,
     },
     Swipe {
-        id: String,
         start: Point2D,
         end: Point2D,
         speed: f32,
@@ -781,7 +780,6 @@ enum RuntimeControl {
         state: SwipeState,
     },
     Zoom {
-        id: String,
         center: Point2D,
         spread_a: Point2D,
         spread_b: Point2D,
@@ -795,7 +793,6 @@ enum RuntimeControl {
         state: ZoomState,
     },
     MobaDPad {
-        id: String,
         center: Point2D,
         radius: f32,
         hero_origin: Point2D,
@@ -805,7 +802,6 @@ enum RuntimeControl {
         state: MobaDPadState,
     },
     MobaSkillPad {
-        id: String,
         anchor: Point2D,
         hero_origin: Point2D,
         radius: f32,
@@ -827,7 +823,6 @@ enum RuntimeControl {
         state: MobaSkillState,
     },
     Rotate {
-        id: String,
         center: Point2D,
         radius: f32,
         starting_angle_deg: f32,
@@ -838,7 +833,6 @@ enum RuntimeControl {
         state: RotateState,
     },
     EdgeScroll {
-        id: String,
         center: Point2D,
         enabled: bool,
         velocity_x: f32,
@@ -851,7 +845,6 @@ enum RuntimeControl {
         state: EdgeScrollState,
     },
     Scroll {
-        id: String,
         anchor: Point2D,
         speed: f32,
         amplitude: f32,
@@ -866,12 +859,10 @@ enum RuntimeControl {
         state: TiltState,
     },
     Script {
-        id: String,
         bindings: Vec<ComboBinding>,
         state: ScriptState,
     },
     GamepadBinding {
-        id: String,
         anchor: Point2D,
         token: String,
         controller_slot: u8,
@@ -997,38 +988,6 @@ impl KeymapperEngine {
         }
         self.controls.iter().any(|c| match &c.runtime {
             RuntimeControl::AimPanShoot { state, .. } => state.locked && !state.suspended,
-            _ => false,
-        })
-    }
-
-    pub(crate) fn active_pan_last_emit_at(&self) -> Option<Instant> {
-        if self.gate != InputGateState::MappingActive {
-            return None;
-        }
-        self.controls
-            .iter()
-            .filter_map(|c| match &c.runtime {
-                RuntimeControl::AimPanShoot { state, .. }
-                    if state.locked && !state.suspended =>
-                {
-                    state.last_pan_emit_at
-                }
-                _ => None,
-            })
-            .max()
-    }
-
-    pub(crate) fn is_pan_buffering(&self) -> bool {
-        if self.gate != InputGateState::MappingActive {
-            return false;
-        }
-        self.controls.iter().any(|c| match &c.runtime {
-            RuntimeControl::AimPanShoot { state, .. } if state.locked && !state.suspended => {
-                state.recenter_at.is_some()
-                    || state.pan_settle_until.is_some()
-                    || state.pending_dx.abs() > 1e-4
-                    || state.pending_dy.abs() > 1e-4
-            }
             _ => false,
         })
     }
@@ -1360,10 +1319,10 @@ impl KeymapperEngine {
             }
         }
         let vp = self.viewport;
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             match &mut meta.runtime {
                 RuntimeControl::DPad {
-                    id,
                     center,
                     radius,
                     deadzone_radius,
@@ -1379,7 +1338,7 @@ impl KeymapperEngine {
                         state.analog_vec = (x as f64, y as f64);
                     }
                     let owner = SlotOwner::DPad {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if has_dpad_input(state) {
                         if !state.touch_active {
@@ -1410,7 +1369,6 @@ impl KeymapperEngine {
                     state.last_tick_at = Some(now);
                 }
                 RuntimeControl::GamepadBinding {
-                    id,
                     anchor,
                     mode: GamepadBindingMode::StickDrag,
                     token,
@@ -1425,7 +1383,7 @@ impl KeymapperEngine {
                     };
                     if want {
                         let owner = SlotOwner::Gamepad {
-                            control_id: id.clone(),
+                            control_idx: ctrl_idx,
                         };
                         let mag = (x * x + y * y).sqrt();
                         if mag > 0.01 {
@@ -1436,7 +1394,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(tx, ty);
                             if !*active {
                                 let (cx, cy) = vp.norm_to_guest_px(anchor.x as f64, anchor.y as f64);
-                                self.pool.begin(owner.clone(), cx, cy, sink)?;
+                                self.pool.begin(owner, cx, cy, sink)?;
                                 *active = true;
                             }
                             self.pool.update(&owner, gx, gy, sink)?;
@@ -1528,7 +1486,9 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Swipe { state, .. } if state.active && !state.holding_end => {
-                    consider(state.started_at + tick_delta);
+                    let step = state.last_tick_at.unwrap_or(state.started_at) + tick_delta;
+                    let end = state.started_at + Duration::from_millis(state.duration_ms.ceil() as u64);
+                    consider(step.min(end));
                 }
                 RuntimeControl::Zoom { state, .. } if state.active => {
                     if let Some(rel) = state.idle_release_at {
@@ -1556,7 +1516,13 @@ impl KeymapperEngine {
                         }
                     }
                     SkillPhase::Canceling => {
-                        consider(state.phase_at.unwrap_or_else(Instant::now) + tick_delta);
+                        consider(
+                            state
+                                .last_tick_at
+                                .or(state.phase_at)
+                                .unwrap_or_else(Instant::now)
+                                + tick_delta,
+                        );
                     }
                     _ => {}
                 },
@@ -1571,7 +1537,9 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Scroll { state, .. } if state.active => {
-                    consider(state.started_at + tick_delta);
+                    let step = state.last_tick_at.unwrap_or(state.started_at) + tick_delta;
+                    let end = state.started_at + Duration::from_millis(state.duration_ms.ceil() as u64);
+                    consider(step.min(end));
                 }
                 RuntimeControl::Tilt {
                     auto_reset, state, ..
@@ -1594,7 +1562,7 @@ impl KeymapperEngine {
                             blocked = true;
                         }
                         if let Some(sw) = &active.active_swipe {
-                            let step = sw.started_at + tick_delta;
+                            let step = sw.last_tick_at.unwrap_or(sw.started_at) + tick_delta;
                             let end = sw.started_at + Duration::from_millis(sw.duration_ms.ceil() as u64);
                             consider(step.min(end));
                             blocked = true;
@@ -1623,13 +1591,14 @@ impl KeymapperEngine {
         }
         let vp = self.viewport;
         let cursor = self.last_cursor_norm;
+        let aim_locked_now = self.is_pointer_locked();
         let mut aim_requests: Vec<ScriptAimAction> = Vec::new();
         let mut overlay_changed = false;
 
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             match &mut meta.runtime {
                 RuntimeControl::RepeatedTap {
-                    id,
                     anchor,
                     count,
                     delay_ms,
@@ -1638,7 +1607,7 @@ impl KeymapperEngine {
                     ..
                 } if state.active && now >= state.next_at => {
                     let owner = SlotOwner::RepeatedTap {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     let hold_ms = ((*delay_ms as u64) / 2).clamp(4, 20);
                     let gap_ms = (*delay_ms as u64).saturating_sub(hold_ms).max(4);
@@ -1665,7 +1634,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::DPad {
-                    id,
                     center,
                     radius,
                     speed,
@@ -1677,14 +1645,16 @@ impl KeymapperEngine {
                     ..
                 } if state.touch_active => {
                     let owner = SlotOwner::DPad {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if let (Some(exp), Some(last)) = (expiry_time_ms, state.last_input_at) {
                         if now >= last + Duration::from_millis(*exp as u64) {
                             self.pool.end(&owner, sink)?;
                             state.touch_active = false;
                             state.moving = false;
-                            overlay_changed = true;
+                            if !aim_locked_now {
+                                overlay_changed = true;
+                            }
                             continue;
                         }
                     }
@@ -1739,7 +1709,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::AimPanShoot {
-                    id,
                     anchor,
                     sensitivity_x,
                     sensitivity_ratio_y,
@@ -1774,18 +1743,19 @@ impl KeymapperEngine {
                             state.cur_y = ay;
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             let owner = SlotOwner::AimPan {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             };
                             // Emit Begin alone on this tick; defer any queued delta until the settle
                             // window elapses so aim smoothing never sees an infinite-velocity jump.
                             self.pool
                                 .begin_excluding_slot(owner, gx, gy, state.last_pan_slot, sink)?;
                             state.pan_down = true;
-                            state.last_pan_emit_at = Some(now);
                             if state.pending_dx.abs() > 1e-4 || state.pending_dy.abs() > 1e-4 {
+                                state.last_pan_emit_at = None;
                                 state.pan_settle_until =
                                     Some(now + Duration::from_millis(AIM_RECENTER_SETTLE_MS));
                             } else {
+                                state.last_pan_emit_at = Some(now);
                                 state.pan_settle_until = None;
                             }
                         }
@@ -1802,10 +1772,14 @@ impl KeymapperEngine {
                             state.last_tick_at = Some(now);
                             let mag = state.pending_dx.hypot(state.pending_dy);
                             let step_ms = PAN_STEP_INTERVAL_MS as f64;
-                            let max_step = (state.ema_vel_pct_per_ms * 1.25 * step_ms).clamp(
-                                AIM_MIN_DRAIN_VEL_PCT_PER_MS * step_ms,
-                                AIM_MAX_DRAIN_VEL_PCT_PER_MS * step_ms,
-                            );
+                            let max_step = if state.pending_from_recenter {
+                                (state.ema_vel_pct_per_ms * 1.25 * step_ms).clamp(
+                                    AIM_MIN_DRAIN_VEL_PCT_PER_MS * step_ms,
+                                    AIM_MAX_DRAIN_VEL_PCT_PER_MS * step_ms,
+                                )
+                            } else {
+                                AIM_MAX_DRAIN_VEL_PCT_PER_MS * step_ms
+                            };
                             let (step_dx, step_dy) = if mag > max_step {
                                 let ratio = max_step / mag;
                                 (state.pending_dx * ratio, state.pending_dy * ratio)
@@ -1814,13 +1788,18 @@ impl KeymapperEngine {
                             };
                             state.pending_dx -= step_dx;
                             state.pending_dy -= step_dy;
+                            if state.pending_dx.abs() <= 1e-4 && state.pending_dy.abs() <= 1e-4 {
+                                state.pending_dx = 0.0;
+                                state.pending_dy = 0.0;
+                                state.pending_from_recenter = false;
+                            }
                             let target_anchor = if state.free_look_active {
                                 free_look_anchor.unwrap_or(*anchor)
                             } else {
                                 *anchor
                             };
                             apply_pan_step_direct(
-                                id,
+                                ctrl_idx,
                                 target_anchor,
                                 step_dx,
                                 step_dy,
@@ -1858,7 +1837,7 @@ impl KeymapperEngine {
                         let dx = state.stick_vec.0 as f64 * sx;
                         let dy = state.stick_vec.1 as f64 * sy;
                         apply_pan_delta(
-                            id,
+                            ctrl_idx,
                             if state.free_look_active {
                                 free_look_anchor.unwrap_or(*anchor)
                             } else {
@@ -1899,7 +1878,7 @@ impl KeymapperEngine {
                                     .is_some_and(|t| now >= t + Duration::from_millis(AIM_IDLE_RECENTER_MS))
                             {
                                 let owner = SlotOwner::AimPan {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 };
                                 state.last_pan_slot = self.pool.slot_of(&owner);
                                 self.pool.end(&owner, sink)?;
@@ -1914,7 +1893,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::FreeLook {
-                    id,
                     anchor,
                     speed,
                     edge_reset_ms,
@@ -1922,7 +1900,7 @@ impl KeymapperEngine {
                     ..
                 } if state.active => {
                     let owner = SlotOwner::FreeLook {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if let Some(rc) = state.recenter_at {
                         if now >= rc {
@@ -1966,13 +1944,13 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Swipe {
-                    id,
                     start,
                     end,
                     hold,
                     state,
                     ..
                 } if state.active && !state.holding_end => {
+                    state.last_tick_at = Some(now);
                     let elapsed = now.saturating_duration_since(state.started_at).as_secs_f64() * 1000.0;
                     let t = (elapsed / state.duration_ms.max(1.0)).clamp(0.0, 1.0);
                     let eased = ease_out_quad(t);
@@ -1982,7 +1960,7 @@ impl KeymapperEngine {
                     state.cur_y = iy;
                     let (gx, gy) = vp.norm_to_guest_px(ix, iy);
                     let owner = SlotOwner::Swipe {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     self.pool.update(&owner, gx, gy, sink)?;
                     if t >= 1.0 {
@@ -1991,12 +1969,12 @@ impl KeymapperEngine {
                         } else {
                             self.pool.end_at(&owner, gx, gy, sink)?;
                             state.active = false;
+                            state.last_tick_at = None;
                             overlay_changed = true;
                         }
                     }
                 }
                 RuntimeControl::Zoom {
-                    id,
                     center,
                     spread_a,
                     spread_b,
@@ -2008,7 +1986,7 @@ impl KeymapperEngine {
                 } if state.active => {
                     if let Some(rel) = state.idle_release_at {
                         if now >= rel {
-                            release_zoom_slots(id, &mut self.pool, sink)?;
+                            release_zoom_slots(ctrl_idx, &mut self.pool, sink)?;
                             state.active = false;
                             state.direction = 0.0;
                             state.idle_release_at = None;
@@ -2024,11 +2002,10 @@ impl KeymapperEngine {
                         state.last_tick_at = Some(now);
                         let rate = (*speed as f64) * (*acceleration as f64).max(0.1) * 1.6;
                         state.progress = (state.progress + state.direction * rate * dt).clamp(0.0, 1.0);
-                        update_zoom_slots(id, *center, *spread_a, *spread_b, *amplitude, state.progress, &vp, &mut self.pool, sink)?;
+                        update_zoom_slots(ctrl_idx, *center, *spread_a, *spread_b, *amplitude, state.progress, &vp, &mut self.pool, sink)?;
                     }
                 }
                 RuntimeControl::MobaDPad {
-                    id,
                     center,
                     radius,
                     dpad_speed,
@@ -2036,7 +2013,7 @@ impl KeymapperEngine {
                     ..
                 } if state.active => {
                     let owner = SlotOwner::MobaDPad {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if let Some(exp) = state.expire_at {
                         if now >= exp && !state.key_held {
@@ -2073,7 +2050,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::MobaSkillPad {
-                    id,
                     min_skill_hold_time_ms,
                     cancel_anchor,
                     cancel_speed,
@@ -2087,17 +2063,19 @@ impl KeymapperEngine {
                             .is_some_and(|t| now >= t + Duration::from_millis(hold))
                         {
                             let owner = SlotOwner::MobaSkill {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             };
                             self.pool.end(&owner, sink)?;
                             state.phase = SkillPhase::Idle;
                             state.phase_at = None;
+                            state.last_tick_at = None;
                             overlay_changed = true;
                         }
                     }
                     SkillPhase::Canceling => {
+                        state.last_tick_at = Some(now);
                         let owner = SlotOwner::MobaSkill {
-                            control_id: id.clone(),
+                            control_idx: ctrl_idx,
                         };
                         let target = cancel_anchor.unwrap_or(Point2D::new(state.cur_x as f32, state.cur_y as f32));
                         let dist = (target.x as f64 - state.cancel_start_x)
@@ -2118,13 +2096,13 @@ impl KeymapperEngine {
                             self.pool.end_at(&owner, gx, gy, sink)?;
                             state.phase = SkillPhase::Idle;
                             state.phase_at = None;
+                            state.last_tick_at = None;
                             overlay_changed = true;
                         }
                     }
                     _ => {}
                 },
                 RuntimeControl::Rotate {
-                    id,
                     center,
                     radius,
                     speed,
@@ -2147,11 +2125,10 @@ impl KeymapperEngine {
                     let dir = (state.cw_held as i32 - state.ccw_held as i32) as f64;
                     if dir != 0.0 {
                         state.angle_deg = (state.angle_deg + dir * *speed as f64 * dt) % 360.0;
-                        update_rotate_slots(id, *center, *radius, state.angle_deg, &vp, &mut self.pool, sink)?;
+                        update_rotate_slots(ctrl_idx, *center, *radius, state.angle_deg, &vp, &mut self.pool, sink)?;
                     }
                 }
                 RuntimeControl::EdgeScroll {
-                    id,
                     center,
                     velocity_x,
                     velocity_y,
@@ -2162,7 +2139,7 @@ impl KeymapperEngine {
                     ..
                 } if state.active => {
                     let owner = SlotOwner::EdgeScroll {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if let Some(rc) = state.recenter_at {
                         if now >= rc {
@@ -2199,19 +2176,21 @@ impl KeymapperEngine {
                         }
                     }
                 }
-                RuntimeControl::Scroll { id, state, .. } if state.active => {
+                RuntimeControl::Scroll { state, .. } if state.active => {
+                    state.last_tick_at = Some(now);
                     let elapsed = now.saturating_duration_since(state.started_at).as_secs_f64() * 1000.0;
                     let t = (elapsed / state.duration_ms.max(1.0)).clamp(0.0, 1.0);
                     let ix = state.start_x + (state.end_x - state.start_x) * t;
                     let iy = state.start_y + (state.end_y - state.start_y) * t;
                     let (gx, gy) = vp.norm_to_guest_px(ix, iy);
                     let owner = SlotOwner::Scroll {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     self.pool.update(&owner, gx, gy, sink)?;
                     if t >= 1.0 {
                         self.pool.end_at(&owner, gx, gy, sink)?;
                         state.active = false;
+                        state.last_tick_at = None;
                     }
                 }
                 RuntimeControl::Tilt {
@@ -2249,8 +2228,8 @@ impl KeymapperEngine {
                         sink.send(GuestInputEvent::Tilt { x: tx, y: ty, z: tz })?;
                     }
                 }
-                RuntimeControl::Script { id, state, .. } => {
-                    if let Some(req) = advance_script(id, state, now, cursor, &vp, &mut self.pool, sink)? {
+                RuntimeControl::Script { state, .. } => {
+                    if let Some(req) = advance_script(ctrl_idx, state, now, cursor, &vp, &mut self.pool, sink)? {
                         aim_requests.push(req);
                     }
                 }
@@ -2360,6 +2339,7 @@ impl KeymapperEngine {
                     state.pan_settle_until = None;
                     state.pending_dx = 0.0;
                     state.pending_dy = 0.0;
+                    state.pending_from_recenter = false;
                     state.recenter_dir = (0, 0);
                     state.ema_vel_pct_per_ms = 0.0;
                     state.last_pan_emit_at = None;
@@ -2374,6 +2354,7 @@ impl KeymapperEngine {
                     state.active = false;
                     state.key_held = false;
                     state.holding_end = false;
+                    state.last_tick_at = None;
                 }
                 RuntimeControl::Zoom { state, .. } => {
                     state.active = false;
@@ -2390,6 +2371,7 @@ impl KeymapperEngine {
                 RuntimeControl::MobaSkillPad { state, .. } => {
                     state.phase = SkillPhase::Idle;
                     state.phase_at = None;
+                    state.last_tick_at = None;
                 }
                 RuntimeControl::Rotate { state, .. } => {
                     state.active = false;
@@ -2403,6 +2385,7 @@ impl KeymapperEngine {
                 }
                 RuntimeControl::Scroll { state, .. } => {
                     state.active = false;
+                    state.last_tick_at = None;
                 }
                 RuntimeControl::Tilt { state, .. } => {
                     state.dir_held = [false; 4];
@@ -2511,41 +2494,44 @@ impl KeymapperEngine {
     ) -> Result<bool, InputError> {
         let vp = self.viewport;
         let cursor = self.last_cursor_norm;
+        let aim_locked_now = self.is_pointer_locked();
         let exclusive_active = self.exclusive_until.is_some_and(|t| now < t);
         let mut consumed = false;
         let mut stop_moba_dpad = false;
-        let mut cancel_other_skills: Option<String> = None;
+        let mut cancel_other_skills: Option<usize> = None;
         let mut new_exclusive: Option<Instant> = None;
         let mut started_script = false;
         let mut cleared_script_aim = false;
         let mut overlay_changed = false;
 
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             let mut fired = false;
             match &mut meta.runtime {
                 RuntimeControl::Tap {
-                    id,
                     anchor,
                     bindings,
                     active,
+                    ..
                 } => {
                     if !*active && !exclusive_active && any_matches_press(bindings, token, &self.pressed_tokens) {
                         *active = true;
                         let (gx, gy) = vp.norm_to_guest_px(anchor.x as f64, anchor.y as f64);
                         self.pool.begin(
                             SlotOwner::Tap {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             gx,
                             gy,
                             sink,
                         )?;
                         fired = true;
-                        overlay_changed = true;
+                        if !aim_locked_now {
+                            overlay_changed = true;
+                        }
                     }
                 }
                 RuntimeControl::RepeatedTap {
-                    id,
                     anchor,
                     bindings,
                     delay_ms,
@@ -2561,7 +2547,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(anchor.x as f64, anchor.y as f64);
                             self.pool.begin(
                                 SlotOwner::RepeatedTap {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -2575,29 +2561,28 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::DPad {
-                    id,
                     center,
                     dir_bindings,
                     speed_modifiers,
                     state,
                     ..
                 } => {
-                    for (idx, b) in dir_bindings.iter().enumerate() {
+                    for (didx, b) in dir_bindings.iter().enumerate() {
                         if any_matches_press(b, token, &self.pressed_tokens) {
-                            state.dir_held[idx] = true;
+                            state.dir_held[didx] = true;
                             fired = true;
                         }
                     }
-                    for (idx, (b, _)) in speed_modifiers.iter().enumerate() {
+                    for (midx, (b, _)) in speed_modifiers.iter().enumerate() {
                         if any_matches_press(b, token, &self.pressed_tokens) {
-                            state.mod_held[idx] = true;
+                            state.mod_held[midx] = true;
                             state.moving = true;
                             fired = true;
                         }
                     }
                     if fired && has_dpad_input(state) {
                         let owner = SlotOwner::DPad {
-                            control_id: id.clone(),
+                            control_idx: ctrl_idx,
                         };
                         if !state.touch_active {
                             state.cur_x = center.x as f64;
@@ -2606,7 +2591,9 @@ impl KeymapperEngine {
                             state.touch_active = true;
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             self.pool.begin(owner, gx, gy, sink)?;
-                            overlay_changed = true;
+                            if !aim_locked_now {
+                                overlay_changed = true;
+                            }
                         }
                         state.last_input_at = Some(now);
                         state.last_tick_at = Some(now);
@@ -2614,10 +2601,11 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::AimPanShoot {
-                    id,
                     anchor,
                     toggle_bindings,
                     suspend_bindings,
+                    edge_margin_pct,
+                    recenter_delay_ms,
                     fire_anchor,
                     fire_bindings,
                     free_look_anchor,
@@ -2636,10 +2624,11 @@ impl KeymapperEngine {
                         state.pan_settle_until = None;
                         state.pending_dx = 0.0;
                         state.pending_dy = 0.0;
+                        state.pending_from_recenter = false;
                         state.recenter_dir = (0, 0);
                         state.ema_vel_pct_per_ms = 0.0;
                         let pan_owner = SlotOwner::AimPan {
-                            control_id: id.clone(),
+                            control_idx: ctrl_idx,
                         };
                         if state.locked {
                             state.cur_x = anchor.x as f64;
@@ -2656,7 +2645,7 @@ impl KeymapperEngine {
                                 state.fire_active = false;
                                 self.pool.end(
                                     &SlotOwner::AimFire {
-                                        control_id: id.clone(),
+                                        control_idx: ctrl_idx,
                                     },
                                     sink,
                                 )?;
@@ -2670,13 +2659,14 @@ impl KeymapperEngine {
                         state.pan_settle_until = None;
                         state.pending_dx = 0.0;
                         state.pending_dy = 0.0;
+                        state.pending_from_recenter = false;
                         state.recenter_dir = (0, 0);
                         state.ema_vel_pct_per_ms = 0.0;
                         state.last_pan_emit_at = None;
                         if state.pan_down {
                             self.pool.end(
                                 &SlotOwner::AimPan {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 sink,
                             )?;
@@ -2687,10 +2677,42 @@ impl KeymapperEngine {
                     } else if state.locked && !state.suspended {
                         if let Some(fa) = fire_anchor {
                             if !state.fire_active && any_matches_press(fire_bindings, token, &self.pressed_tokens) {
+                                // Flush pending aimed pan delta before firing so flick-shots land
+                                // on the exact aimed coordinate instead of trailing behind the click.
+                                if state.pan_down
+                                    && state.recenter_at.is_none()
+                                    && state.pan_settle_until.is_none()
+                                    && (state.pending_dx.abs() > 1e-4
+                                        || state.pending_dy.abs() > 1e-4)
+                                {
+                                    let fdx = state.pending_dx;
+                                    let fdy = state.pending_dy;
+                                    state.pending_dx = 0.0;
+                                    state.pending_dy = 0.0;
+                                    state.pending_from_recenter = false;
+                                    let target_anchor = if state.free_look_active {
+                                        free_look_anchor.unwrap_or(*anchor)
+                                    } else {
+                                        *anchor
+                                    };
+                                    apply_pan_step_direct(
+                                        ctrl_idx,
+                                        target_anchor,
+                                        fdx,
+                                        fdy,
+                                        *edge_margin_pct as f64,
+                                        *recenter_delay_ms,
+                                        now,
+                                        &vp,
+                                        state,
+                                        &mut self.pool,
+                                        sink,
+                                    )?;
+                                }
                                 let (gx, gy) = vp.norm_to_guest_px(fa.x as f64, fa.y as f64);
                                 self.pool.begin(
                                     SlotOwner::AimFire {
-                                        control_id: id.clone(),
+                                        control_idx: ctrl_idx,
                                     },
                                     gx,
                                     gy,
@@ -2709,6 +2731,7 @@ impl KeymapperEngine {
                                 state.pan_settle_until = None;
                                 state.pending_dx = 0.0;
                                 state.pending_dy = 0.0;
+                                state.pending_from_recenter = false;
                                 state.recenter_dir = (0, 0);
                                 state.ema_vel_pct_per_ms = 0.0;
                                 state.cur_x = fl_anchor.x as f64;
@@ -2716,13 +2739,13 @@ impl KeymapperEngine {
                                 let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                                 self.pool.end(
                                     &SlotOwner::AimPan {
-                                        control_id: id.clone(),
+                                        control_idx: ctrl_idx,
                                     },
                                     sink,
                                 )?;
                                 self.pool.begin(
                                     SlotOwner::AimPan {
-                                        control_id: id.clone(),
+                                        control_idx: ctrl_idx,
                                     },
                                     gx,
                                     gy,
@@ -2744,7 +2767,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::FreeLook {
-                    id,
                     anchor,
                     input_mode,
                     hold_bindings,
@@ -2763,7 +2785,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             self.pool.begin(
                                 SlotOwner::FreeLook {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -2773,9 +2795,9 @@ impl KeymapperEngine {
                         }
                         fired = true;
                     } else if *input_mode == FreeLookInputMode::Keyboard {
-                        for (idx, b) in dir_bindings.iter().enumerate() {
+                        for (didx, b) in dir_bindings.iter().enumerate() {
                             if any_matches_press(b, token, &self.pressed_tokens) {
-                                state.dir_held[idx] = true;
+                                state.dir_held[didx] = true;
                                 fired = true;
                             }
                         }
@@ -2787,7 +2809,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             self.pool.begin(
                                 SlotOwner::FreeLook {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -2798,7 +2820,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Swipe {
-                    id,
                     start,
                     end,
                     speed,
@@ -2811,6 +2832,7 @@ impl KeymapperEngine {
                         let dist = ((end.x - start.x) as f64).hypot((end.y - start.y) as f64);
                         state.duration_ms = (dist / (*speed as f64).max(1.0) * 1000.0).max(16.0);
                         state.started_at = now;
+                        state.last_tick_at = Some(now);
                         state.holding_end = false;
                         state.active = true;
                         state.cur_x = start.x as f64;
@@ -2818,7 +2840,7 @@ impl KeymapperEngine {
                         let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                         self.pool.begin(
                             SlotOwner::Swipe {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             gx,
                             gy,
@@ -2829,7 +2851,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Zoom {
-                    id,
                     center,
                     spread_a,
                     spread_b,
@@ -2856,7 +2877,7 @@ impl KeymapperEngine {
                             state.progress = if next_dir >= 0.0 { 0.0 } else { 1.0 };
                             state.last_tick_at = Some(now);
                             begin_zoom_slots(
-                                id,
+                                ctrl_idx,
                                 *center,
                                 *spread_a,
                                 *spread_b,
@@ -2872,7 +2893,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::MobaDPad {
-                    id,
                     center,
                     hero_origin,
                     move_bindings,
@@ -2902,7 +2922,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             self.pool.begin(
                                 SlotOwner::MobaDPad {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -2914,7 +2934,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::MobaSkillPad {
-                    id,
                     anchor,
                     hero_origin,
                     radius,
@@ -2949,6 +2968,7 @@ impl KeymapperEngine {
                         if grace_ok {
                             state.phase = SkillPhase::Canceling;
                             state.phase_at = Some(now);
+                            state.last_tick_at = Some(now);
                             state.cancel_start_x = state.cur_x;
                             state.cancel_start_y = state.cur_y;
                             fired = true;
@@ -2958,17 +2978,18 @@ impl KeymapperEngine {
                             stop_moba_dpad = true;
                         }
                         if !*no_cancel_on_switch {
-                            cancel_other_skills = Some(id.clone());
+                            cancel_other_skills = Some(idx);
                         }
                         let owner = SlotOwner::MobaSkill {
-                            control_id: id.clone(),
+                            control_idx: ctrl_idx,
                         };
                         state.cur_x = anchor.x as f64;
                         state.cur_y = anchor.y as f64;
                         let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
-                        self.pool.begin(owner.clone(), gx, gy, sink)?;
+                        self.pool.begin(owner, gx, gy, sink)?;
                         state.started_at = Some(now);
                         state.phase_at = Some(now);
+                        state.last_tick_at = None;
                         if state.effective_mode == MobaCastMode::Auto {
                             state.phase = SkillPhase::AutoCasting;
                         } else {
@@ -2992,7 +3013,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Rotate {
-                    id,
                     center,
                     radius,
                     starting_angle_deg,
@@ -3015,7 +3035,7 @@ impl KeymapperEngine {
                             state.angle_deg = *starting_angle_deg as f64;
                             state.activated_at = Some(now);
                             state.last_tick_at = Some(now);
-                            begin_rotate_slots(id, *center, *radius, state.angle_deg, &vp, &mut self.pool, sink)?;
+                            begin_rotate_slots(ctrl_idx, *center, *radius, state.angle_deg, &vp, &mut self.pool, sink)?;
                             overlay_changed = true;
                         }
                         fired = true;
@@ -3026,9 +3046,9 @@ impl KeymapperEngine {
                     state,
                     ..
                 } => {
-                    for (idx, b) in dir_bindings.iter().enumerate() {
+                    for (didx, b) in dir_bindings.iter().enumerate() {
                         if any_matches_press(b, token, &self.pressed_tokens) {
-                            state.dir_held[idx] = true;
+                            state.dir_held[didx] = true;
                             state.last_tick_at = Some(now);
                             fired = true;
                         }
@@ -3065,7 +3085,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::GamepadBinding {
-                    id,
                     anchor,
                     token: gp_tok,
                     controller_slot,
@@ -3084,7 +3103,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(anchor.x as f64, anchor.y as f64);
                             self.pool.begin(
                                 SlotOwner::Gamepad {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -3106,12 +3125,12 @@ impl KeymapperEngine {
         }
 
         if stop_moba_dpad {
-            for meta in &mut self.controls {
-                if let RuntimeControl::MobaDPad { id, state, .. } = &mut meta.runtime {
+            for (idx, meta) in self.controls.iter_mut().enumerate() {
+                if let RuntimeControl::MobaDPad { state, .. } = &mut meta.runtime {
                     if state.active {
                         self.pool.end(
                             &SlotOwner::MobaDPad {
-                                control_id: id.clone(),
+                                control_idx: idx as u16,
                             },
                             sink,
                         )?;
@@ -3121,33 +3140,34 @@ impl KeymapperEngine {
                 }
             }
         }
-        if let Some(active_id) = cancel_other_skills {
-            for meta in &mut self.controls {
+        if let Some(active_idx) = cancel_other_skills {
+            for (idx, meta) in self.controls.iter_mut().enumerate() {
                 if let RuntimeControl::MobaSkillPad {
-                    id,
                     cancel_anchor,
                     cancel_enabled,
                     state,
                     ..
                 } = &mut meta.runtime
                 {
-                    if *id != active_id
+                    if idx != active_idx
                         && *cancel_enabled
                         && matches!(state.phase, SkillPhase::Aiming | SkillPhase::PreviewHold)
                     {
                         if cancel_anchor.is_some() {
                             state.phase = SkillPhase::Canceling;
                             state.phase_at = Some(now);
+                            state.last_tick_at = Some(now);
                             state.cancel_start_x = state.cur_x;
                             state.cancel_start_y = state.cur_y;
                         } else {
                             self.pool.end(
                                 &SlotOwner::MobaSkill {
-                                    control_id: id.clone(),
+                                    control_idx: idx as u16,
                                 },
                                 sink,
                             )?;
                             state.phase = SkillPhase::Idle;
+                            state.last_tick_at = None;
                         }
                     }
                 }
@@ -3178,12 +3198,13 @@ impl KeymapperEngine {
     ) -> Result<bool, InputError> {
         let mut consumed = false;
         let mut overlay_changed = false;
+        let aim_locked_now = self.is_pointer_locked();
         let vp = self.viewport;
 
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             match &mut meta.runtime {
                 RuntimeControl::Tap {
-                    id,
                     bindings,
                     active,
                     ..
@@ -3192,12 +3213,14 @@ impl KeymapperEngine {
                         *active = false;
                         self.pool.end(
                             &SlotOwner::Tap {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             sink,
                         )?;
                         consumed = true;
-                        overlay_changed = true;
+                        if !aim_locked_now {
+                            overlay_changed = true;
+                        }
                     }
                 }
                 RuntimeControl::RepeatedTap {
@@ -3211,22 +3234,21 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::DPad {
-                    id,
                     dir_bindings,
                     speed_modifiers,
                     state,
                     ..
                 } => {
                     let mut touched = false;
-                    for (idx, b) in dir_bindings.iter().enumerate() {
+                    for (didx, b) in dir_bindings.iter().enumerate() {
                         if any_involves(b, token) {
-                            state.dir_held[idx] = any_held(b, &self.pressed_tokens);
+                            state.dir_held[didx] = any_held(b, &self.pressed_tokens);
                             touched = true;
                         }
                     }
-                    for (idx, (b, _)) in speed_modifiers.iter().enumerate() {
+                    for (midx, (b, _)) in speed_modifiers.iter().enumerate() {
                         if any_involves(b, token) {
-                            state.mod_held[idx] = any_held(b, &self.pressed_tokens);
+                            state.mod_held[midx] = any_held(b, &self.pressed_tokens);
                             state.moving = true;
                             touched = true;
                         }
@@ -3236,7 +3258,7 @@ impl KeymapperEngine {
                         if state.touch_active && !has_dpad_input(state) {
                             self.pool.end(
                                 &SlotOwner::DPad {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 sink,
                             )?;
@@ -3244,12 +3266,13 @@ impl KeymapperEngine {
                             state.moving = false;
                             state.activated_at = None;
                             state.last_input_at = None;
-                            overlay_changed = true;
+                            if !aim_locked_now {
+                                overlay_changed = true;
+                            }
                         }
                     }
                 }
                 RuntimeControl::AimPanShoot {
-                    id,
                     anchor,
                     suspend_bindings,
                     fire_bindings,
@@ -3268,6 +3291,7 @@ impl KeymapperEngine {
                         state.pan_settle_until = None;
                         state.pending_dx = 0.0;
                         state.pending_dy = 0.0;
+                        state.pending_from_recenter = false;
                         state.recenter_dir = (0, 0);
                         state.ema_vel_pct_per_ms = 0.0;
                         if state.locked {
@@ -3276,7 +3300,7 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             self.pool.begin(
                                 SlotOwner::AimPan {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -3295,7 +3319,7 @@ impl KeymapperEngine {
                         state.fire_active = false;
                         self.pool.end(
                             &SlotOwner::AimFire {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             sink,
                         )?;
@@ -3310,6 +3334,7 @@ impl KeymapperEngine {
                         state.pan_settle_until = None;
                         state.pending_dx = 0.0;
                         state.pending_dy = 0.0;
+                        state.pending_from_recenter = false;
                         state.recenter_dir = (0, 0);
                         state.ema_vel_pct_per_ms = 0.0;
                         if state.locked && !state.suspended {
@@ -3318,13 +3343,13 @@ impl KeymapperEngine {
                             let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
                             self.pool.end(
                                 &SlotOwner::AimPan {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 sink,
                             )?;
                             self.pool.begin(
                                 SlotOwner::AimPan {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 gx,
                                 gy,
@@ -3345,7 +3370,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::FreeLook {
-                    id,
                     input_mode,
                     hold_bindings,
                     dir_bindings,
@@ -3359,7 +3383,7 @@ impl KeymapperEngine {
                     {
                         self.pool.end(
                             &SlotOwner::FreeLook {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             sink,
                         )?;
@@ -3369,9 +3393,9 @@ impl KeymapperEngine {
                         overlay_changed = true;
                     } else if *input_mode == FreeLookInputMode::Keyboard {
                         let mut touched = false;
-                        for (idx, b) in dir_bindings.iter().enumerate() {
+                        for (didx, b) in dir_bindings.iter().enumerate() {
                             if any_involves(b, token) {
-                                state.dir_held[idx] = any_held(b, &self.pressed_tokens);
+                                state.dir_held[didx] = any_held(b, &self.pressed_tokens);
                                 touched = true;
                             }
                         }
@@ -3380,7 +3404,7 @@ impl KeymapperEngine {
                             if state.active && !state.dir_held.iter().any(|&h| h) {
                                 self.pool.end(
                                     &SlotOwner::FreeLook {
-                                        control_id: id.clone(),
+                                        control_idx: ctrl_idx,
                                     },
                                     sink,
                                 )?;
@@ -3392,7 +3416,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Swipe {
-                    id,
                     cancel_on_release,
                     bindings,
                     state,
@@ -3403,19 +3426,19 @@ impl KeymapperEngine {
                         if state.active && (state.holding_end || *cancel_on_release) {
                             self.pool.end(
                                 &SlotOwner::Swipe {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 sink,
                             )?;
                             state.active = false;
                             state.holding_end = false;
+                            state.last_tick_at = None;
                             overlay_changed = true;
                         }
                         consumed = true;
                     }
                 }
                 RuntimeControl::Zoom {
-                    id,
                     in_bindings,
                     out_bindings,
                     state,
@@ -3434,7 +3457,7 @@ impl KeymapperEngine {
                         consumed = true;
                         state.direction = (state.in_held as i32 - state.out_held as i32) as f64;
                         if state.active && state.direction == 0.0 {
-                            release_zoom_slots(id, &mut self.pool, sink)?;
+                            release_zoom_slots(ctrl_idx, &mut self.pool, sink)?;
                             state.active = false;
                             state.idle_release_at = None;
                             overlay_changed = true;
@@ -3442,7 +3465,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::MobaDPad {
-                    id,
                     move_bindings,
                     state,
                     ..
@@ -3455,7 +3477,7 @@ impl KeymapperEngine {
                         if state.active && state.expire_at.is_none() {
                             self.pool.end(
                                 &SlotOwner::MobaDPad {
-                                    control_id: id.clone(),
+                                    control_idx: ctrl_idx,
                                 },
                                 sink,
                             )?;
@@ -3465,7 +3487,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::MobaSkillPad {
-                    id,
                     bindings,
                     min_skill_time_ms,
                     state,
@@ -3487,11 +3508,12 @@ impl KeymapperEngine {
                                     } else {
                                         self.pool.end(
                                             &SlotOwner::MobaSkill {
-                                                control_id: id.clone(),
+                                                control_idx: ctrl_idx,
                                             },
                                             sink,
                                         )?;
                                         state.phase = SkillPhase::Idle;
+                                        state.last_tick_at = None;
                                         overlay_changed = true;
                                     }
                                 }
@@ -3504,7 +3526,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::Rotate {
-                    id,
                     cw_bindings,
                     ccw_bindings,
                     state,
@@ -3522,7 +3543,7 @@ impl KeymapperEngine {
                     if touched {
                         consumed = true;
                         if state.active && !state.cw_held && !state.ccw_held {
-                            release_rotate_slots(id, &mut self.pool, sink)?;
+                            release_rotate_slots(ctrl_idx, &mut self.pool, sink)?;
                             state.active = false;
                             overlay_changed = true;
                         }
@@ -3534,9 +3555,9 @@ impl KeymapperEngine {
                     ..
                 } => {
                     let mut touched = false;
-                    for (idx, b) in dir_bindings.iter().enumerate() {
+                    for (didx, b) in dir_bindings.iter().enumerate() {
                         if any_involves(b, token) {
-                            state.dir_held[idx] = any_held(b, &self.pressed_tokens);
+                            state.dir_held[didx] = any_held(b, &self.pressed_tokens);
                             state.last_tick_at = Some(now);
                             touched = true;
                         }
@@ -3574,7 +3595,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::GamepadBinding {
-                    id,
                     token: gp_tok,
                     controller_slot,
                     active,
@@ -3589,7 +3609,7 @@ impl KeymapperEngine {
                         *active = false;
                         self.pool.end(
                             &SlotOwner::Gamepad {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             sink,
                         )?;
@@ -3614,10 +3634,10 @@ impl KeymapperEngine {
         sink: &mut dyn InputSink,
     ) -> Result<(), InputError> {
         let vp = self.viewport;
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             match &mut meta.runtime {
                 RuntimeControl::AimPanShoot {
-                    id,
                     anchor,
                     sensitivity_x,
                     sensitivity_ratio_y,
@@ -3673,7 +3693,7 @@ impl KeymapperEngine {
                         *anchor
                     };
                     apply_pan_delta(
-                        id,
+                        ctrl_idx,
                         active_anchor,
                         sx,
                         sy,
@@ -3688,7 +3708,6 @@ impl KeymapperEngine {
                     )?;
                 }
                 RuntimeControl::FreeLook {
-                    id,
                     anchor,
                     input_mode: FreeLookInputMode::Mouse,
                     sensitivity,
@@ -3698,7 +3717,7 @@ impl KeymapperEngine {
                     ..
                 } if state.active => {
                     let owner = SlotOwner::FreeLook {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if !dx.is_finite() || !dy.is_finite() {
                         continue;
@@ -3761,9 +3780,9 @@ impl KeymapperEngine {
         let mut wheel_consumed = false;
 
         // First offer scroll events to Zoom primitives matching their modifier.
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             if let RuntimeControl::Zoom {
-                id,
                 center,
                 spread_a,
                 spread_b,
@@ -3782,7 +3801,7 @@ impl KeymapperEngine {
                         state.active = true;
                         state.progress = 0.5;
                         begin_zoom_slots(
-                            id,
+                            ctrl_idx,
                             *center,
                             *spread_a,
                             *spread_b,
@@ -3796,7 +3815,7 @@ impl KeymapperEngine {
                     state.progress = (state.progress + step).clamp(0.0, 1.0);
                     state.idle_release_at = Some(now + Duration::from_millis(ZOOM_WHEEL_IDLE_MS));
                     update_zoom_slots(
-                        id,
+                        ctrl_idx,
                         *center,
                         *spread_a,
                         *spread_b,
@@ -3817,14 +3836,14 @@ impl KeymapperEngine {
         }
 
         // Otherwise drive Scroll primitives.
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
             if let RuntimeControl::Scroll {
-                id,
                 anchor,
                 speed,
                 amplitude,
                 consume_wheel,
                 state,
+                ..
             } = &mut meta.runtime
             {
                 if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
@@ -3839,12 +3858,13 @@ impl KeymapperEngine {
                 state.end_x = end_x;
                 state.end_y = end_y;
                 state.started_at = now;
+                state.last_tick_at = Some(now);
                 state.duration_ms = (dist / (*speed as f64).max(10.0) * 1000.0).max(24.0);
                 state.active = true;
                 let (gx, gy) = vp.norm_to_guest_px(state.start_x, state.start_y);
                 self.pool.begin(
                     SlotOwner::Scroll {
-                        control_id: id.clone(),
+                        control_idx: idx as u16,
                     },
                     gx,
                     gy,
@@ -3867,7 +3887,8 @@ impl KeymapperEngine {
         let vp = self.viewport;
         let aim_locked = self.is_pointer_locked();
 
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             match &mut meta.runtime {
                 RuntimeControl::MobaDPad {
                     hero_origin,
@@ -3883,7 +3904,6 @@ impl KeymapperEngine {
                     }
                 }
                 RuntimeControl::MobaSkillPad {
-                    id,
                     anchor,
                     hero_origin,
                     radius,
@@ -3907,7 +3927,7 @@ impl KeymapperEngine {
                     let (gx, gy) = vp.norm_to_guest_px(ax, ay);
                     self.pool.update(
                         &SlotOwner::MobaSkill {
-                            control_id: id.clone(),
+                            control_idx: ctrl_idx,
                         },
                         gx,
                         gy,
@@ -3915,7 +3935,6 @@ impl KeymapperEngine {
                     )?;
                 }
                 RuntimeControl::EdgeScroll {
-                    id,
                     center,
                     enabled,
                     margin_x_pct,
@@ -3940,7 +3959,7 @@ impl KeymapperEngine {
                         0.0
                     };
                     let owner = SlotOwner::EdgeScroll {
-                        control_id: id.clone(),
+                        control_idx: ctrl_idx,
                     };
                     if dir_x != 0.0 || dir_y != 0.0 {
                         state.dir_x = dir_x;
@@ -3969,16 +3988,17 @@ impl KeymapperEngine {
 
     fn confirm_manual_moba_skills(&mut self, sink: &mut dyn InputSink) -> Result<(), InputError> {
         let mut changed = false;
-        for meta in &mut self.controls {
-            if let RuntimeControl::MobaSkillPad { id, state, .. } = &mut meta.runtime {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            if let RuntimeControl::MobaSkillPad { state, .. } = &mut meta.runtime {
                 if state.phase == SkillPhase::PreviewHold {
                     self.pool.end(
                         &SlotOwner::MobaSkill {
-                            control_id: id.clone(),
+                            control_idx: idx as u16,
                         },
                         sink,
                     )?;
                     state.phase = SkillPhase::Idle;
+                    state.last_tick_at = None;
                     changed = true;
                 }
             }
@@ -4009,9 +4029,10 @@ impl KeymapperEngine {
             self.pool.end(&SlotOwner::DirectPointer, sink)?;
         }
         let vp = self.viewport;
-        for meta in &mut self.controls {
+        for (idx, meta) in self.controls.iter_mut().enumerate() {
+            let ctrl_idx = idx as u16;
             if let RuntimeControl::AimPanShoot {
-                id, anchor, state, ..
+                anchor, state, ..
             } = &mut meta.runtime
             {
                 if state.locked == locked {
@@ -4023,10 +4044,11 @@ impl KeymapperEngine {
                 state.pan_settle_until = None;
                 state.pending_dx = 0.0;
                 state.pending_dy = 0.0;
+                state.pending_from_recenter = false;
                 state.recenter_dir = (0, 0);
                 state.ema_vel_pct_per_ms = 0.0;
                 let owner = SlotOwner::AimPan {
-                    control_id: id.clone(),
+                    control_idx: ctrl_idx,
                 };
                 if locked {
                     state.cur_x = anchor.x as f64;
@@ -4043,7 +4065,7 @@ impl KeymapperEngine {
                         state.fire_active = false;
                         self.pool.end(
                             &SlotOwner::AimFire {
-                                control_id: id.clone(),
+                                control_idx: ctrl_idx,
                             },
                             sink,
                         )?;
@@ -4085,10 +4107,8 @@ impl KeymapperEngine {
 }
 
 fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> RuntimeControl {
-    let id = item.id.clone();
     match &item.kind {
         ControlKind::Tap { anchor, keys } => RuntimeControl::Tap {
-            id,
             anchor: *anchor,
             bindings: compile_bindings(keys),
             active: false,
@@ -4100,7 +4120,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             delay_ms,
             repeat_until_release,
         } => RuntimeControl::RepeatedTap {
-            id,
             anchor: *anchor,
             bindings: compile_bindings(keys),
             count: *count,
@@ -4133,7 +4152,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                 .collect();
             let mod_held = vec![false; mods.len()];
             RuntimeControl::DPad {
-                id,
                 center: *center,
                 radius: *radius,
                 speed: *speed,
@@ -4186,7 +4204,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                 None => (Vec::new(), 1.0, true),
             };
             RuntimeControl::AimPanShoot {
-                id,
                 anchor: *anchor,
                 toggle_bindings: compile_bindings(toggle_keys),
                 suspend_bindings: compile_bindings(suspend_keys),
@@ -4218,6 +4235,7 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                     pan_settle_until: None,
                     pending_dx: 0.0,
                     pending_dy: 0.0,
+                    pending_from_recenter: false,
                     recenter_dir: (0, 0),
                     ema_vel_pct_per_ms: 0.0,
                     last_pan_emit_at: None,
@@ -4237,7 +4255,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             mouse_acceleration,
             edge_reset_ms,
         } => RuntimeControl::FreeLook {
-            id,
             anchor: *anchor,
             input_mode: *input_mode,
             hold_bindings: compile_bindings(hold_keys),
@@ -4265,7 +4282,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             cancel_on_release,
             keys,
         } => RuntimeControl::Swipe {
-            id,
             start: *start,
             end: *end,
             speed: *speed,
@@ -4276,6 +4292,7 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                 active: false,
                 key_held: false,
                 started_at: Instant::now(),
+                last_tick_at: None,
                 duration_ms: 100.0,
                 holding_end: false,
                 cur_x: start.x as f64,
@@ -4294,7 +4311,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             acceleration,
             consume_wheel,
         } => RuntimeControl::Zoom {
-            id,
             center: *center,
             spread_a: *spread_a,
             spread_b: *spread_b,
@@ -4323,7 +4339,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             dpad_speed,
             hero_speed,
         } => RuntimeControl::MobaDPad {
-            id,
             center: *center,
             radius: *radius,
             hero_origin: *hero_origin,
@@ -4369,7 +4384,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                 None => (false, None, Vec::new(), 300.0, false, 150),
             };
             RuntimeControl::MobaSkillPad {
-                id,
                 anchor: *anchor,
                 hero_origin: hero_origin.unwrap_or(fallback_hero_origin),
                 radius: *radius,
@@ -4393,6 +4407,7 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                     effective_mode: *cast_mode,
                     started_at: None,
                     phase_at: None,
+                    last_tick_at: None,
                     cur_x: anchor.x as f64,
                     cur_y: anchor.y as f64,
                     cancel_start_x: anchor.x as f64,
@@ -4409,7 +4424,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             speed,
             activation_delay_ms,
         } => RuntimeControl::Rotate {
-            id,
             center: *center,
             radius: *radius,
             starting_angle_deg: *starting_angle_deg,
@@ -4437,7 +4451,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             speed_up_factor,
             speed_up_wait_ms,
         } => RuntimeControl::EdgeScroll {
-            id,
             center: *center,
             enabled: *enabled,
             velocity_x: *velocity_x,
@@ -4464,7 +4477,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             amplitude,
             consume_wheel,
         } => RuntimeControl::Scroll {
-            id,
             anchor: *anchor,
             speed: *speed,
             amplitude: *amplitude,
@@ -4472,6 +4484,7 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             state: ScrollGestureState {
                 active: false,
                 started_at: Instant::now(),
+                last_tick_at: None,
                 duration_ms: 80.0,
                 start_x: anchor.x as f64,
                 start_y: anchor.y as f64,
@@ -4505,7 +4518,7 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             on_release,
         } => {
             let (press_ops, inline_rel) = parse_script_split(on_press).unwrap_or_else(|err| {
-                tracing::warn!(control = %id, ?err, "ignoring invalid script lines");
+                tracing::warn!(control = %item.id, ?err, "ignoring invalid script lines");
                 (Vec::new(), Vec::new())
             });
             let mut rel_ops = inline_rel;
@@ -4513,7 +4526,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
                 rel_ops.extend(extra_rel);
             }
             RuntimeControl::Script {
-                id,
                 bindings: compile_bindings(keys),
                 state: ScriptState {
                     anchor: *anchor,
@@ -4531,7 +4543,6 @@ fn build_runtime_control(item: &ControlItem, fallback_hero_origin: Point2D) -> R
             radius,
             axis_sensitivity,
         } => RuntimeControl::GamepadBinding {
-            id,
             anchor: *anchor,
             token: normalize_binding_token(gamepad_button),
             controller_slot: *controller_slot,
@@ -4681,7 +4692,7 @@ fn aim_needs_idle_recenter(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_pan_delta(
-    id: &str,
+    control_idx: u16,
     anchor: Point2D,
     dx: f64,
     dy: f64,
@@ -4725,11 +4736,13 @@ fn apply_pan_delta(
     let has_pending = state.pending_dx.abs() > 1e-4 || state.pending_dy.abs() > 1e-4;
     let pacing_wait =
         state.pan_down && state.last_pan_emit_at.is_some_and(|t| now < t + pan_interval);
-    if state.recenter_at.is_some()
-        || state.pan_settle_until.is_some_and(|t| now < t)
-        || has_pending
-        || pacing_wait
-    {
+    let in_recenter_gap = state.recenter_at.is_some()
+        || !state.pan_down
+        || state.pan_settle_until.is_some_and(|t| now < t);
+    if in_recenter_gap || has_pending || pacing_wait {
+        if in_recenter_gap {
+            state.pending_from_recenter = true;
+        }
         state.pending_dx =
             (state.pending_dx + dx).clamp(-AIM_PENDING_CLAMP_PCT, AIM_PENDING_CLAMP_PCT);
         state.pending_dy =
@@ -4737,7 +4750,7 @@ fn apply_pan_delta(
         return Ok(());
     }
     apply_pan_step_direct(
-        id,
+        control_idx,
         anchor,
         dx,
         dy,
@@ -4753,7 +4766,7 @@ fn apply_pan_delta(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_pan_step_direct(
-    id: &str,
+    control_idx: u16,
     anchor: Point2D,
     dx: f64,
     dy: f64,
@@ -4765,9 +4778,7 @@ fn apply_pan_step_direct(
     pool: &mut TouchPool,
     sink: &mut dyn InputSink,
 ) -> Result<(), InputError> {
-    let owner = SlotOwner::AimPan {
-        control_id: id.to_string(),
-    };
+    let owner = SlotOwner::AimPan { control_idx };
     let (min_x, max_x, min_y, max_y) = safe_camera_bounds(anchor, edge_margin_pct);
     if !state.pan_down {
         let (ax, ay) = compute_recenter_anchor(anchor, min_x, max_x, min_y, max_y, (0, 0));
@@ -4776,7 +4787,8 @@ fn apply_pan_step_direct(
         let (gx, gy) = vp.norm_to_guest_px(state.cur_x, state.cur_y);
         pool.begin_excluding_slot(owner, gx, gy, state.last_pan_slot, sink)?;
         state.pan_down = true;
-        state.last_pan_emit_at = Some(now);
+        state.last_pan_emit_at = None;
+        state.pending_from_recenter = true;
         state.pending_dx =
             (state.pending_dx + dx).clamp(-AIM_PENDING_CLAMP_PCT, AIM_PENDING_CLAMP_PCT);
         state.pending_dy =
@@ -4808,6 +4820,7 @@ fn apply_pan_step_direct(
         state.pan_down = false;
         state.pan_settle_until = None;
         state.recenter_dir = (dir_x, dir_y);
+        state.pending_from_recenter = true;
         state.pending_dx =
             (state.pending_dx + dx).clamp(-AIM_PENDING_CLAMP_PCT, AIM_PENDING_CLAMP_PCT);
         state.pending_dy =
@@ -4888,7 +4901,7 @@ fn zoom_finger_positions(
 
 #[allow(clippy::too_many_arguments)]
 fn begin_zoom_slots(
-    id: &str,
+    control_idx: u16,
     center: Point2D,
     spread_a: Point2D,
     spread_b: Point2D,
@@ -4903,7 +4916,7 @@ fn begin_zoom_slots(
     let (bx, by) = vp.norm_to_guest_px(b.0, b.1);
     pool.begin(
         SlotOwner::Zoom {
-            control_id: id.to_string(),
+            control_idx,
             finger: 0,
         },
         ax,
@@ -4912,7 +4925,7 @@ fn begin_zoom_slots(
     )?;
     pool.begin(
         SlotOwner::Zoom {
-            control_id: id.to_string(),
+            control_idx,
             finger: 1,
         },
         bx,
@@ -4924,7 +4937,7 @@ fn begin_zoom_slots(
 
 #[allow(clippy::too_many_arguments)]
 fn update_zoom_slots(
-    id: &str,
+    control_idx: u16,
     center: Point2D,
     spread_a: Point2D,
     spread_b: Point2D,
@@ -4939,7 +4952,7 @@ fn update_zoom_slots(
     let (bx, by) = vp.norm_to_guest_px(b.0, b.1);
     pool.update(
         &SlotOwner::Zoom {
-            control_id: id.to_string(),
+            control_idx,
             finger: 0,
         },
         ax,
@@ -4948,7 +4961,7 @@ fn update_zoom_slots(
     )?;
     pool.update(
         &SlotOwner::Zoom {
-            control_id: id.to_string(),
+            control_idx,
             finger: 1,
         },
         bx,
@@ -4959,20 +4972,20 @@ fn update_zoom_slots(
 }
 
 fn release_zoom_slots(
-    id: &str,
+    control_idx: u16,
     pool: &mut TouchPool,
     sink: &mut dyn InputSink,
 ) -> Result<(), InputError> {
     pool.end(
         &SlotOwner::Zoom {
-            control_id: id.to_string(),
+            control_idx,
             finger: 0,
         },
         sink,
     )?;
     pool.end(
         &SlotOwner::Zoom {
-            control_id: id.to_string(),
+            control_idx,
             finger: 1,
         },
         sink,
@@ -4997,7 +5010,7 @@ fn rotate_finger_positions(center: Point2D, radius: f32, angle_deg: f64) -> ((f6
 }
 
 fn begin_rotate_slots(
-    id: &str,
+    control_idx: u16,
     center: Point2D,
     radius: f32,
     angle_deg: f64,
@@ -5010,7 +5023,7 @@ fn begin_rotate_slots(
     let (bx, by) = vp.norm_to_guest_px(b.0, b.1);
     pool.begin(
         SlotOwner::Rotate {
-            control_id: id.to_string(),
+            control_idx,
             finger: 0,
         },
         ax,
@@ -5019,7 +5032,7 @@ fn begin_rotate_slots(
     )?;
     pool.begin(
         SlotOwner::Rotate {
-            control_id: id.to_string(),
+            control_idx,
             finger: 1,
         },
         bx,
@@ -5030,7 +5043,7 @@ fn begin_rotate_slots(
 }
 
 fn update_rotate_slots(
-    id: &str,
+    control_idx: u16,
     center: Point2D,
     radius: f32,
     angle_deg: f64,
@@ -5043,7 +5056,7 @@ fn update_rotate_slots(
     let (bx, by) = vp.norm_to_guest_px(b.0, b.1);
     pool.update(
         &SlotOwner::Rotate {
-            control_id: id.to_string(),
+            control_idx,
             finger: 0,
         },
         ax,
@@ -5052,7 +5065,7 @@ fn update_rotate_slots(
     )?;
     pool.update(
         &SlotOwner::Rotate {
-            control_id: id.to_string(),
+            control_idx,
             finger: 1,
         },
         bx,
@@ -5063,20 +5076,20 @@ fn update_rotate_slots(
 }
 
 fn release_rotate_slots(
-    id: &str,
+    control_idx: u16,
     pool: &mut TouchPool,
     sink: &mut dyn InputSink,
 ) -> Result<(), InputError> {
     pool.end(
         &SlotOwner::Rotate {
-            control_id: id.to_string(),
+            control_idx,
             finger: 0,
         },
         sink,
     )?;
     pool.end(
         &SlotOwner::Rotate {
-            control_id: id.to_string(),
+            control_idx,
             finger: 1,
         },
         sink,
@@ -5446,7 +5459,7 @@ fn parse_script_block(lines: &[String]) -> Result<Vec<ScriptOp>, InputError> {
 }
 
 fn advance_script(
-    control_id: &str,
+    control_idx: u16,
     state: &mut ScriptState,
     now: Instant,
     cursor: (f64, f64),
@@ -5464,7 +5477,7 @@ fn advance_script(
         || active.steps_executed >= MAX_SCRIPT_STEPS
         || active.iterations_executed >= MAX_SCRIPT_ITERATIONS
     {
-        cleanup_script(control_id, state, pool, sink)?;
+        cleanup_script(control_idx, state, pool, sink)?;
         return Ok(None);
     }
 
@@ -5478,7 +5491,7 @@ fn advance_script(
         for s in release {
             pool.end(
                 &SlotOwner::Script {
-                    control_id: control_id.to_string(),
+                    control_idx,
                     slot_hint: s,
                 },
                 sink,
@@ -5488,21 +5501,23 @@ fn advance_script(
     }
 
     // Advance active polyline swipe.
-    if let Some(sw) = active.active_swipe.clone() {
+    if let Some(sw) = active.active_swipe.as_mut() {
         let elapsed = now.saturating_duration_since(sw.started_at).as_secs_f64() * 1000.0;
         let t = (elapsed / sw.duration_ms.max(1.0)).clamp(0.0, 1.0);
         let (ix, iy) = sample_polyline(&sw.points, t);
         let (gx, gy) = vp.norm_to_guest_px(ix, iy);
+        let slot = sw.slot;
         let owner = SlotOwner::Script {
-            control_id: control_id.to_string(),
-            slot_hint: sw.slot,
+            control_idx,
+            slot_hint: slot,
         };
         pool.update(&owner, gx, gy, sink)?;
         if t < 1.0 {
+            sw.last_tick_at = Some(now);
             return Ok(None);
         }
         pool.end_at(&owner, gx, gy, sink)?;
-        active.held_slots.remove(&sw.slot);
+        active.held_slots.remove(&slot);
         active.active_swipe = None;
     }
 
@@ -5517,14 +5532,14 @@ fn advance_script(
         if active.steps_executed >= MAX_SCRIPT_STEPS
             || active.iterations_executed >= MAX_SCRIPT_ITERATIONS
         {
-            cleanup_script(control_id, state, pool, sink)?;
+            cleanup_script(control_idx, state, pool, sink)?;
             return Ok(None);
         }
         if frame.ip >= frame.ops.len() {
             if frame.is_loop {
                 active.iterations_executed = active.iterations_executed.saturating_add(1);
                 if active.iterations_executed >= MAX_SCRIPT_ITERATIONS {
-                    cleanup_script(control_id, state, pool, sink)?;
+                    cleanup_script(control_idx, state, pool, sink)?;
                     return Ok(None);
                 }
                 let repeat = match frame.remaining_loops.as_mut() {
@@ -5569,7 +5584,7 @@ fn advance_script(
                     let (gx, gy) = vp.norm_to_guest_px(x, y);
                     pool.begin(
                         SlotOwner::Script {
-                            control_id: control_id.to_string(),
+                            control_idx,
                             slot_hint: slot,
                         },
                         gx,
@@ -5587,7 +5602,7 @@ fn advance_script(
                 let (gx, gy) = vp.norm_to_guest_px(anchor.x as f64, anchor.y as f64);
                 pool.begin(
                     SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: 0,
                     },
                     gx,
@@ -5607,7 +5622,7 @@ fn advance_script(
                     let (gx, gy) = vp.norm_to_guest_px(sx, sy);
                     pool.begin(
                         SlotOwner::Script {
-                            control_id: control_id.to_string(),
+                            control_idx,
                             slot_hint: 0,
                         },
                         gx,
@@ -5618,6 +5633,7 @@ fn advance_script(
                     active.active_swipe = Some(ScriptSwipeState {
                         points,
                         started_at: now,
+                        last_tick_at: Some(now),
                         duration_ms: duration_ms as f64,
                         slot: 0,
                     });
@@ -5628,7 +5644,7 @@ fn advance_script(
                 let (gx, gy) = vp.norm_to_guest_px(x, y);
                 pool.begin(
                     SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: slot,
                     },
                     gx,
@@ -5641,7 +5657,7 @@ fn advance_script(
                 let (gx, gy) = vp.norm_to_guest_px(x, y);
                 pool.update(
                     &SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: slot,
                     },
                     gx,
@@ -5652,7 +5668,7 @@ fn advance_script(
             ScriptOp::TouchUp { slot } => {
                 pool.end(
                     &SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: slot,
                     },
                     sink,
@@ -5668,7 +5684,7 @@ fn advance_script(
                 let (gx2, gy2) = vp.norm_to_guest_px(x2, y2);
                 pool.begin(
                     SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: 0,
                     },
                     gx1,
@@ -5677,7 +5693,7 @@ fn advance_script(
                 )?;
                 pool.begin(
                     SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: 1,
                     },
                     gx2,
@@ -5693,7 +5709,7 @@ fn advance_script(
                 let (gx, gy) = vp.norm_to_guest_px(x, y);
                 pool.begin(
                     SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: 0,
                     },
                     gx,
@@ -5706,7 +5722,7 @@ fn advance_script(
                 let (gx, gy) = vp.norm_to_guest_px(x, y);
                 pool.update(
                     &SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: 0,
                     },
                     gx,
@@ -5718,7 +5734,7 @@ fn advance_script(
                 let (gx, gy) = vp.norm_to_guest_px(x, y);
                 pool.end_at(
                     &SlotOwner::Script {
-                        control_id: control_id.to_string(),
+                        control_idx,
                         slot_hint: 0,
                     },
                     gx,
@@ -5779,7 +5795,7 @@ fn advance_script(
                 }
             }
             ScriptOp::Abort => {
-                cleanup_script(control_id, state, pool, sink)?;
+                cleanup_script(control_idx, state, pool, sink)?;
                 return Ok(None);
             }
             ScriptOp::EnterShoot => return Ok(Some(ScriptAimAction::Enter)),
@@ -5791,12 +5807,12 @@ fn advance_script(
         }
     }
 
-    cleanup_script(control_id, state, pool, sink)?;
+    cleanup_script(control_idx, state, pool, sink)?;
     Ok(None)
 }
 
 fn cleanup_script(
-    control_id: &str,
+    control_idx: u16,
     state: &mut ScriptState,
     pool: &mut TouchPool,
     sink: &mut dyn InputSink,
@@ -5805,7 +5821,7 @@ fn cleanup_script(
         for s in done.held_slots {
             pool.end(
                 &SlotOwner::Script {
-                    control_id: control_id.to_string(),
+                    control_idx,
                     slot_hint: s,
                 },
                 sink,

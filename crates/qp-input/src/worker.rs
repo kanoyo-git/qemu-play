@@ -24,7 +24,6 @@ use crate::InputError;
 
 const GAMEPAD_POLL_CONNECTED: Duration = Duration::from_millis(4);
 const GAMEPAD_POLL_IDLE: Duration = Duration::from_millis(250);
-const PAN_COALESCE_INTERVAL: Duration = Duration::from_millis(crate::engine::PAN_STEP_INTERVAL_MS);
 
 fn is_pan_barrier(cmd: &RuntimeCommand) -> bool {
     matches!(
@@ -32,6 +31,7 @@ fn is_pan_barrier(cmd: &RuntimeCommand) -> bool {
         RuntimeCommand::Flush(_)
             | RuntimeCommand::Shutdown
             | RuntimeCommand::SetScheme { .. }
+            | RuntimeCommand::SetSchemeAsync(_)
             | RuntimeCommand::SetAppPackage { .. }
             | RuntimeCommand::Host(
                 HostInputEvent::FocusChanged(_)
@@ -40,6 +40,7 @@ fn is_pan_barrier(cmd: &RuntimeCommand) -> bool {
                     | HostInputEvent::ToggleAimLock
                     | HostInputEvent::SwitchScheme(_)
                     | HostInputEvent::LoadAppScheme { .. }
+                    | HostInputEvent::MouseButton { down: true, .. }
             )
     )
 }
@@ -54,6 +55,8 @@ pub struct InputRuntimeConfig {
     pub subpixel_touch: bool,
     pub gamepad: GamepadConfig,
     pub sync_registry: Option<Arc<Mutex<SyncRegistry>>>,
+    /// Optional hook run at the start of the spawned input worker thread (affinity/nice/timerslack).
+    pub on_thread_start: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl InputRuntimeConfig {
@@ -72,6 +75,7 @@ impl InputRuntimeConfig {
             subpixel_touch: false,
             gamepad,
             sync_registry: None,
+            on_thread_start: None,
         }
     }
 }
@@ -82,6 +86,7 @@ enum RuntimeCommand {
         file: ControlSchemeFile,
         reply: Sender<Result<(), InputError>>,
     },
+    SetSchemeAsync(ControlSchemeFile),
     SetAppPackage {
         package: String,
         reply: Sender<Result<(), InputError>>,
@@ -226,6 +231,13 @@ impl InputHandle {
             .send(RuntimeCommand::SetScheme { file, reply })
             .map_err(|_| InputError::ChannelClosed)?;
         rx.recv().map_err(|_| InputError::ChannelClosed)?
+    }
+
+    /// Replaces the active control scheme without waiting for a worker reply.
+    pub fn set_scheme_async(&self, file: ControlSchemeFile) -> Result<(), InputError> {
+        self.tx
+            .send(RuntimeCommand::SetSchemeAsync(file))
+            .map_err(|_| InputError::ChannelClosed)
     }
 
     pub fn set_app_package(&self, package: impl Into<String>) -> Result<(), InputError> {
@@ -424,9 +436,13 @@ impl InputRuntime {
         });
 
         let thread_shared = Arc::clone(&shared);
+        let on_thread_start = config.on_thread_start;
         let thread = thread::Builder::new()
             .name(format!("qp-input-{}", config.instance_id.as_str()))
             .spawn(move || {
+                if let Some(hook) = on_thread_start {
+                    hook();
+                }
                 run_worker_loop(engine, config.gamepad, sync, sink, rx, thread_shared);
             })
             .map_err(InputError::ThreadSpawn)?;
@@ -503,15 +519,14 @@ fn run_worker_loop<S: InputSink>(
     let mut gp_buf = Vec::with_capacity(16);
     let mut next_gp_poll_at: Option<Instant> = gamepad.is_available().then(Instant::now);
     *shared.connected_gamepads.write() = gamepad.connected_controllers();
-    let mut pending_pan: Option<(f64, f64)> = None;
-    let mut next_pan_flush_dl: Option<Instant> = None;
-    let mut last_pan_sent_at: Option<Instant> = None;
     let mut pan_stat_window_start = Instant::now();
     let mut pan_stat_rel_in: u64 = 0;
     let mut pan_stat_emits: u64 = 0;
     let mut pan_stat_prev_emit: Option<Instant> = None;
     let mut pan_stat_dt_min_us: u64 = u64::MAX;
     let mut pan_stat_dt_max_us: u64 = 0;
+    let mut last_published_locked = shared.pointer_locked.load(Ordering::Relaxed);
+    let mut last_published_gate = shared.gate_state.load(Ordering::Relaxed);
     let mut batch: Vec<RuntimeCommand> = Vec::with_capacity(32);
     let mut running = true;
 
@@ -531,7 +546,7 @@ fn run_worker_loop<S: InputSink>(
             None
         };
 
-        let earliest = [next_engine_dl, next_macro_dl, next_gp_dl, next_pan_flush_dl]
+        let earliest = [next_engine_dl, next_macro_dl, next_gp_dl]
             .into_iter()
             .flatten()
             .min();
@@ -569,32 +584,32 @@ fn run_worker_loop<S: InputSink>(
                 continue;
             }
             if is_pan_barrier(&cmd) {
-                if batch_pan.is_some() || pending_pan.is_some() {
-                    let (px, py) = pending_pan.take().unwrap_or((0.0, 0.0));
-                    let (bx, by) = batch_pan.take().unwrap_or((0.0, 0.0));
-                    let (tx, ty) = (px + bx, py + by);
-                    next_pan_flush_dl = None;
-                    if tx != 0.0 || ty != 0.0 {
+                if let Some((bx, by)) = batch_pan.take() {
+                    if bx != 0.0 || by != 0.0 {
+                        let pan_now = Instant::now();
+                        if debug_pan {
+                            pan_stat_emits = pan_stat_emits.saturating_add(1);
+                            if let Some(prev) = pan_stat_prev_emit {
+                                let dt_us = pan_now.saturating_duration_since(prev).as_micros() as u64;
+                                pan_stat_dt_min_us = pan_stat_dt_min_us.min(dt_us);
+                                pan_stat_dt_max_us = pan_stat_dt_max_us.max(dt_us);
+                            }
+                            pan_stat_prev_emit = Some(pan_now);
+                        }
                         let _ = handle_command(
-                            RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: tx, dy: ty }),
-                            batch_now,
+                            RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: bx, dy: by }),
+                            pan_now,
                             &mut engine,
                             &mut recorder,
                             &mut macro_player,
                             &mut gamepad,
                             &mut msink,
                             &shared,
+                            &mut last_published_locked,
+                            &mut last_published_gate,
                         );
-                        if !engine.is_pan_buffering() {
-                            last_pan_sent_at = engine.active_pan_last_emit_at();
-                        }
                     }
                 }
-            } else if let Some((bx, by)) = batch_pan.take() {
-                // Non-barrier events (clicks, WASD, jump) dispatch immediately while preserving
-                // pending mouse delta for the steady pan cadence.
-                let (px, py) = pending_pan.unwrap_or((0.0, 0.0));
-                pending_pan = Some((px + bx, py + by));
             }
             running = handle_command(
                 cmd,
@@ -605,11 +620,11 @@ fn run_worker_loop<S: InputSink>(
                 &mut gamepad,
                 &mut msink,
                 &shared,
+                &mut last_published_locked,
+                &mut last_published_gate,
             );
             if !engine.is_pointer_locked() {
-                pending_pan = None;
-                next_pan_flush_dl = None;
-                last_pan_sent_at = None;
+                batch_pan = None;
             }
             if !running {
                 break;
@@ -620,87 +635,34 @@ fn run_worker_loop<S: InputSink>(
             break;
         }
 
-        if batch_pan.is_some() || (pending_pan.is_some() && next_pan_flush_dl.is_none()) {
-            let (px, py) = pending_pan.take().unwrap_or((0.0, 0.0));
-            let (bx, by) = batch_pan.take().unwrap_or((0.0, 0.0));
-            let (tx, ty) = (px + bx, py + by);
-            if tx != 0.0 || ty != 0.0 {
-                let can_send_now = last_pan_sent_at
-                    .is_none_or(|t| batch_now.saturating_duration_since(t) >= PAN_COALESCE_INTERVAL);
-                if can_send_now {
-                    next_pan_flush_dl = None;
-                    last_pan_sent_at = Some(batch_now);
-                    if debug_pan {
-                        pan_stat_emits = pan_stat_emits.saturating_add(1);
-                        if let Some(prev) = pan_stat_prev_emit {
-                            let dt_us = batch_now.saturating_duration_since(prev).as_micros() as u64;
-                            pan_stat_dt_min_us = pan_stat_dt_min_us.min(dt_us);
-                            pan_stat_dt_max_us = pan_stat_dt_max_us.max(dt_us);
-                        }
-                        pan_stat_prev_emit = Some(batch_now);
+        if let Some((bx, by)) = batch_pan.take() {
+            if bx != 0.0 || by != 0.0 {
+                let pan_now = Instant::now();
+                if debug_pan {
+                    pan_stat_emits = pan_stat_emits.saturating_add(1);
+                    if let Some(prev) = pan_stat_prev_emit {
+                        let dt_us = pan_now.saturating_duration_since(prev).as_micros() as u64;
+                        pan_stat_dt_min_us = pan_stat_dt_min_us.min(dt_us);
+                        pan_stat_dt_max_us = pan_stat_dt_max_us.max(dt_us);
                     }
-                    let _ = handle_command(
-                        RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: tx, dy: ty }),
-                        batch_now,
-                        &mut engine,
-                        &mut recorder,
-                        &mut macro_player,
-                        &mut gamepad,
-                        &mut msink,
-                        &shared,
-                    );
-                    if !engine.is_pan_buffering() {
-                        last_pan_sent_at = engine.active_pan_last_emit_at().or(last_pan_sent_at);
-                    }
-                } else {
-                    pending_pan = Some((tx, ty));
-                    if next_pan_flush_dl.is_none() {
-                        let base = last_pan_sent_at.unwrap_or(batch_now);
-                        next_pan_flush_dl = Some((base + PAN_COALESCE_INTERVAL).max(batch_now));
-                    }
+                    pan_stat_prev_emit = Some(pan_now);
                 }
+                let _ = handle_command(
+                    RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: bx, dy: by }),
+                    pan_now,
+                    &mut engine,
+                    &mut recorder,
+                    &mut macro_player,
+                    &mut gamepad,
+                    &mut msink,
+                    &shared,
+                    &mut last_published_locked,
+                    &mut last_published_gate,
+                );
             }
         }
 
         let tick_now = Instant::now();
-        if let Some(dl) = next_pan_flush_dl {
-            if tick_now >= dl {
-                next_pan_flush_dl = None;
-                if let Some((px, py)) = pending_pan.take() {
-                    if px != 0.0 || py != 0.0 {
-                        // Advance phase-locked base so timer jitter never accumulates drift.
-                        let next_base = dl.max(
-                            tick_now
-                                .checked_sub(PAN_COALESCE_INTERVAL)
-                                .unwrap_or(dl),
-                        );
-                        last_pan_sent_at = Some(next_base);
-                        if debug_pan {
-                            pan_stat_emits = pan_stat_emits.saturating_add(1);
-                            if let Some(prev) = pan_stat_prev_emit {
-                                let dt_us = tick_now.saturating_duration_since(prev).as_micros() as u64;
-                                pan_stat_dt_min_us = pan_stat_dt_min_us.min(dt_us);
-                                pan_stat_dt_max_us = pan_stat_dt_max_us.max(dt_us);
-                            }
-                            pan_stat_prev_emit = Some(tick_now);
-                        }
-                        let _ = handle_command(
-                            RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: px, dy: py }),
-                            tick_now,
-                            &mut engine,
-                            &mut recorder,
-                            &mut macro_player,
-                            &mut gamepad,
-                            &mut msink,
-                            &shared,
-                        );
-                        if !engine.is_pan_buffering() {
-                        last_pan_sent_at = engine.active_pan_last_emit_at().or(last_pan_sent_at);
-                    }
-                    }
-                }
-            }
-        }
         if debug_pan && tick_now.saturating_duration_since(pan_stat_window_start) >= Duration::from_secs(1) {
             if engine.is_pointer_locked() && pan_stat_rel_in > 0 {
                 let dt_min = if pan_stat_dt_min_us == u64::MAX {
@@ -766,13 +728,6 @@ fn run_worker_loop<S: InputSink>(
         if let Err(err) = engine.tick(tick_now, &mut msink) {
             tracing::warn!(?err, "keymapper tick failed");
         }
-        if engine.is_pointer_locked() {
-            if let Some(emitted_at) = engine.active_pan_last_emit_at() {
-                last_pan_sent_at = Some(
-                    last_pan_sent_at.map_or(emitted_at, |prev| prev.max(emitted_at)),
-                );
-            }
-        }
         let vp = engine.viewport();
         match macro_player.tick(tick_now, &vp, engine.touch_pool_mut(), &mut msink) {
             Ok(changed) => {
@@ -785,16 +740,12 @@ fn run_worker_loop<S: InputSink>(
             }
         }
 
-        // Update atomic/snapshot state only when values actually changed.
-        shared
-            .pointer_locked
-            .store(engine.is_pointer_locked(), Ordering::Release);
-        shared
-            .gate_state
-            .store(engine.gate_state() as u8, Ordering::Release);
-        if engine.take_overlay_dirty() {
-            shared.publish_overlay(engine.overlay_snapshot());
-        }
+        publish_dirty_shared(
+            &mut engine,
+            &shared,
+            &mut last_published_locked,
+            &mut last_published_gate,
+        );
     }
 
     // Guaranteed cleanup on shutdown so no virtual fingers or keys stay held in the guest.
@@ -809,6 +760,27 @@ fn run_worker_loop<S: InputSink>(
     shared.publish_sync(msink.sync.visual_state());
 }
 
+fn publish_dirty_shared(
+    engine: &mut KeymapperEngine,
+    shared: &Arc<SharedState>,
+    last_locked: &mut bool,
+    last_gate: &mut u8,
+) {
+    let cur_locked = engine.is_pointer_locked();
+    if cur_locked != *last_locked {
+        *last_locked = cur_locked;
+        shared.pointer_locked.store(cur_locked, Ordering::Release);
+    }
+    let cur_gate = engine.gate_state() as u8;
+    if cur_gate != *last_gate {
+        *last_gate = cur_gate;
+        shared.gate_state.store(cur_gate, Ordering::Release);
+    }
+    if engine.take_overlay_dirty() {
+        shared.publish_overlay(engine.overlay_snapshot());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_command<S: InputSink>(
     cmd: RuntimeCommand,
@@ -819,6 +791,8 @@ fn handle_command<S: InputSink>(
     gamepad: &mut GamepadPoller,
     msink: &mut MirroringSink<S>,
     shared: &Arc<SharedState>,
+    last_locked: &mut bool,
+    last_gate: &mut u8,
 ) -> bool {
     match cmd {
         RuntimeCommand::Host(ev) => {
@@ -833,28 +807,26 @@ fn handle_command<S: InputSink>(
             if let Err(err) = engine.handle_event(ev, now, msink) {
                 tracing::warn!(?err, "failed to process host input event");
             }
-            shared
-                .pointer_locked
-                .store(engine.is_pointer_locked(), Ordering::Release);
-            shared
-                .gate_state
-                .store(engine.gate_state() as u8, Ordering::Release);
-            if engine.take_overlay_dirty() {
-                shared.publish_overlay(engine.overlay_snapshot());
-            }
         }
         RuntimeCommand::SetScheme { file, reply } => {
             let res = engine.replace_scheme_file(file, msink);
             if res.is_ok() {
                 shared.publish_overlay(engine.overlay_snapshot());
             }
+            publish_dirty_shared(engine, shared, last_locked, last_gate);
             let _ = reply.send(res);
+        }
+        RuntimeCommand::SetSchemeAsync(file) => {
+            if let Err(err) = engine.replace_scheme_file(file, msink) {
+                tracing::warn!(?err, "failed to apply preloaded control scheme");
+            }
         }
         RuntimeCommand::SetAppPackage { package, reply } => {
             let res = engine.load_app_scheme(&package, msink);
             if res.is_ok() {
                 shared.publish_overlay(engine.overlay_snapshot());
             }
+            publish_dirty_shared(engine, shared, last_locked, last_gate);
             let _ = reply.send(res);
         }
         RuntimeCommand::SetOverlayOpacity(opacity) => {
@@ -961,6 +933,7 @@ fn handle_command<S: InputSink>(
             }
         }
         RuntimeCommand::Flush(reply) => {
+            publish_dirty_shared(engine, shared, last_locked, last_gate);
             if let Err(err) = msink.flush() {
                 tracing::warn!(?err, "failed to flush input sink");
             }

@@ -41,7 +41,7 @@ use tracing::{debug, warn};
 
 use crate::assets::icon_image;
 use crate::pointer_lock::WaylandPointerLock;
-use crate::state::{AppState, RgbaFrame, UiEvent};
+use crate::state::{AppState, UiEvent};
 
 const FPS_IDLE_DECAY: Duration = Duration::from_millis(1200);
 const SHAKE_DURATION: Duration = Duration::from_millis(2000);
@@ -138,10 +138,13 @@ mod imp {
                 self.last_snapped_seq.set(seq);
                 let now = Instant::now();
                 if let Some(prev) = self.last_snap_at.replace(Some(now)) {
-                    let dt_us = now.duration_since(prev).as_micros().min(u32::MAX as u128) as u32;
-                    let mut dts = self.snap_dts_us.borrow_mut();
-                    if dts.len() < SNAP_SAMPLE_CAP {
-                        dts.push(dt_us);
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let dt_us =
+                            now.duration_since(prev).as_micros().min(u32::MAX as u128) as u32;
+                        let mut dts = self.snap_dts_us.borrow_mut();
+                        if dts.len() < SNAP_SAMPLE_CAP {
+                            dts.push(dt_us);
+                        }
                     }
                 }
                 let count = self.snap_count.get() + 1;
@@ -273,12 +276,10 @@ impl GpuSurface {
     }
 
     pub fn take_snap_timing_stats(&self) -> (usize, f64, f64, f64, f64, f64) {
-        let samples = {
-            let mut dts = self.imp().snap_dts_us.borrow_mut();
-            std::mem::take(&mut *dts)
-        };
-        let n = samples.len();
-        let (p50, p95, p99, max, gt8) = compute_timing_percentiles(&samples);
+        let mut dts = self.imp().snap_dts_us.borrow_mut();
+        let n = dts.len();
+        let (p50, p95, p99, max, gt8) = compute_timing_percentiles(&dts);
+        dts.clear();
         (n, p50, p95, p99, max, gt8)
     }
 
@@ -353,25 +354,24 @@ impl GpuSurface {
         tex.download(&mut buf, stride);
 
         // `gdk_texture_download` writes premultiplied BGRA (CAIRO_FORMAT_ARGB32 native endian).
+        // Swap B/R, force opaque alpha, and flip rows in-place to avoid allocating a second 11 MB buffer.
         let y0_top = imp.y0_top.get();
-        let mut rgba = vec![0u8; buf.len()];
         let h_usize = h as usize;
-        for row in 0..h_usize {
-            let dst_row = if y0_top { h_usize - 1 - row } else { row };
-            let src_slice = &buf[row * stride..(row + 1) * stride];
-            let dst_slice = &mut rgba[dst_row * stride..(dst_row + 1) * stride];
-            for px in 0..(w as usize) {
-                let i = px * 4;
-                let b = src_slice[i];
-                let g = src_slice[i + 1];
-                let r = src_slice[i + 2];
-                dst_slice[i] = r;
-                dst_slice[i + 1] = g;
-                dst_slice[i + 2] = b;
-                dst_slice[i + 3] = 255;
+        if y0_top {
+            let half = h_usize / 2;
+            for row in 0..half {
+                let opp = h_usize - 1 - row;
+                let (top_half, bot_half) = buf.split_at_mut(opp * stride);
+                let top = &mut top_half[row * stride..(row + 1) * stride];
+                let bot = &mut bot_half[..stride];
+                top.swap_with_slice(bot);
             }
         }
-        Some((w as u32, h as u32, rgba))
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Some((w as u32, h as u32, buf))
     }
 }
 
@@ -384,6 +384,7 @@ mod hud_imp {
         pub surface_ref: RefCell<Option<GpuSurface>>,
         pub cached_tex: RefCell<Option<Texture>>,
         pub cached_key: Cell<(i32, i32, i32, u32, u32, u8, bool)>,
+        pub cached_scale: Cell<f64>,
         pub dirty: Cell<bool>,
     }
 
@@ -427,12 +428,18 @@ mod hud_imp {
                 return;
             }
 
-            let scale = widget
-                .native()
-                .and_then(|n| n.surface())
-                .map(|s| s.scale())
-                .unwrap_or_else(|| widget.scale_factor() as f64)
-                .clamp(1.0, 4.0);
+            let scale = if self.cached_scale.get() >= 1.0 {
+                self.cached_scale.get()
+            } else {
+                let s = widget
+                    .native()
+                    .and_then(|n| n.surface())
+                    .map(|s| s.scale())
+                    .unwrap_or_else(|| widget.scale_factor() as f64)
+                    .clamp(1.0, 4.0);
+                self.cached_scale.set(s);
+                s
+            };
             let px_w = ((w as f64) * scale).ceil().max(1.0) as i32;
             let px_h = ((h as f64) * scale).ceil().max(1.0) as i32;
             let scale_milli = (scale * 1000.0).round() as i32;
@@ -478,10 +485,17 @@ mod hud_imp {
                     }
                 }
             }
+            let opacity = ov.opacity.clamp(0.0, 1.0) as f64;
             drop(ov);
 
             if let Some(tex) = self.cached_tex.borrow().as_ref() {
-                snapshot.append_texture(tex, &Rect::new(0.0, 0.0, w as f32, h as f32));
+                if opacity < 0.999 {
+                    snapshot.push_opacity(opacity);
+                    snapshot.append_texture(tex, &Rect::new(0.0, 0.0, w as f32, h as f32));
+                    snapshot.pop();
+                } else {
+                    snapshot.append_texture(tex, &Rect::new(0.0, 0.0, w as f32, h as f32));
+                }
             }
         }
     }
@@ -513,7 +527,7 @@ impl HudOverlay {
     }
 }
 
-const DMABUF_CACHE_CAPACITY: usize = 8;
+const DMABUF_CACHE_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct DmabufFormatKey {
@@ -529,30 +543,37 @@ struct DmabufFormatKey {
 struct DmabufCacheKey {
     st_dev: u64,
     st_ino: u64,
+    extra_inos: [u64; MAX_DMABUF_PLANES - 1],
     width: u32,
     height: u32,
     fourcc: u32,
     modifier: u64,
     num_planes: u32,
+    offsets: [u32; MAX_DMABUF_PLANES],
+    strides: [u32; MAX_DMABUF_PLANES],
     y0_top: bool,
 }
 
 struct DmabufCacheEntry {
     key: DmabufCacheKey,
-    /// Two textures backed by cloned FDs to the same DMA-BUF inode so consecutive frames alternate
+    /// Two textures backed by separate FDs to the same DMA-BUF inode so consecutive frames alternate
     /// `GdkTexture*` pointers and prevent `gsk_texture_node_diff()` from skipping viewport repaints.
-    pair: [Texture; 2],
-    next_idx: usize,
+    /// `tex_b` is built lazily on the second import to avoid doubling EGLImage creation on misses.
+    tex_a: Texture,
+    tex_b: Option<Texture>,
+    next_idx: u8,
+    last_used: u64,
 }
 
-/// Reuses a single `DmabufTextureBuilder` and an 8-entry LRU cache of ping-pong texture pairs
-/// keyed by plane-0 `(st_dev, st_ino)` plus format metadata so patched `qemuplay-qemu` avoids
+/// Reuses a single `DmabufTextureBuilder` and a 16-entry LRU cache (matching QEMU's 16-slot cache)
+/// keyed by plane inodes, offsets, strides, and format metadata so patched `qemuplay-qemu` avoids
 /// recreating `EGLImageKHR` at high FPS while forcing GSK GL to resample live GPU updates.
 /// `gtk4::GraphicsOffload` regresses 240 Hz pacing to ~205 FPS under KWin/NVIDIA Wayland.
 struct DmabufImporter {
     builder: DmabufTextureBuilder,
     last_format: DmabufFormatKey,
     cache: Vec<DmabufCacheEntry>,
+    use_seq: u64,
     last_active_key: Option<DmabufCacheKey>,
     cache_hits: u64,
     cache_misses: u64,
@@ -564,6 +585,7 @@ impl Default for DmabufImporter {
             builder: DmabufTextureBuilder::new(),
             last_format: DmabufFormatKey::default(),
             cache: Vec::with_capacity(DMABUF_CACHE_CAPACITY),
+            use_seq: 0,
             last_active_key: None,
             cache_hits: 0,
             cache_misses: 0,
@@ -575,6 +597,7 @@ impl DmabufImporter {
     fn reset_log(&mut self) {
         self.last_format = DmabufFormatKey::default();
         self.cache.clear();
+        self.use_seq = 0;
         self.last_active_key = None;
         self.cache_hits = 0;
         self.cache_misses = 0;
@@ -587,13 +610,54 @@ impl DmabufImporter {
         stats
     }
 
+    fn next_use_seq(&mut self) -> u64 {
+        self.use_seq = self.use_seq.wrapping_add(1);
+        self.use_seq
+    }
+
     fn flip_active(&mut self) -> Option<(Texture, bool)> {
         let key = self.last_active_key?;
-        let pos = self.cache.iter().position(|e| e.key == key)?;
-        let entry = &mut self.cache[pos];
-        let idx = entry.next_idx;
-        entry.next_idx ^= 1;
-        Some((entry.pair[idx].clone(), entry.key.y0_top))
+        let seq = self.next_use_seq();
+        let entry = self.cache.iter_mut().find(|e| e.key == key)?;
+        entry.last_used = seq;
+        let tex = match entry.tex_b {
+            Some(ref tex_b) => {
+                let idx = entry.next_idx;
+                entry.next_idx ^= 1;
+                if idx == 0 {
+                    entry.tex_a.clone()
+                } else {
+                    tex_b.clone()
+                }
+            }
+            None => entry.tex_a.clone(),
+        };
+        Some((tex, entry.key.y0_top))
+    }
+
+    fn build_texture(
+        &self,
+        display: &gdk4::Display,
+        fmt: &DmabufFormatKey,
+        offsets: &[u32; MAX_DMABUF_PLANES],
+        strides: &[u32; MAX_DMABUF_PLANES],
+        fds: [Option<OwnedFd>; MAX_DMABUF_PLANES],
+    ) -> Result<Texture, glib::Error> {
+        let n_planes = fmt.num_planes as usize;
+        self.builder.set_display(display);
+        self.builder.set_width(fmt.width);
+        self.builder.set_height(fmt.height);
+        self.builder.set_fourcc(fmt.fourcc);
+        self.builder.set_modifier(fmt.modifier);
+        self.builder.set_n_planes(fmt.num_planes);
+        self.builder.set_premultiplied(true);
+        for plane in 0..n_planes {
+            let fd = fds[plane].as_ref().expect("validated fd");
+            self.builder.set_fd(plane as u32, fd.as_raw_fd());
+            self.builder.set_offset(plane as u32, offsets[plane]);
+            self.builder.set_stride(plane as u32, strides[plane]);
+        }
+        unsafe { self.builder.clone().build_with_release_func(move || drop(fds)) }
     }
 
     fn import(&mut self, display: &gdk4::Display, frame: DmabufFrame) -> Option<(Texture, bool)> {
@@ -613,6 +677,9 @@ impl DmabufImporter {
                 "ignoring invalid or transient empty DMABUF frame"
             );
             return None;
+        }
+        for fd in frame.fds.iter().take(n_planes) {
+            fd.as_ref()?;
         }
 
         let fourcc = sanitize_fourcc(frame.fourcc);
@@ -638,27 +705,61 @@ impl DmabufImporter {
             );
         }
 
-        let cache_key = frame
-            .fds[0]
+        let mut extra_inos = [0u64; MAX_DMABUF_PLANES - 1];
+        let cache_key = frame.fds[0]
             .as_ref()
             .and_then(|fd0| nix::sys::stat::fstat(fd0).ok())
-            .map(|st| DmabufCacheKey {
-                st_dev: st.st_dev,
-                st_ino: st.st_ino,
-                width: frame.width,
-                height: frame.height,
-                fourcc,
-                modifier: frame.modifier,
-                num_planes: frame.num_planes,
-                y0_top,
+            .map(|st| {
+                for (i, slot) in extra_inos.iter_mut().enumerate().take(n_planes.saturating_sub(1)) {
+                    if let Some(fd_p) = frame.fds[i + 1].as_ref() {
+                        *slot = nix::sys::stat::fstat(fd_p).map(|s| s.st_ino).unwrap_or(0);
+                    }
+                }
+                DmabufCacheKey {
+                    st_dev: st.st_dev,
+                    st_ino: st.st_ino,
+                    extra_inos,
+                    width: frame.width,
+                    height: frame.height,
+                    fourcc,
+                    modifier: frame.modifier,
+                    num_planes: frame.num_planes,
+                    offsets: frame.offsets,
+                    strides: frame.strides,
+                    y0_top,
+                }
             });
         if let Some(key) = cache_key {
             if let Some(pos) = self.cache.iter().position(|e| e.key == key) {
-                let mut entry = self.cache.remove(pos);
+                let seq = self.next_use_seq();
+                if self.cache[pos].tex_b.is_none() {
+                    let built_b = self.build_texture(
+                        display,
+                        &fmt,
+                        &frame.offsets,
+                        &frame.strides,
+                        frame.fds,
+                    );
+                    let entry = &mut self.cache[pos];
+                    entry.last_used = seq;
+                    self.last_active_key = Some(key);
+                    self.cache_hits = self.cache_hits.saturating_add(1);
+                    if let Ok(tex_b) = built_b {
+                        entry.tex_b = Some(tex_b.clone());
+                        entry.next_idx = 0;
+                        return Some((tex_b, y0_top));
+                    }
+                    return Some((entry.tex_a.clone(), y0_top));
+                }
+                let entry = &mut self.cache[pos];
+                entry.last_used = seq;
                 let idx = entry.next_idx;
                 entry.next_idx ^= 1;
-                let tex = entry.pair[idx].clone();
-                self.cache.push(entry);
+                let tex = if idx == 0 {
+                    entry.tex_a.clone()
+                } else {
+                    entry.tex_b.as_ref().unwrap_or(&entry.tex_a).clone()
+                };
                 self.last_active_key = Some(key);
                 self.cache_hits = self.cache_hits.saturating_add(1);
                 drop(frame);
@@ -666,53 +767,36 @@ impl DmabufImporter {
             }
         }
 
-        self.builder.set_display(display);
-        self.builder.set_width(frame.width);
-        self.builder.set_height(frame.height);
-        self.builder.set_fourcc(fourcc);
-        self.builder.set_modifier(frame.modifier);
-        self.builder.set_n_planes(frame.num_planes);
-        self.builder.set_premultiplied(true);
-
-        let mut fds_b: [Option<OwnedFd>; MAX_DMABUF_PLANES] = [const { None }; MAX_DMABUF_PLANES];
-        let mut all_cloned = cache_key.is_some();
-        for plane in 0..n_planes {
-            let fd = frame.fds[plane].as_ref()?;
-            self.builder.set_fd(plane as u32, fd.as_raw_fd());
-            self.builder.set_offset(plane as u32, frame.offsets[plane]);
-            self.builder.set_stride(plane as u32, frame.strides[plane]);
-            if all_cloned {
-                match fd.try_clone() {
-                    Ok(cloned) => fds_b[plane] = Some(cloned),
-                    Err(_) => all_cloned = false,
-                }
-            }
-        }
-
-        let fds_a = frame.fds;
-        let built_a = unsafe { self.builder.clone().build_with_release_func(move || drop(fds_a)) };
+        let built_a = self.build_texture(
+            display,
+            &fmt,
+            &frame.offsets,
+            &frame.strides,
+            frame.fds,
+        );
         match built_a {
             Ok(tex_a) => {
                 self.cache_misses = self.cache_misses.saturating_add(1);
-                if let (Some(key), true) = (cache_key, all_cloned) {
-                    for (plane, slot_fd) in fds_b.iter().enumerate().take(n_planes) {
-                        if let Some(fd) = slot_fd.as_ref() {
-                            self.builder.set_fd(plane as u32, fd.as_raw_fd());
+                if let Some(key) = cache_key {
+                    let seq = self.next_use_seq();
+                    if self.cache.len() >= DMABUF_CACHE_CAPACITY {
+                        if let Some((evict_idx, _)) = self
+                            .cache
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, e)| e.last_used)
+                        {
+                            self.cache.swap_remove(evict_idx);
                         }
                     }
-                    let built_b =
-                        unsafe { self.builder.clone().build_with_release_func(move || drop(fds_b)) };
-                    if let Ok(tex_b) = built_b {
-                        if self.cache.len() >= DMABUF_CACHE_CAPACITY {
-                            self.cache.remove(0);
-                        }
-                        self.cache.push(DmabufCacheEntry {
-                            key,
-                            pair: [tex_a.clone(), tex_b],
-                            next_idx: 1,
-                        });
-                        self.last_active_key = Some(key);
-                    }
+                    self.cache.push(DmabufCacheEntry {
+                        key,
+                        tex_a: tex_a.clone(),
+                        tex_b: None,
+                        next_idx: 0,
+                        last_used: seq,
+                    });
+                    self.last_active_key = Some(key);
                 }
                 Some((tex_a, y0_top))
             }
@@ -741,6 +825,8 @@ struct OverlayRenderState {
     active_ids: Vec<String>,
     aim_locked: bool,
 }
+
+type SwFrame = (u32, u32, Arc<[u8]>);
 
 #[derive(Clone)]
 pub struct GuestViewport {
@@ -784,10 +870,11 @@ pub struct GuestViewport {
     last_sent_vp: Rc<Cell<Option<ViewportGeometry>>>,
     shake_start: Rc<Cell<Option<Instant>>>,
     shake_tick_active: Rc<Cell<bool>>,
-    sw_latest: Rc<RefCell<Option<RgbaFrame>>>,
+    sw_latest: Rc<RefCell<Option<SwFrame>>>,
     frame_counter: Rc<Cell<u64>>,
     fps_window_start: Rc<Cell<Instant>>,
     current_fps: Rc<Cell<f64>>,
+    last_fps_label_at: Rc<Cell<Instant>>,
     last_dbus_fps: Rc<Cell<f64>>,
     has_received_frame: Rc<Cell<bool>>,
     last_rec_push: Rc<Cell<Instant>>,
@@ -846,12 +933,21 @@ impl GuestViewport {
 
         // Click-through GPU-cached HUD overlay drawing all 15 control primitive badges.
         let hud_overlay = HudOverlay::new(Rc::clone(&overlay_state), surface.clone());
+        {
+            let ov = hud_overlay.clone();
+            hud_overlay.connect_scale_factor_notify(move |w| {
+                w.imp().cached_scale.set(0.0);
+                ov.mark_dirty();
+            });
+        }
         root.add_overlay(&hud_overlay);
 
         // Bottom-left click-through FPS readout flush against the viewport edge.
         let fps_label = Label::new(Some("0 FPS"));
         fps_label.add_css_class("qp-fps-overlay");
         fps_label.add_css_class("qp-tabular");
+        fps_label.set_width_chars(7);
+        fps_label.set_xalign(0.0);
         fps_label.set_halign(Align::Start);
         fps_label.set_valign(Align::End);
         fps_label.set_margin_start(0);
@@ -1013,6 +1109,7 @@ impl GuestViewport {
             frame_counter: Rc::new(Cell::new(0)),
             fps_window_start: Rc::new(Cell::new(Instant::now())),
             current_fps: Rc::new(Cell::new(0.0)),
+            last_fps_label_at: Rc::new(Cell::new(Instant::now())),
             last_dbus_fps: Rc::new(Cell::new(0.0)),
             has_received_frame: Rc::new(Cell::new(false)),
             last_rec_push: Rc::new(Cell::new(Instant::now())),
@@ -1045,15 +1142,13 @@ impl GuestViewport {
         let Some(mb) = self.cached_mailbox.borrow().clone() else {
             return;
         };
-        for _ in 0..4 {
-            self.drain_once(&state, &mb);
-            if mb.arm_waker() {
-                return;
-            }
+        self.drain_once(&state, &mb);
+        if mb.arm_waker() {
+            return;
         }
-        // Burst cap reached: yield back to GLib so paint/input run before draining again.
+        // Yield strictly below GDK_PRIORITY_REDRAW (120) so paint and input always complete first.
         let vp = self.clone();
-        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+        glib::idle_add_local_full(glib::Priority::from(125), move || {
             vp.drain_event_driven();
             glib::ControlFlow::Break
         });
@@ -1094,8 +1189,7 @@ impl GuestViewport {
         self.cached_screen_locked.set(screen_locked);
         let editor_changed = self.cached_editor_open.replace(editor_open) != editor_open;
         self.overlay_state.borrow_mut().editor_open = editor_open;
-        self.hud_overlay
-            .set_visible(!editor_open && !self.boot_scrim.is_visible());
+        self.sync_hud_visibility();
         if editor_changed {
             self.hud_overlay.mark_dirty();
         }
@@ -1123,7 +1217,7 @@ impl GuestViewport {
                     if !waker_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         let flag = Arc::clone(&waker_flag);
                         let surf = surf_weak.clone();
-                        main_ctx.invoke_with_priority(glib::Priority::HIGH_IDLE, move || {
+                        main_ctx.invoke_with_priority(glib::Priority::from(125), move || {
                             flag.store(false, std::sync::atomic::Ordering::Release);
                             if let Some(widget) = surf.upgrade() {
                                 widget.invoke_wake();
@@ -1147,8 +1241,12 @@ impl GuestViewport {
         }
         if visible {
             let rounded = fps.round().max(0.0) as i32;
-            if self.last_fps_display.get() != rounded {
+            let now = Instant::now();
+            if self.last_fps_display.get() != rounded
+                && now.duration_since(self.last_fps_label_at.get()) >= Duration::from_millis(500)
+            {
                 self.last_fps_display.set(rounded);
+                self.last_fps_label_at.set(now);
                 self.fps_label.set_text(&format!("{rounded} FPS"));
             }
         }
@@ -1161,7 +1259,7 @@ impl GuestViewport {
         let drained = mb.take();
         let dropped_total = mb.dropped_count();
         let mut latest_dmabuf: Option<DmabufFrame> = None;
-        let mut latest_sw: Option<(u32, u32, u32, Vec<u8>)> = None;
+        let mut latest_sw: Option<(u32, u32, u32, Arc<[u8]>)> = None;
         let mut saw_dmabuf_update = drained.dmabuf_update;
         let mut saw_disabled = drained.disabled;
         match drained.latest_frame {
@@ -1249,7 +1347,7 @@ impl GuestViewport {
                 }
                 debug!(w, h, "suppressing pre-boot software scanout in hardware GL mode");
             } else if w > 0 && h > 0 && stride >= w.saturating_mul(4) && !rgba.is_empty() {
-                self.sw_latest.replace(Some((w, h, rgba.clone())));
+                self.sw_latest.replace(Some((w, h, Arc::clone(&rgba))));
                 let bytes = glib::Bytes::from_owned(rgba);
                 let tex = MemoryTexture::new(
                     w as i32,
@@ -1318,10 +1416,11 @@ impl GuestViewport {
 
         let diag_elapsed = now.duration_since(self.diag_last_log.get());
         if diag_elapsed >= Duration::from_secs(1) {
-            let (dmabuf_hits, dmabuf_misses) = self.dmabuf_importer.borrow_mut().take_cache_stats();
-            let (snap_n, snap_p50_ms, snap_p95_ms, snap_p99_ms, snap_max_ms, snap_gt8_pct) =
-                self.surface.take_snap_timing_stats();
             if tracing::enabled!(tracing::Level::DEBUG) {
+                let (dmabuf_hits, dmabuf_misses) =
+                    self.dmabuf_importer.borrow_mut().take_cache_stats();
+                let (snap_n, snap_p50_ms, snap_p95_ms, snap_p99_ms, snap_max_ms, snap_gt8_pct) =
+                    self.surface.take_snap_timing_stats();
                 let secs = diag_elapsed.as_secs_f64();
                 let drain_fps = self.diag_drains.get() as f64 / secs;
                 let snap_fps = self.surface.presented_fps();
@@ -1398,8 +1497,7 @@ impl GuestViewport {
         }
 
         // Keep InputRuntime's ViewportGeometry synced with GTK4 layout changes.
-        let handle_opt = self.cached_input_handle.borrow().clone();
-        if let Some(handle) = handle_opt {
+        if let Some(ref handle) = *self.cached_input_handle.borrow() {
             let vp = self.surface.viewport_geometry();
             if self.last_sent_vp.get() != Some(vp)
                 && handle.send(HostInputEvent::UpdateViewport(vp)).is_ok()
@@ -1410,6 +1508,7 @@ impl GuestViewport {
             if locked_now != self.effective_aim_lock.get() {
                 self.overlay_state.borrow_mut().aim_locked = locked_now;
                 self.apply_pointer_lock(locked_now);
+                self.sync_hud_visibility();
                 if self.overlay_state.borrow().visible {
                     self.hud_overlay.mark_dirty();
                 }
@@ -1457,10 +1556,25 @@ impl GuestViewport {
     }
 
     pub fn capture_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
-        if let Some(sw) = self.sw_latest.borrow().clone() {
-            return Some(sw);
+        if let Some((w, h, ref buf)) = *self.sw_latest.borrow() {
+            return Some((w, h, buf.to_vec()));
         }
         self.surface.download_rgba()
+    }
+
+    fn sync_hud_visibility(&self) {
+        let visible = {
+            let ov = self.overlay_state.borrow();
+            !ov.editor_open
+                && !self.boot_scrim.is_visible()
+                && ov.visible
+                && ov.opacity > 0.01
+                && ov.has_active_profile
+                && !ov.scheme.controls.is_empty()
+        };
+        if self.hud_overlay.is_visible() != visible {
+            self.hud_overlay.set_visible(visible);
+        }
     }
 
     pub fn set_scheme(&self, scheme: ControlScheme) {
@@ -1476,25 +1590,27 @@ impl GuestViewport {
         if !has_profile && self.effective_aim_lock.get() {
             self.apply_pointer_lock(false);
         }
+        self.sync_hud_visibility();
         self.hud_overlay.mark_dirty();
     }
 
     pub fn set_editor_open(&self, open: bool) {
         self.cached_editor_open.set(open);
         self.overlay_state.borrow_mut().editor_open = open;
-        self.hud_overlay
-            .set_visible(!open && !self.boot_scrim.is_visible());
+        self.sync_hud_visibility();
         self.hud_overlay.mark_dirty();
     }
 
     pub fn set_overlay_visible(&self, visible: bool) {
         self.overlay_state.borrow_mut().visible = visible;
+        self.sync_hud_visibility();
         self.hud_overlay.mark_dirty();
     }
 
     pub fn set_overlay_opacity(&self, opacity: f32) {
         self.overlay_state.borrow_mut().opacity = opacity.clamp(0.0, 1.0);
-        self.hud_overlay.mark_dirty();
+        self.sync_hud_visibility();
+        self.hud_overlay.queue_draw();
     }
 
     pub fn set_aim_locked(&self, locked: bool) {
@@ -1538,9 +1654,9 @@ impl GuestViewport {
         if self.effective_aim_lock.get() {
             self.pointer_lock.dispatch_pending();
         }
-        let handle_opt = self.cached_input_handle.borrow().clone();
+        let handle_guard = self.cached_input_handle.borrow();
         let mut desired_lock = st_locked;
-        if let Some(handle) = handle_opt {
+        if let Some(ref handle) = *handle_guard {
             // Keep ViewportGeometry synced even when the guest is idle (0 FPS) in event-driven mode.
             let vp = self.surface.viewport_geometry();
             if self.last_sent_vp.get() != Some(vp)
@@ -1597,6 +1713,9 @@ impl GuestViewport {
                     && ov.opacity > 0.01
                     && (mode_changed || !desired_lock);
                 drop(ov);
+                if mode_changed {
+                    self.sync_hud_visibility();
+                }
                 if should_redraw {
                     self.hud_overlay.mark_dirty();
                 }
@@ -1604,6 +1723,7 @@ impl GuestViewport {
         } else if self.last_overlay_st_locked.replace(st_locked) == st_locked {
             return;
         }
+        drop(handle_guard);
         if desired_lock != self.effective_aim_lock.get() {
             self.apply_pointer_lock(desired_lock);
         }
@@ -1756,7 +1876,7 @@ fn wire_input_controllers(
             if sl_press.get() || ed_press.get() {
                 return glib::Propagation::Proceed;
             }
-            let Some(handle) = h_press.borrow().clone() else {
+            let Some(ref handle) = *h_press.borrow() else {
                 return glib::Propagation::Proceed;
             };
             pl_press.dispatch_pending();
@@ -1780,7 +1900,7 @@ fn wire_input_controllers(
             if sl_rel.get() || ed_rel.get() {
                 return;
             }
-            let Some(handle) = h_rel.borrow().clone() else {
+            let Some(ref handle) = *h_rel.borrow() else {
                 return;
             };
             pl_rel.dispatch_pending();
@@ -1803,6 +1923,7 @@ fn wire_input_controllers(
         let h_btn = Rc::clone(&cached_input_handle);
         let sl_btn = Rc::clone(&cached_screen_locked);
         let ed_btn = Rc::clone(&cached_editor_open);
+        let pl_flag_btn = Rc::clone(&cached_pointer_locked);
         let pl_btn = pointer_lock.clone();
         let surf_ref = surface.clone();
         btn_ctrl.connect_event(move |_, event| {
@@ -1821,7 +1942,7 @@ fn wire_input_controllers(
             if sl_btn.get() || ed_btn.get() {
                 return glib::Propagation::Proceed;
             }
-            let Some(handle) = h_btn.borrow().clone() else {
+            let Some(ref handle) = *h_btn.borrow() else {
                 return glib::Propagation::Proceed;
             };
             let Some(button) = map_mouse_button(btn_ev.button()) else {
@@ -1829,7 +1950,9 @@ fn wire_input_controllers(
             };
             // Flush any queued relative motion before button transitions to preserve causal order.
             pl_btn.dispatch_pending();
-            let (x, y) = if let Some((ev_x, ev_y)) = event.position() {
+            let (x, y) = if pl_flag_btn.get() {
+                (0.0, 0.0)
+            } else if let Some((ev_x, ev_y)) = event.position() {
                 if let Some(native) = surf_ref.native() {
                     let (nx, ny) = native.surface_transform();
                     native
@@ -1870,13 +1993,16 @@ fn wire_input_controllers(
                 last_pos.set(Some((x, y)));
                 return;
             }
-            let Some(handle) = h_mv.borrow().clone() else {
+            let Some(ref handle) = *h_mv.borrow() else {
                 last_pos.set(Some((x, y)));
                 return;
             };
             if pl_flag.get() || handle.is_pointer_locked() {
+                if pl_mv.is_wayland_lock_active() {
+                    return;
+                }
                 pl_mv.dispatch_pending();
-                if !pl_mv.is_wayland_lock_active() && !pl_mv.is_receiving_relative_motion() {
+                if !pl_mv.is_receiving_relative_motion() {
                     if let Some((lx, ly)) = last_pos.get() {
                         let dx = x - lx;
                         let dy = y - ly;
@@ -1909,7 +2035,7 @@ fn wire_input_controllers(
             if sl_sc.get() || ed_sc.get() {
                 return glib::Propagation::Proceed;
             }
-            if let Some(handle) = h_sc.borrow().clone() {
+            if let Some(ref handle) = *h_sc.borrow() {
                 let _ = handle.send(HostInputEvent::Scroll { dx, dy });
                 return glib::Propagation::Stop;
             }
@@ -2044,7 +2170,7 @@ fn draw_keymapper_hud(cr: &Context, vp: &ViewportGeometry, st: &OverlayRenderSta
     if st.editor_open || !st.visible || !st.has_active_profile || st.scheme.controls.is_empty() {
         return;
     }
-    let alpha = st.opacity.clamp(0.0, 1.0) as f64;
+    let alpha = 1.0;
     let content = vp.content_rect();
     if content.width <= 4.0 || content.height <= 4.0 {
         return;

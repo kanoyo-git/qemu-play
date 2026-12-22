@@ -2914,6 +2914,29 @@ pub fn create_sparse_userdata(path: &Path, size_gb: u64) -> QemuResult<()> {
             .unwrap_or("userdata.ext4")
     ));
     let res = (|| -> QemuResult<()> {
+        // Set FS_NOCOW_FL on the empty file before allocation so Btrfs skips CoW metadata
+        // overhead and permits safe O_DIRECT (`cache=none`) for userdata.ext4.
+        {
+            use std::os::fd::AsRawFd;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|err| QemuError::io_path(&tmp_path, err))?;
+            const FS_IOC_GETFLAGS: nix::libc::Ioctl = 0x8008_6601u32 as nix::libc::Ioctl;
+            const FS_IOC_SETFLAGS: nix::libc::Ioctl = 0x4008_6602u32 as nix::libc::Ioctl;
+            const FS_NOCOW_FL: nix::libc::c_long = 0x0080_0000;
+            let mut flags: nix::libc::c_long = 0;
+            // SAFETY: FS_IOC_GETFLAGS/SETFLAGS operate on a valid open regular file fd and a c_long.
+            unsafe {
+                if nix::libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) == 0 {
+                    flags |= FS_NOCOW_FL;
+                    let _ = nix::libc::ioctl(file.as_raw_fd(), FS_IOC_SETFLAGS, &flags);
+                }
+            }
+        }
         run_checked(
             Command::new(&truncate)
                 .arg("-s")

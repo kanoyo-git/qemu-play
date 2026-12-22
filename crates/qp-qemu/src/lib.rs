@@ -169,7 +169,10 @@ pub use gpu::{
     check_cpu_virtualization, check_kvm_accessible, check_qemu_available, probe_host_capabilities,
     scan_drm_render_nodes, select_gpu, vendor_env_vars, HostCapabilities, IcdPaths, QemuVersion,
 };
-pub use lifecycle::{AdbBootProbe, GuestCommandSender, InstanceRunner, LifecycleEvent};
+pub use lifecycle::{
+    apply_host_thread_tuning, physical_core_count, AdbBootProbe, GuestCommandSender,
+    InstanceRunner, LifecycleEvent,
+};
 pub use provision::{
     backup_userdata_tar_zst, build_gki61_initrd, clone_instance_disk, compact_sparse_disk,
     create_sparse_userdata, ensure_artifact, ensure_initrd_current, ensure_teto_overlay,

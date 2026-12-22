@@ -76,7 +76,8 @@ window.qp-window.qp-fullscreen .qp-fps-overlay {
     color: #EEF2F7;
 }
 
-window.qp-window.qp-fullscreen {
+window.qp-window.qp-fullscreen,
+window.qp-window.qp-maximized {
     border: none;
     border-radius: 0;
 }
@@ -292,10 +293,6 @@ button.qp-tool-btn:disabled {
 }
 
 /* Center Viewport & Home Launcher */
-.qp-viewport {
-    background-color: #0C1120;
-}
-
 .qp-boot-scrim {
     background-color: #0C1120;
     color: #F5F7FF;

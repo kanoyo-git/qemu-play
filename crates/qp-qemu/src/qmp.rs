@@ -190,15 +190,20 @@ pub(crate) fn parse_vcpu_tids(ret: &Value) -> QemuResult<Vec<u32>> {
     let arr = ret.as_array().ok_or_else(|| {
         QemuError::QmpProtocol("query-cpus-fast returned non-array value".to_string())
     })?;
-    let mut tids = Vec::with_capacity(arr.len());
+    let mut indexed = Vec::with_capacity(arr.len());
     for entry in arr {
         if let Some(tid) = entry.get("thread-id").and_then(Value::as_u64) {
             if let Ok(tid_u32) = u32::try_from(tid) {
-                tids.push(tid_u32);
+                let cpu_index = entry
+                    .get("cpu-index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX);
+                indexed.push((cpu_index, tid_u32));
             }
         }
     }
-    Ok(tids)
+    indexed.sort_by_key(|(cpu_index, _)| *cpu_index);
+    Ok(indexed.into_iter().map(|(_, tid)| tid).collect())
 }
 
 /// Reads QMP JSON lines until a `"return"` or `"error"` reply arrives, skipping async `"event"` frames.
@@ -280,9 +285,9 @@ mod tests {
     #[test]
     fn parse_vcpu_tids_extracts_thread_ids_in_order() {
         let payload = json!([
+            {"cpu-index": 2, "thread-id": 1003, "target": "x86_64"},
             {"cpu-index": 0, "thread-id": 1001, "target": "x86_64"},
-            {"cpu-index": 1, "thread-id": 1002, "target": "x86_64"},
-            {"cpu-index": 2, "thread-id": 1003, "target": "x86_64"}
+            {"cpu-index": 1, "thread-id": 1002, "target": "x86_64"}
         ]);
         let tids = parse_vcpu_tids(&payload).expect("parse tids");
         assert_eq!(tids, vec![1001, 1002, 1003]);

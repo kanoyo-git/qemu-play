@@ -19,6 +19,7 @@ pub const NVIDIA_EGL_VENDOR_JSON: &str = "/usr/share/glvnd/egl_vendor.d/10_nvidi
 pub const MESA_EGL_VENDOR_JSON: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
 pub const NVIDIA_VK_ICD_JSON: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
 pub const RADEON_VK_ICD_JSON: &str = "/usr/share/vulkan/icd.d/radeon_icd.json";
+pub const INTEL_VK_ICD_JSON: &str = "/usr/share/vulkan/icd.d/intel_icd.json";
 
 /// Minimum dedicated VRAM threshold used to distinguish AMD discrete GPUs from APU iGPUs.
 const AMD_DISCRETE_VRAM_THRESHOLD_BYTES: u64 = 3 * 1024 * 1024 * 1024;
@@ -30,6 +31,7 @@ pub struct IcdPaths {
     pub mesa_egl: PathBuf,
     pub nvidia_vk: PathBuf,
     pub radeon_vk: PathBuf,
+    pub intel_vk: PathBuf,
 }
 
 impl Default for IcdPaths {
@@ -39,6 +41,7 @@ impl Default for IcdPaths {
             mesa_egl: PathBuf::from(MESA_EGL_VENDOR_JSON),
             nvidia_vk: PathBuf::from(NVIDIA_VK_ICD_JSON),
             radeon_vk: PathBuf::from(RADEON_VK_ICD_JSON),
+            intel_vk: PathBuf::from(INTEL_VK_ICD_JSON),
         }
     }
 }
@@ -97,7 +100,8 @@ pub fn scan_drm_render_nodes_in(drm_dir: &Path, icds: &IcdPaths) -> Vec<GpuInfo>
         let supports_vulkan = match vendor {
             GpuVendor::Nvidia => icds.nvidia_vk.exists(),
             GpuVendor::Amd => icds.radeon_vk.exists(),
-            GpuVendor::Intel | GpuVendor::Unknown => false,
+            GpuVendor::Intel => icds.intel_vk.exists(),
+            GpuVendor::Unknown => false,
         };
         let name = lookup_gpu_name(vendor, vendor_id, device_id);
 
@@ -139,32 +143,45 @@ pub fn vendor_env_vars_with_icds(
     icds: &IcdPaths,
 ) -> Vec<(&'static str, &'static str)> {
     match gpu.vendor {
-        GpuVendor::Nvidia => vec![
-            ("__NV_PRIME_RENDER_OFFLOAD", "1"),
-            ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
-            ("__EGL_VENDOR_LIBRARY_FILENAMES", NVIDIA_EGL_VENDOR_JSON),
-            ("VK_ICD_FILENAMES", NVIDIA_VK_ICD_JSON),
-            ("__GL_SYNC_TO_VBLANK", "0"),
-            ("__GL_THREADED_OPTIMIZATIONS", "1"),
-            ("__GL_SHADER_DISK_CACHE", "1"),
-            ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"),
-        ],
+        GpuVendor::Nvidia => {
+            let mut vars = vec![
+                ("__NV_PRIME_RENDER_OFFLOAD", "1"),
+                ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
+                ("__EGL_VENDOR_LIBRARY_FILENAMES", NVIDIA_EGL_VENDOR_JSON),
+            ];
+            if icds.nvidia_vk.exists() {
+                vars.push(("VK_ICD_FILENAMES", NVIDIA_VK_ICD_JSON));
+                vars.push(("VK_DRIVER_FILES", NVIDIA_VK_ICD_JSON));
+            }
+            vars.push(("__GL_SYNC_TO_VBLANK", "0"));
+            vars.push(("__GL_THREADED_OPTIMIZATIONS", "1"));
+            vars.push(("__GL_SHADER_DISK_CACHE", "1"));
+            vars.push(("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"));
+            vars.push(("__GL_SHADER_DISK_CACHE_SIZE", "2147483648"));
+            vars
+        }
         GpuVendor::Amd => {
             let mut vars = vec![("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR_JSON)];
             if icds.radeon_vk.exists() {
                 vars.push(("VK_ICD_FILENAMES", RADEON_VK_ICD_JSON));
+                vars.push(("VK_DRIVER_FILES", RADEON_VK_ICD_JSON));
             }
             vars.push(("__GL_SYNC_TO_VBLANK", "0"));
             vars.push(("MESA_SHADER_CACHE_DISABLE", "false"));
             vars.push(("MESA_SHADER_CACHE_MAX_SIZE", "2G"));
             vars
         }
-        GpuVendor::Intel => vec![
-            ("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR_JSON),
-            ("__GL_SYNC_TO_VBLANK", "0"),
-            ("MESA_SHADER_CACHE_DISABLE", "false"),
-            ("MESA_SHADER_CACHE_MAX_SIZE", "2G"),
-        ],
+        GpuVendor::Intel => {
+            let mut vars = vec![("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR_JSON)];
+            if icds.intel_vk.exists() {
+                vars.push(("VK_ICD_FILENAMES", INTEL_VK_ICD_JSON));
+                vars.push(("VK_DRIVER_FILES", INTEL_VK_ICD_JSON));
+            }
+            vars.push(("__GL_SYNC_TO_VBLANK", "0"));
+            vars.push(("MESA_SHADER_CACHE_DISABLE", "false"));
+            vars.push(("MESA_SHADER_CACHE_MAX_SIZE", "2G"));
+            vars
+        }
         GpuVendor::Unknown => vec![("__GL_SYNC_TO_VBLANK", "0")],
     }
 }
@@ -456,26 +473,30 @@ mod tests {
     fn vendor_env_never_pairs_amd_or_intel_with_nvidia_icd() {
         let tmp = tempdir().expect("tempdir");
         let fake_radeon = tmp.path().join("radeon_icd.json");
-        let icds_without_radv = IcdPaths {
+        let fake_intel = tmp.path().join("intel_icd.json");
+        let fake_nv = tmp.path().join("nvidia_icd.json");
+        let icds = IcdPaths {
             nvidia_egl: tmp.path().join("10_nvidia.json"),
             mesa_egl: tmp.path().join("50_mesa.json"),
-            nvidia_vk: tmp.path().join("nvidia_icd.json"),
+            nvidia_vk: fake_nv.clone(),
             radeon_vk: fake_radeon.clone(),
+            intel_vk: fake_intel.clone(),
         };
 
         let amd = make_gpu(GpuVendor::Amd, 0x1002, 0x13c0, false, "/dev/dri/renderD128");
-        let env_amd = vendor_env_vars_with_icds(&amd, &icds_without_radv);
+        let env_amd = vendor_env_vars_with_icds(&amd, &icds);
         assert!(env_amd.contains(&("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR_JSON)));
         assert!(env_amd.contains(&("__GL_SYNC_TO_VBLANK", "0")));
         assert!(!env_amd.iter().any(|(_, v)| v.contains("nvidia")));
-        assert!(!env_amd.iter().any(|(k, _)| *k == "VK_ICD_FILENAMES"));
+        assert!(!env_amd.iter().any(|(k, _)| *k == "VK_ICD_FILENAMES" || *k == "VK_DRIVER_FILES"));
 
         fs::write(&fake_radeon, "{}").expect("write fake radeon icd");
-        let env_amd_radv = vendor_env_vars_with_icds(&amd, &icds_without_radv);
+        let env_amd_radv = vendor_env_vars_with_icds(&amd, &icds);
         assert!(env_amd_radv.contains(&("VK_ICD_FILENAMES", RADEON_VK_ICD_JSON)));
+        assert!(env_amd_radv.contains(&("VK_DRIVER_FILES", RADEON_VK_ICD_JSON)));
 
         let intel = make_gpu(GpuVendor::Intel, 0x8086, 0x9a49, false, "/dev/dri/renderD128");
-        let env_intel = vendor_env_vars_with_icds(&intel, &icds_without_radv);
+        let env_intel = vendor_env_vars_with_icds(&intel, &icds);
         assert_eq!(
             env_intel,
             vec![
@@ -485,17 +506,27 @@ mod tests {
                 ("MESA_SHADER_CACHE_MAX_SIZE", "2G"),
             ]
         );
+        fs::write(&fake_intel, "{}").expect("write fake intel icd");
+        let env_intel_vk = vendor_env_vars_with_icds(&intel, &icds);
+        assert!(env_intel_vk.contains(&("VK_ICD_FILENAMES", INTEL_VK_ICD_JSON)));
+        assert!(env_intel_vk.contains(&("VK_DRIVER_FILES", INTEL_VK_ICD_JSON)));
 
         let nv = make_gpu(GpuVendor::Nvidia, 0x10de, 0x2d05, true, "/dev/dri/renderD129");
-        let env_nv = vendor_env_vars_with_icds(&nv, &icds_without_radv);
+        let env_nv_no_vk = vendor_env_vars_with_icds(&nv, &icds);
+        assert!(!env_nv_no_vk.iter().any(|(k, _)| *k == "VK_ICD_FILENAMES" || *k == "VK_DRIVER_FILES"));
+
+        fs::write(&fake_nv, "{}").expect("write fake nvidia icd");
+        let env_nv = vendor_env_vars_with_icds(&nv, &icds);
         assert!(env_nv.contains(&("__NV_PRIME_RENDER_OFFLOAD", "1")));
         assert!(env_nv.contains(&("__GLX_VENDOR_LIBRARY_NAME", "nvidia")));
         assert!(env_nv.contains(&("__EGL_VENDOR_LIBRARY_FILENAMES", NVIDIA_EGL_VENDOR_JSON)));
         assert!(env_nv.contains(&("VK_ICD_FILENAMES", NVIDIA_VK_ICD_JSON)));
+        assert!(env_nv.contains(&("VK_DRIVER_FILES", NVIDIA_VK_ICD_JSON)));
         assert!(env_nv.contains(&("__GL_SYNC_TO_VBLANK", "0")));
         assert!(env_nv.contains(&("__GL_THREADED_OPTIMIZATIONS", "1")));
         assert!(env_nv.contains(&("__GL_SHADER_DISK_CACHE", "1")));
         assert!(env_nv.contains(&("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")));
+        assert!(env_nv.contains(&("__GL_SHADER_DISK_CACHE_SIZE", "2147483648")));
     }
 
     #[test]
@@ -532,6 +563,7 @@ mod tests {
             mesa_egl: tmp.path().join("none"),
             nvidia_vk: tmp.path().join("none"),
             radeon_vk: tmp.path().join("none"),
+            intel_vk: tmp.path().join("none"),
         };
         let found = scan_drm_render_nodes_in(tmp.path(), &icds);
         assert_eq!(found.len(), 2);

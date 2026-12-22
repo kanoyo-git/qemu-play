@@ -32,6 +32,7 @@ struct DispatchState {
     constraints: Option<ZwpPointerConstraintsV1>,
     rel_manager: Option<ZwpRelativePointerManagerV1>,
     compositor_locked: bool,
+    lock_pending: bool,
     received_rel_motion: bool,
     accum_dx: f64,
     accum_dy: f64,
@@ -125,11 +126,15 @@ impl Dispatch<ZwpLockedPointerV1, ()> for DispatchState {
         match event {
             zwp_locked_pointer_v1::Event::Locked => {
                 state.compositor_locked = true;
+                state.lock_pending = false;
                 debug!("Wayland pointer lock activated by compositor");
             }
             zwp_locked_pointer_v1::Event::Unlocked => {
                 state.compositor_locked = false;
+                state.lock_pending = false;
                 state.received_rel_motion = false;
+                state.accum_dx = 0.0;
+                state.accum_dy = 0.0;
                 debug!("Wayland pointer lock released by compositor");
             }
             _ => {}
@@ -190,6 +195,7 @@ impl WaylandPointerLockInner {
                 constraints: None,
                 rel_manager: None,
                 compositor_locked: false,
+                lock_pending: false,
                 received_rel_motion: false,
                 accum_dx: 0.0,
                 accum_dy: 0.0,
@@ -276,6 +282,7 @@ impl WaylandPointerLockInner {
             }
         }
         self.state.compositor_locked = false;
+        self.state.lock_pending = false;
         self.state.received_rel_motion = false;
         self.state.accum_dx = 0.0;
         self.state.accum_dy = 0.0;
@@ -326,7 +333,7 @@ impl WaylandPointerLockInner {
     }
 }
 
-const WAYLAND_SOURCE_PRIORITY: i32 = 10;
+const WAYLAND_SOURCE_PRIORITY: i32 = 1;
 const MAX_CONSECUTIVE_EMPTY_PREPARES: u32 = 8;
 
 #[repr(C)]
@@ -454,7 +461,7 @@ fn attach_wayland_dispatch_source(
         std::ptr::write(&mut (*src).inner, inner_weak);
         (*src).empty_dispatches = 0;
         (*src).fd_tag = glib::ffi::g_source_add_unix_fd(raw, wl_fd, glib::ffi::G_IO_IN);
-        // Priority 10 runs right after GdkWaylandEventSource (0) reads wl_fd and strictly
+        // Priority 1 runs right after GdkWaylandEventSource (0) reads wl_fd and strictly
         // before GDK_PRIORITY_REDRAW (120), avoiding frame-clock stalls.
         glib::ffi::g_source_set_priority(raw, WAYLAND_SOURCE_PRIORITY);
         glib::ffi::g_source_set_name(raw, c"qp-wayland-pointer".as_ptr());
@@ -558,6 +565,7 @@ impl WaylandPointerLock {
             let flush_res = conn.flush();
             inner.state.input_handle = Some(input_handle);
             inner.state.compositor_locked = false;
+            inner.state.lock_pending = true;
             inner.state.received_rel_motion = false;
             inner.wl_pointer = Some(wl_pointer);
             inner.locked_pointer = Some(locked_pointer);
@@ -642,7 +650,11 @@ impl WaylandPointerLock {
     pub fn is_wayland_lock_active(&self) -> bool {
         self.inner
             .try_borrow()
-            .map(|i| i.locked_pointer.is_some() && !i.unavailable)
+            .map(|i| {
+                i.locked_pointer.is_some()
+                    && !i.unavailable
+                    && (i.state.compositor_locked || i.state.lock_pending)
+            })
             .unwrap_or(false)
     }
 

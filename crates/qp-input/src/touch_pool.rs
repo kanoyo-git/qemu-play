@@ -8,35 +8,36 @@ pub const QEMU_MULTITOUCH_MAX_SLOTS: usize = 10;
 const PREFERRED_POINTER_SLOT_16: usize = 13;
 
 /// Identifies the control or subsystem owning a virtual touch contact.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SlotOwner {
     DirectPointer,
     DirectTouch(u64),
-    Tap { control_id: String },
-    RepeatedTap { control_id: String },
-    DPad { control_id: String },
-    AimPan { control_id: String },
-    AimFire { control_id: String },
-    FreeLook { control_id: String },
-    Swipe { control_id: String },
-    Zoom { control_id: String, finger: u8 },
-    MobaDPad { control_id: String },
-    MobaSkill { control_id: String },
-    Rotate { control_id: String, finger: u8 },
-    EdgeScroll { control_id: String },
-    Scroll { control_id: String },
-    Script { control_id: String, slot_hint: u8 },
+    Tap { control_idx: u16 },
+    RepeatedTap { control_idx: u16 },
+    DPad { control_idx: u16 },
+    AimPan { control_idx: u16 },
+    AimFire { control_idx: u16 },
+    FreeLook { control_idx: u16 },
+    Swipe { control_idx: u16 },
+    Zoom { control_idx: u16, finger: u8 },
+    MobaDPad { control_idx: u16 },
+    MobaSkill { control_idx: u16 },
+    Rotate { control_idx: u16, finger: u8 },
+    EdgeScroll { control_idx: u16 },
+    Scroll { control_idx: u16 },
+    Script { control_idx: u16, slot_hint: u8 },
     Macro { slot_hint: u8 },
-    Gamepad { control_id: String },
+    Gamepad { control_idx: u16 },
     Sync { slot_hint: u64 },
 }
 
 impl SlotOwner {
-    /// Active movement, camera pan, and direct user contacts resist eviction under slot pressure.
+    /// Active movement, camera pan, fire, and direct user contacts resist eviction under slot pressure.
     pub fn is_protected(&self) -> bool {
         matches!(
             self,
             Self::AimPan { .. }
+                | Self::AimFire { .. }
                 | Self::DPad { .. }
                 | Self::MobaDPad { .. }
                 | Self::DirectPointer

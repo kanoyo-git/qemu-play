@@ -183,17 +183,13 @@ fn slot_pool_caps_at_ten_protects_holds_and_never_leaks() {
     assert_eq!(pool.capacity(), 10);
     assert_eq!(pool.preferred_pointer_slot(), 9);
 
-    let dpad = SlotOwner::DPad {
-        control_id: "move".to_string(),
-    };
-    let pan = SlotOwner::AimPan {
-        control_id: "aim".to_string(),
-    };
+    let dpad = SlotOwner::DPad { control_idx: 0 };
+    let pan = SlotOwner::AimPan { control_idx: 1 };
     let ptr = SlotOwner::DirectPointer;
 
-    let s_dpad = pool.begin(dpad.clone(), 100.0, 200.0, &mut sink).expect("dpad");
-    let s_pan = pool.begin(pan.clone(), 800.0, 450.0, &mut sink).expect("pan");
-    let s_ptr = pool.begin(ptr.clone(), 500.0, 500.0, &mut sink).expect("ptr");
+    let s_dpad = pool.begin(dpad, 100.0, 200.0, &mut sink).expect("dpad");
+    let s_pan = pool.begin(pan, 800.0, 450.0, &mut sink).expect("pan");
+    let s_ptr = pool.begin(ptr, 500.0, 500.0, &mut sink).expect("ptr");
     assert_eq!(s_ptr, 9);
     assert!(s_dpad < 10 && s_pan < 10);
 
@@ -201,7 +197,7 @@ fn slot_pool_caps_at_ten_protects_holds_and_never_leaks() {
         let s = pool
             .begin(
                 SlotOwner::Tap {
-                    control_id: format!("tap_{i}"),
+                    control_idx: 10 + i as u16,
                 },
                 50.0 + i as f64 * 10.0,
                 50.0,
@@ -213,20 +209,14 @@ fn slot_pool_caps_at_ten_protects_holds_and_never_leaks() {
     assert_eq!(pool.active_count(), 10);
 
     // Next allocation must evict the oldest non-protected slot (`tap_0`), keeping DPad/AimPan/Pointer alive.
-    let overflow = SlotOwner::Tap {
-        control_id: "tap_overflow".to_string(),
-    };
+    let overflow = SlotOwner::Tap { control_idx: 99 };
     let s_new = pool.begin(overflow, 900.0, 700.0, &mut sink).expect("evict");
     assert!(s_new < 10);
     assert_eq!(pool.active_count(), 10);
     assert!(pool.slot_of(&dpad).is_some());
     assert!(pool.slot_of(&pan).is_some());
     assert!(pool.slot_of(&ptr).is_some());
-    assert!(pool
-        .slot_of(&SlotOwner::Tap {
-            control_id: "tap_0".to_string()
-        })
-        .is_none());
+    assert!(pool.slot_of(&SlotOwner::Tap { control_idx: 10 }).is_none());
 
     // Confirm an explicit End event was emitted before slot reuse.
     assert!(sink.events.iter().any(|e| matches!(
@@ -1300,8 +1290,10 @@ fn worker_latency_microbenchmark_10k_taps_under_50us() {
     assert_eq!(emitted, TAPS * 2);
 
     let mean_us = total.as_secs_f64() * 1_000_000.0 / (TAPS * 2) as f64;
-    let stamps = sink_events.lock();
-    let mut deltas_ns: Vec<u64> = stamps.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
+    let mut deltas_ns: Vec<u64> = {
+        let stamps = sink_events.lock();
+        stamps.windows(2).map(|w| w[1].saturating_sub(w[0])).collect()
+    };
     deltas_ns.sort_unstable();
     let p50_us = deltas_ns[deltas_ns.len() / 2] as f64 / 1000.0;
     let p99_us = deltas_ns[(deltas_ns.len() * 99) / 100] as f64 / 1000.0;
@@ -1873,14 +1865,15 @@ fn aim_pan_recenter_never_emits_same_tick_update_after_begin() {
         "must not emit Update on the same tick as recenter Begin"
     );
 
-    // Inside the 1ms settle window / 2ms pan cadence, queued remainder stays buffered.
+    // Inside the 1ms settle window (t0+1ms -> t0+2ms), queued remainder stays buffered.
     sink.events.clear();
-    engine.tick(t0 + Duration::from_micros(2500), &mut sink).expect("settle wait");
-    assert!(sink.events.is_empty(), "expected no Update before next 2ms pan slot");
+    engine.tick(t0 + Duration::from_micros(1500), &mut sink).expect("settle wait");
+    assert!(sink.events.is_empty(), "expected no Update during 1ms post-recenter settle window");
 
-    // Once the 2ms pan interval after Begin (+1ms) elapses at +3ms, queued remainder drains via Update.
+    // Once the 1ms settle window expires at t0+2ms, queued remainder drains immediately via Update
+    // without paying an extra PAN_STEP_INTERVAL_MS wait.
     sink.events.clear();
-    engine.tick(t0 + Duration::from_millis(3), &mut sink).expect("settle drain");
+    engine.tick(t0 + Duration::from_millis(2), &mut sink).expect("settle drain");
     assert!(sink.events.iter().any(|e| matches!(e, GuestInputEvent::Touch { kind: TouchKind::Update, .. })));
 }
 
@@ -2046,10 +2039,8 @@ fn worker_coalesces_queued_mouse_rel_burst_without_splitting() {
 fn touch_pool_deduplicates_same_integer_pixel_and_preserves_subpixel_accumulator() {
     let mut pool = TouchPool::new(10);
     let mut sink = RecordingSink::default();
-    let owner = SlotOwner::AimPan {
-        control_id: "aim".to_string(),
-    };
-    pool.begin(owner.clone(), 800.0, 450.0, &mut sink).expect("begin");
+    let owner = SlotOwner::AimPan { control_idx: 0 };
+    pool.begin(owner, 800.0, 450.0, &mut sink).expect("begin");
     sink.events.clear();
 
     for i in 1..=100 {
@@ -2078,15 +2069,13 @@ fn touch_pool_deduplicates_same_integer_pixel_and_preserves_subpixel_accumulator
 
 #[test]
 fn touch_pool_subpixel_mode_emits_quarter_px_updates_and_dedups_tiny_jitter() {
-    let owner = SlotOwner::AimPan {
-        control_id: "aim".to_string(),
-    };
+    let owner = SlotOwner::AimPan { control_idx: 0 };
 
     // Stock integer mode suppresses 0.25 px updates.
     let mut stock = TouchPool::new(10);
     let mut stock_sink = RecordingSink::default();
     stock
-        .begin(owner.clone(), 800.0, 450.0, &mut stock_sink)
+        .begin(owner, 800.0, 450.0, &mut stock_sink)
         .expect("begin stock");
     stock_sink.events.clear();
     stock
@@ -2101,7 +2090,7 @@ fn touch_pool_subpixel_mode_emits_quarter_px_updates_and_dedups_tiny_jitter() {
     // Subpixel mode emits exact f64 coordinates at 1/16 px granularity.
     let mut sub = TouchPool::new_with_subpixel(10, true);
     let mut sub_sink = RecordingSink::default();
-    sub.begin(owner.clone(), 800.0, 450.0, &mut sub_sink)
+    sub.begin(owner, 800.0, 450.0, &mut sub_sink)
         .expect("begin sub");
     sub_sink.events.clear();
     sub.update(&owner, 800.02, 450.0, &mut sub_sink)
@@ -3449,4 +3438,340 @@ fn upgrade_standoff2_shop_script_preserves_custom_anchor_and_keys() {
     let custom_before = custom.clone();
     qp_input::engine::upgrade_standoff2_shop_script(&mut custom);
     assert_eq!(custom, custom_before);
+}
+
+#[test]
+fn next_deadline_advances_without_busy_spin_for_active_controls() {
+    let controls = vec![
+        item(
+            "sw",
+            ControlKind::Swipe {
+                start: Point2D::new(20.0, 50.0),
+                end: Point2D::new(80.0, 50.0),
+                speed: 200.0,
+                hold: false,
+                cancel_on_release: false,
+                keys: vec!["J".to_string()],
+            },
+        ),
+        item(
+            "scr",
+            ControlKind::Scroll {
+                anchor: Point2D::new(50.0, 50.0),
+                speed: 100.0,
+                amplitude: 25.0,
+                consume_wheel: true,
+            },
+        ),
+        item(
+            "skill_q",
+            ControlKind::MobaSkillPad {
+                anchor: Point2D::new(80.0, 75.0),
+                hero_origin: Some(Point2D::new(50.0, 50.0)),
+                radius: 10.0,
+                deadzone_radius: 1.0,
+                y_axis_ratio: 1.0,
+                cast_mode: MobaCastMode::Quick,
+                keys: vec!["Q".to_string()],
+                autocast_toggle_keys: Vec::new(),
+                stop_movement_on_cast: false,
+                min_skill_time_ms: 0,
+                min_skill_hold_time_ms: 0,
+                min_swipe_radius: 0.0,
+                skill_speed: 200.0,
+                cancel: Some(MobaCancelConfig {
+                    enabled: true,
+                    anchor: Some(Point2D::new(90.0, 20.0)),
+                    keys: vec!["T".to_string()],
+                    speed: 100.0,
+                    no_cancel_on_switch: false,
+                    grace_ms: 0,
+                }),
+            },
+        ),
+        item(
+            "script_sw",
+            ControlKind::Script {
+                anchor: Point2D::new(50.0, 50.0),
+                keys: vec!["K".to_string()],
+                on_press: vec!["swipe 20 50 80 50 120".to_string()],
+                on_release: Vec::new(),
+            },
+        ),
+    ];
+
+    // 1. Swipe
+    {
+        let (mut engine, mut sink, t0) = focused_engine(controls.clone());
+        engine
+            .handle_event(
+                HostInputEvent::KeyDown {
+                    key: "J".to_string(),
+                    qcode: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .expect("swipe down");
+        let t1 = t0 + Duration::from_millis(16);
+        engine.tick(t1, &mut sink).expect("swipe tick");
+        let dl = engine.next_deadline().expect("swipe deadline");
+        assert!(dl > t1, "swipe busy-spin: dl={dl:?} <= t1={t1:?}");
+    }
+
+    // 2. Scroll
+    {
+        let (mut engine, mut sink, t0) = focused_engine(controls.clone());
+        engine
+            .handle_event(HostInputEvent::Scroll { dx: 0.0, dy: 1.0 }, t0, &mut sink)
+            .expect("scroll");
+        let t1 = t0 + Duration::from_millis(16);
+        engine.tick(t1, &mut sink).expect("scroll tick");
+        let dl = engine.next_deadline().expect("scroll deadline");
+        assert!(dl > t1, "scroll busy-spin: dl={dl:?} <= t1={t1:?}");
+    }
+
+    // 3. MobaSkillPad::Canceling
+    {
+        let (mut engine, mut sink, t0) = focused_engine(controls.clone());
+        engine
+            .handle_event(
+                HostInputEvent::KeyDown {
+                    key: "Q".to_string(),
+                    qcode: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .expect("skill down");
+        engine
+            .handle_event(
+                HostInputEvent::KeyDown {
+                    key: "T".to_string(),
+                    qcode: None,
+                },
+                t0 + Duration::from_millis(5),
+                &mut sink,
+            )
+            .expect("skill cancel");
+        let t1 = t0 + Duration::from_millis(16);
+        engine.tick(t1, &mut sink).expect("cancel tick");
+        let dl = engine.next_deadline().expect("cancel deadline");
+        assert!(dl > t1, "moba cancel busy-spin: dl={dl:?} <= t1={t1:?}");
+    }
+
+    // 4. Script active_swipe
+    {
+        let (mut engine, mut sink, t0) = focused_engine(controls);
+        engine
+            .handle_event(
+                HostInputEvent::KeyDown {
+                    key: "K".to_string(),
+                    qcode: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .expect("script down");
+        let t1 = t0 + Duration::from_millis(16);
+        engine.tick(t1, &mut sink).expect("script tick");
+        let dl = engine.next_deadline().expect("script swipe deadline");
+        assert!(dl > t1, "script swipe busy-spin: dl={dl:?} <= t1={t1:?}");
+    }
+}
+
+#[test]
+fn flick_shot_burst_flushes_pending_pan_before_aim_fire_begin() {
+    let scheme = make_scheme_file(vec![item(
+        "aim",
+        ControlKind::AimPanShoot {
+            anchor: Point2D::new(60.0, 50.0),
+            toggle_keys: vec!["F1".to_string()],
+            suspend_keys: Vec::new(),
+            sensitivity_x: 1.0,
+            sensitivity_ratio_y: 1.0,
+            mouse_acceleration: false,
+            recenter: RecenterConfig {
+                edge_margin_pct: 5.0,
+                delay_ms: 20,
+            },
+            fire: Some(SubActionPoint {
+                enabled: true,
+                anchor: Some(Point2D::new(85.0, 70.0)),
+                keys: vec!["mouse:left".to_string()],
+            }),
+            free_look: None,
+            ads_modifier: None,
+            gamepad_stick: None,
+            gamepad_sensitivity: 1.0,
+            auto_disable: false,
+        },
+    )]);
+    let mut cfg = InputRuntimeConfig::new(
+        InstanceId::new("flick").expect("id"),
+        scheme,
+        ViewportGeometry::new(1600, 900),
+    );
+    cfg.gamepad.enabled = false;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let runtime = InputRuntime::spawn(
+        cfg,
+        SharedSink {
+            events: Arc::clone(&events),
+        },
+    )
+    .expect("spawn");
+    let handle = runtime.handle();
+    handle.send(HostInputEvent::FocusChanged(true)).expect("focus");
+    handle
+        .send(HostInputEvent::KeyDown {
+            key: "F1".to_string(),
+            qcode: None,
+        })
+        .expect("lock");
+    handle.flush().expect("flush lock");
+    assert!(handle.is_pointer_locked());
+
+    // Arm the 2 ms pan pacer, then immediately send flick + fire inside the pacing window.
+    handle
+        .send(HostInputEvent::MouseMoveRel { dx: 10.0, dy: 0.0 })
+        .expect("arm pan");
+    handle.flush().expect("flush arm");
+    handle
+        .send(HostInputEvent::MouseMoveRel { dx: 50.0, dy: 0.0 })
+        .expect("flick pan");
+    handle
+        .send(HostInputEvent::MouseButton {
+            button: HostMouseButton::Left,
+            down: true,
+            x: 800.0,
+            y: 450.0,
+        })
+        .expect("fire down");
+    handle.flush().expect("flush burst");
+    runtime.shutdown();
+
+    let recorded = events.lock();
+    let fire_idx = recorded
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                GuestInputEvent::Touch {
+                    kind: TouchKind::Begin,
+                    x_px,
+                    y_px,
+                    ..
+                } if (*x_px - 1360.0).abs() < 2.0 && (*y_px - 630.0).abs() < 2.0
+            )
+        })
+        .expect("aim fire Begin must be emitted");
+    let pan_updates_before_fire: Vec<f64> = recorded[..fire_idx]
+        .iter()
+        .filter_map(|e| match e {
+            GuestInputEvent::Touch {
+                kind: TouchKind::Update,
+                x_px,
+                ..
+            } => Some(*x_px),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        pan_updates_before_fire.len() >= 2,
+        "pending flick pan must flush before AimFire Begin: {pan_updates_before_fire:?}"
+    );
+    let first_x = pan_updates_before_fire[0];
+    let last_x = *pan_updates_before_fire.last().expect("last pan update");
+    assert!(
+        last_x > first_x + 80.0,
+        "flick pan delta must precede AimFire Begin: first={first_x}, last={last_x}"
+    );
+}
+
+#[test]
+fn worker_latency_microbenchmark_10k_mouse_rel() {
+    const EVENTS: usize = 10_000;
+    let scheme = make_scheme_file(vec![item(
+        "aim",
+        ControlKind::AimPanShoot {
+            anchor: Point2D::new(50.0, 50.0),
+            toggle_keys: vec!["F1".to_string()],
+            suspend_keys: Vec::new(),
+            sensitivity_x: 1.0,
+            sensitivity_ratio_y: 1.0,
+            mouse_acceleration: false,
+            recenter: RecenterConfig {
+                edge_margin_pct: 5.0,
+                delay_ms: 20,
+            },
+            fire: None,
+            free_look: None,
+            ads_modifier: None,
+            gamepad_stick: None,
+            gamepad_sensitivity: 1.0,
+            auto_disable: false,
+        },
+    )]);
+    let mut cfg = InputRuntimeConfig::new(
+        InstanceId::new("bench_rel").expect("id"),
+        scheme,
+        ViewportGeometry::new(1600, 900),
+    );
+    cfg.gamepad.enabled = false;
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let sink_events = Arc::new(Mutex::new(Vec::with_capacity(EVENTS)));
+    let sink = CountingSink {
+        count: Arc::clone(&count),
+        timestamps_ns: Some(Arc::clone(&sink_events)),
+        origin: Instant::now(),
+    };
+    let runtime = InputRuntime::spawn(cfg, sink).expect("spawn");
+    let handle = runtime.handle();
+    handle.send(HostInputEvent::FocusChanged(true)).expect("focus");
+    handle
+        .send(HostInputEvent::KeyDown {
+            key: "F1".to_string(),
+            qcode: None,
+        })
+        .expect("lock");
+    handle.flush().expect("flush lock");
+    assert!(handle.is_pointer_locked());
+
+    let start = Instant::now();
+    for i in 0..EVENTS {
+        let dx = if i % 2 == 0 { 1.0 } else { -1.0 };
+        handle
+            .send(HostInputEvent::MouseMoveRel { dx, dy: 0.0 })
+            .expect("mouse rel");
+    }
+    handle.flush().expect("flush bench");
+    let total = start.elapsed();
+
+    let mean_us = total.as_secs_f64() * 1_000_000.0 / EVENTS as f64;
+    let mut deltas_ns: Vec<u64> = {
+        let stamps = sink_events.lock();
+        stamps.windows(2).map(|w| w[1].saturating_sub(w[0])).collect()
+    };
+    deltas_ns.sort_unstable();
+    let (p50_us, p99_us) = if deltas_ns.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (
+            deltas_ns[deltas_ns.len() / 2] as f64 / 1000.0,
+            deltas_ns[(deltas_ns.len() * 99) / 100] as f64 / 1000.0,
+        )
+    };
+    eprintln!(
+        "qp-input 10k mouse_rel dispatch: total={:.3} ms, mean={:.3} us, p50={:.3} us, p99={:.3} us, emitted={}",
+        total.as_secs_f64() * 1000.0,
+        mean_us,
+        p50_us,
+        p99_us,
+        count.load(Ordering::Relaxed)
+    );
+    assert!(mean_us < 50.0, "mean mouse_rel dispatch overhead too high: {mean_us:.3} us");
+    runtime.shutdown();
 }
