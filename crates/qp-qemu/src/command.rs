@@ -397,10 +397,12 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
 
     match spec.audio_device {
         AudioDeviceKind::VirtioSound => {
-            args.extend([
-                "-device".to_string(),
-                "virtio-sound-pci,audiodev=qp_audio".to_string(),
-            ]);
+            let sound_dev = if spec.settings.audio.input_device == "disabled" {
+                "virtio-sound-pci,audiodev=qp_audio,streams=1"
+            } else {
+                "virtio-sound-pci,audiodev=qp_audio"
+            };
+            args.extend(["-device".to_string(), sound_dev.to_string()]);
         }
         AudioDeviceKind::IntelHda => {
             args.extend([
@@ -663,7 +665,7 @@ mod tests {
         assert!(!joined.contains("virtio-tablet-pci"));
         assert!(joined.contains("virtio-keyboard-pci,serial=GPIOKEYS01"));
         assert!(joined.contains("virtio-rng-pci"));
-        assert!(joined.contains("virtio-sound-pci,audiodev=qp_audio"));
+        assert!(joined.contains("virtio-sound-pci,audiodev=qp_audio,streams=1"));
         assert!(joined.contains("8250.nr_uarts=1"));
         assert!(joined.contains("loglevel=3 mitigations=off nowatchdog nmi_watchdog=0 kfence.sample_interval=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc"));
         assert!(joined.contains("GRALLOC=minigbm_gbm_mesa"));
@@ -701,6 +703,13 @@ mod tests {
         assert!(ndk_joined.contains("QP_BRIDGE=teto"));
         assert!(ndk_joined.contains("QP_BRIDGE_RULES=default64:ndk,com.axlebolt.standoff2:ndk"));
         assert!(ndk_joined.contains("id=qp_ov"));
+
+        // Enabling microphone input keeps the default duplex virtio-sound stream count.
+        let mut mic_spec = sample_spec(RendererMode::VirGl, false);
+        mic_spec.settings.audio.input_device = "default".to_string();
+        let mic_joined = build_qemu_command(&mic_spec).expect("mic").args.join(" ");
+        assert!(mic_joined.contains("virtio-sound-pci,audiodev=qp_audio"));
+        assert!(!mic_joined.contains("virtio-sound-pci,audiodev=qp_audio,streams=1"));
 
         // Only without teto_overlay does it fall back to legacy QP_BRIDGE=ndk.
         let mut legacy_spec = sample_spec(RendererMode::VirGl, false);
