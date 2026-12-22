@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "package_id": "preset.racing_steer",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "racing_steer",
+  "schemes": [
+    {
+      "id": "racing_steer",
+      "name": "3D Racing / Steering",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "steer_left",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Steer left", "ru_ru": "Поворот влево" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 10.0, "y": 78.0 },
+          "keys": ["A", "ArrowLeft", "gamepad:dpad_left"]
+        },
+        {
+          "id": "steer_right",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Steer right", "ru_ru": "Поворот вправо" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 22.0, "y": 78.0 },
+          "keys": ["D", "ArrowRight", "gamepad:dpad_right"]
+        },
+        {
+          "id": "gas",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Gas", "ru_ru": "Газ" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 90.0, "y": 74.0 },
+          "keys": ["W", "ArrowUp", "gamepad:rt"]
+        },
+        {
+          "id": "brake",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Brake", "ru_ru": "Тормоз" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 78.0, "y": 82.0 },
+          "keys": ["S", "ArrowDown", "gamepad:lt"]
+        },
+        {
+          "id": "drift_item",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Drift / Item", "ru_ru": "Дрифт / Предмет" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 78.0, "y": 60.0 },
+          "keys": ["Space", "gamepad:a"]
+        },
+        {
+          "id": "nitro",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Nitro", "ru_ru": "Нитро" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 90.0, "y": 54.0 },
+          "keys": ["ShiftLeft", "gamepad:rb"]
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

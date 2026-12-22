@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "package_id": "preset.moba_arena",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "moba_standard",
+  "schemes": [
+    {
+      "id": "moba_standard",
+      "name": "MOBA / Arena",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "move_dpad",
+          "type": "dpad",
+          "category": "movement",
+          "label": { "en_us": "Move", "ru_ru": "Движение" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "center": { "x": 15.0, "y": 76.0 },
+          "radius": 10.0,
+          "speed": 300.0,
+          "activation_delay_ms": 0,
+          "activation_speed": 0.0,
+          "deadzone_radius": 0.0,
+          "expiry_time_ms": null,
+          "keys": {
+            "up": ["W", "gamepad:dpad_up"],
+            "left": ["A", "gamepad:dpad_left"],
+            "down": ["S", "gamepad:dpad_down"],
+            "right": ["D", "gamepad:dpad_right"]
+          },
+          "gamepad_stick": "left_stick",
+          "speed_modifiers": [],
+          "moba_dpad_enabled": true
+        },
+        {
+          "id": "skill_1",
+          "type": "moba_skill_pad",
+          "category": "combat",
+          "label": { "en_us": "Skill 1", "ru_ru": "Навык 1" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 74.0, "y": 82.0 },
+          "hero_origin": { "x": 50.0, "y": 50.0 },
+          "radius": 9.0,
+          "deadzone_radius": 1.0,
+          "y_axis_ratio": 1.0,
+          "cast_mode": "quick",
+          "keys": ["Q"],
+          "autocast_toggle_keys": [],
+          "stop_movement_on_cast": false,
+          "min_skill_time_ms": 0,
+          "min_skill_hold_time_ms": 0,
+          "min_swipe_radius": 0.0,
+          "skill_speed": 260.0,
+          "cancel": {
+            "enabled": true,
+            "anchor": { "x": 85.0, "y": 24.0 },
+            "keys": ["X"],
+            "speed": 300.0,
+            "no_cancel_on_switch": false,
+            "grace_ms": 40
+          }
+        },
+        {
+          "id": "skill_2",
+          "type": "moba_skill_pad",
+          "category": "combat",
+          "label": { "en_us": "Skill 2", "ru_ru": "Навык 2" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 79.0, "y": 64.0 },
+          "hero_origin": { "x": 50.0, "y": 50.0 },
+          "radius": 9.0,
+          "deadzone_radius": 1.0,
+          "y_axis_ratio": 1.0,
+          "cast_mode": "quick",
+          "keys": ["E"],
+          "autocast_toggle_keys": [],
+          "stop_movement_on_cast": false,
+          "min_skill_time_ms": 0,
+          "min_skill_hold_time_ms": 0,
+          "min_swipe_radius": 0.0,
+          "skill_speed": 260.0,
+          "cancel": {
+            "enabled": true,
+            "anchor": { "x": 85.0, "y": 24.0 },
+            "keys": ["X"],
+            "speed": 300.0,
+            "no_cancel_on_switch": false,
+            "grace_ms": 40
+          }
+        },
+        {
+          "id": "skill_ult",
+          "type": "moba_skill_pad",
+          "category": "combat",
+          "label": { "en_us": "Ultimate", "ru_ru": "Ультимейт" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 89.0, "y": 52.0 },
+          "hero_origin": { "x": 50.0, "y": 50.0 },
+          "radius": 9.5,
+          "deadzone_radius": 1.0,
+          "y_axis_ratio": 1.0,
+          "cast_mode": "quick",
+          "keys": ["R"],
+          "autocast_toggle_keys": [],
+          "stop_movement_on_cast": false,
+          "min_skill_time_ms": 0,
+          "min_skill_hold_time_ms": 0,
+          "min_swipe_radius": 0.0,
+          "skill_speed": 260.0,
+          "cancel": {
+            "enabled": true,
+            "anchor": { "x": 85.0, "y": 24.0 },
+            "keys": ["X"],
+            "speed": 300.0,
+            "no_cancel_on_switch": false,
+            "grace_ms": 40
+          }
+        },
+        {
+          "id": "basic_attack",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Attack", "ru_ru": "Атака" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 89.0, "y": 78.0 },
+          "keys": ["Space", "gamepad:a"]
+        },
+        {
+          "id": "spell_1",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Spell 1", "ru_ru": "Заклинание 1" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 62.0, "y": 86.0 },
+          "keys": ["F"]
+        },
+        {
+          "id": "spell_2",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Spell 2", "ru_ru": "Заклинание 2" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 54.0, "y": 86.0 },
+          "keys": ["V"]
+        },
+        {
+          "id": "recall",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Recall", "ru_ru": "Возврат" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 45.0, "y": 86.0 },
+          "keys": ["B"]
+        },
+        {
+          "id": "scoreboard",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Scoreboard", "ru_ru": "Счёт" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 50.0, "y": 8.0 },
+          "keys": ["Tab"]
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

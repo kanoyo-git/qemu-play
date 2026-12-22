@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "package_id": "org.supertuxkart.stk",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "default",
+  "schemes": [
+    {
+      "id": "default",
+      "name": "Default",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "steer_left",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Steer left", "ru_ru": "Поворот влево" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 10.0, "y": 78.0 },
+          "keys": ["A", "ArrowLeft", "gamepad:dpad_left"]
+        },
+        {
+          "id": "steer_right",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Steer right", "ru_ru": "Поворот вправо" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 22.0, "y": 78.0 },
+          "keys": ["D", "ArrowRight", "gamepad:dpad_right"]
+        },
+        {
+          "id": "accel",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Accelerate", "ru_ru": "Газ" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 90.0, "y": 74.0 },
+          "keys": ["W", "ArrowUp", "gamepad:rt"]
+        },
+        {
+          "id": "brake",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Brake / Reverse", "ru_ru": "Тормоз / Задний ход" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 78.0, "y": 82.0 },
+          "keys": ["S", "ArrowDown", "gamepad:lt"]
+        },
+        {
+          "id": "nitro",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Nitro", "ru_ru": "Нитро" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 90.0, "y": 54.0 },
+          "keys": ["Space", "gamepad:a"]
+        },
+        {
+          "id": "drift",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Drift / Skid", "ru_ru": "Дрифт" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 78.0, "y": 62.0 },
+          "keys": ["ShiftLeft", "gamepad:rb"]
+        },
+        {
+          "id": "fire_item",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Fire item", "ru_ru": "Использовать предмет" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 90.0, "y": 34.0 },
+          "keys": ["F", "Enter", "gamepad:x"]
+        },
+        {
+          "id": "rescue",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Rescue", "ru_ru": "Спасение" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 10.0, "y": 14.0 },
+          "keys": ["Backspace", "gamepad:back"]
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

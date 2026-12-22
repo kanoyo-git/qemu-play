@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "package_id": "com.fingersoft.hcr2",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "default",
+  "schemes": [
+    {
+      "id": "default",
+      "name": "Default",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.7,
+      "controls": [
+        {
+          "id": "brake",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Brake / Tilt left", "ru_ru": "Тормоз / Наклон влево" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 11.5, "y": 82.0 },
+          "keys": ["A", "ArrowLeft", "gamepad:lt"]
+        },
+        {
+          "id": "gas",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Gas / Tilt right", "ru_ru": "Газ / Наклон вправо" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 88.5, "y": 82.0 },
+          "keys": ["D", "ArrowRight", "gamepad:rt"]
+        },
+        {
+          "id": "reset_boost",
+          "type": "tap",
+          "category": "vehicle",
+          "label": { "en_us": "Boost / Restart", "ru_ru": "Ускорение / Повтор" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 50.0, "y": 82.0 },
+          "keys": ["Space", "gamepad:a"]
+        },
+        {
+          "id": "pause_menu",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Menu / Pause", "ru_ru": "Меню / Пауза" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 94.0, "y": 8.0 },
+          "keys": ["Tab", "gamepad:start"]
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

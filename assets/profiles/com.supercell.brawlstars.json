@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "package_id": "com.supercell.brawlstars",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "moba_mouse",
+  "schemes": [
+    {
+      "id": "moba_mouse",
+      "name": "MOBA Mouse + WASD",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "move_dpad",
+          "type": "dpad",
+          "category": "movement",
+          "label": { "en_us": "Move", "ru_ru": "Движение" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "center": { "x": 15.5, "y": 75.5 },
+          "radius": 10.5,
+          "speed": 300.0,
+          "activation_delay_ms": 0,
+          "activation_speed": 0.0,
+          "deadzone_radius": 0.0,
+          "expiry_time_ms": null,
+          "keys": {
+            "up": ["W", "ArrowUp", "gamepad:dpad_up"],
+            "left": ["A", "ArrowLeft", "gamepad:dpad_left"],
+            "down": ["S", "ArrowDown", "gamepad:dpad_down"],
+            "right": ["D", "ArrowRight", "gamepad:dpad_right"]
+          },
+          "gamepad_stick": "left_stick",
+          "speed_modifiers": [],
+          "moba_dpad_enabled": false
+        },
+        {
+          "id": "main_attack",
+          "type": "moba_skill_pad",
+          "category": "combat",
+          "label": { "en_us": "Main Attack", "ru_ru": "Основная атака" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 84.5, "y": 74.0 },
+          "hero_origin": { "x": 50.0, "y": 50.0 },
+          "radius": 11.0,
+          "deadzone_radius": 1.0,
+          "y_axis_ratio": 1.0,
+          "cast_mode": "quick",
+          "keys": ["Space", "mouse:left"],
+          "autocast_toggle_keys": [],
+          "stop_movement_on_cast": false,
+          "min_skill_time_ms": 0,
+          "min_skill_hold_time_ms": 0,
+          "min_swipe_radius": 0.0,
+          "skill_speed": 260.0,
+          "cancel": null
+        },
+        {
+          "id": "super_attack",
+          "type": "moba_skill_pad",
+          "category": "combat",
+          "label": { "en_us": "Super", "ru_ru": "Супер" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 74.5, "y": 81.5 },
+          "hero_origin": { "x": 50.0, "y": 50.0 },
+          "radius": 9.5,
+          "deadzone_radius": 1.0,
+          "y_axis_ratio": 1.0,
+          "cast_mode": "quick",
+          "keys": ["Q", "mouse:right"],
+          "autocast_toggle_keys": [],
+          "stop_movement_on_cast": false,
+          "min_skill_time_ms": 0,
+          "min_skill_hold_time_ms": 0,
+          "min_swipe_radius": 0.0,
+          "skill_speed": 260.0,
+          "cancel": null
+        },
+        {
+          "id": "gadget",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Gadget", "ru_ru": "Гаджет" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 89.5, "y": 56.0 },
+          "keys": ["F", "gamepad:rb"]
+        },
+        {
+          "id": "hypercharge",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Hypercharge", "ru_ru": "Гиперзаряд" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 67.5, "y": 85.5 },
+          "keys": ["R", "gamepad:y"]
+        },
+        {
+          "id": "quick_fire",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Quick-fire", "ru_ru": "Автоатака" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 84.5, "y": 74.0 },
+          "keys": ["E", "gamepad:a"]
+        },
+        {
+          "id": "emote_pin",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Pin / Emote", "ru_ru": "Эмодзи" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 94.0, "y": 22.0 },
+          "keys": ["T"]
+        }
+      ]
+    },
+    {
+      "id": "keyboard_only",
+      "name": "Keyboard Only",
+      "origin": "builtin",
+      "bookmarked": false,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "move_dpad",
+          "type": "dpad",
+          "category": "movement",
+          "label": { "en_us": "Move", "ru_ru": "Движение" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "center": { "x": 15.5, "y": 75.5 },
+          "radius": 10.5,
+          "speed": 300.0,
+          "activation_delay_ms": 0,
+          "activation_speed": 0.0,
+          "deadzone_radius": 0.0,
+          "expiry_time_ms": null,
+          "keys": {
+            "up": ["W", "ArrowUp", "gamepad:dpad_up"],
+            "left": ["A", "ArrowLeft", "gamepad:dpad_left"],
+            "down": ["S", "ArrowDown", "gamepad:dpad_down"],
+            "right": ["D", "ArrowRight", "gamepad:dpad_right"]
+          },
+          "gamepad_stick": "left_stick",
+          "speed_modifiers": [],
+          "moba_dpad_enabled": false
+        },
+        {
+          "id": "auto_fire",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Auto-fire", "ru_ru": "Автоатака" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 84.5, "y": 74.0 },
+          "keys": ["Space", "J", "gamepad:a"]
+        },
+        {
+          "id": "super_tap",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Super", "ru_ru": "Супер" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 74.5, "y": 81.5 },
+          "keys": ["K", "Q", "gamepad:x"]
+        },
+        {
+          "id": "gadget_tap",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Gadget", "ru_ru": "Гаджет" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 89.5, "y": 56.0 },
+          "keys": ["L", "F", "gamepad:rb"]
+        },
+        {
+          "id": "hypercharge_tap",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Hypercharge", "ru_ru": "Гиперзаряд" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 67.5, "y": 85.5 },
+          "keys": ["U", "R", "gamepad:y"]
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

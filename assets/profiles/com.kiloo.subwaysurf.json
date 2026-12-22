@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "package_id": "com.kiloo.subwaysurf",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "default",
+  "schemes": [
+    {
+      "id": "default",
+      "name": "Default",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.7,
+      "controls": [
+        {
+          "id": "jump",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Jump", "ru_ru": "Прыжок" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 50.0, "y": 65.0 },
+          "end": { "x": 50.0, "y": 25.0 },
+          "speed": 420.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["W", "ArrowUp", "gamepad:dpad_up"]
+        },
+        {
+          "id": "roll",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Roll", "ru_ru": "Подкат" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 50.0, "y": 35.0 },
+          "end": { "x": 50.0, "y": 78.0 },
+          "speed": 420.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["S", "ArrowDown", "gamepad:dpad_down"]
+        },
+        {
+          "id": "lane_left",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Move left", "ru_ru": "Влево" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 65.0, "y": 55.0 },
+          "end": { "x": 22.0, "y": 55.0 },
+          "speed": 450.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["A", "ArrowLeft", "gamepad:dpad_left"]
+        },
+        {
+          "id": "lane_right",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Move right", "ru_ru": "Вправо" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 35.0, "y": 55.0 },
+          "end": { "x": 78.0, "y": 55.0 },
+          "speed": 450.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["D", "ArrowRight", "gamepad:dpad_right"]
+        },
+        {
+          "id": "hoverboard",
+          "type": "repeated_tap",
+          "category": "items",
+          "label": { "en_us": "Hoverboard (double-tap)", "ru_ru": "Ховерборд (двойной тап)" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 50.0, "y": 50.0 },
+          "keys": ["Space", "gamepad:a"],
+          "count": 2,
+          "delay_ms": 75,
+          "repeat_until_release": false
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

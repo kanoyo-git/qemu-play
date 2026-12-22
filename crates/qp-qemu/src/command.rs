@@ -1,0 +1,867 @@
+//! QEMU 11.1.4 command-line builder encoding the verified low-latency Android gaming stack.
+
+use std::path::PathBuf;
+
+use qp_core::config::{DeviceProfileCatalog, DeviceProfileMode, InstanceSettings};
+use qp_core::models::{GpuInfo, NativeBridgeMode, RendererMode};
+use qp_core::paths::AppPaths;
+
+use crate::gpu::vendor_env_vars;
+use crate::provision::{resolve_custom_qemu_lib_dir, resolve_qemu_binary};
+use crate::{QemuError, QemuResult};
+
+const DEFAULT_SMBIOS_MANUFACTURER: &str = "Google";
+const DEFAULT_SMBIOS_PRODUCT: &str = "Pixel Tablet";
+const DEFAULT_SMBIOS_BOARD: &str = "tangorpro";
+
+fn sanitize_smbios_value(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| *ch != ',' && !ch.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_smbios_identity(
+    settings: &InstanceSettings,
+) -> (String, String, String, String, String, String, u32) {
+    let dp = &settings.device_profile;
+    let preset = DeviceProfileCatalog::resolve_preset(&dp.preset_id);
+    match dp.mode {
+        DeviceProfileMode::Preset => (
+            sanitize_smbios_value(preset.manufacturer, DEFAULT_SMBIOS_MANUFACTURER),
+            sanitize_smbios_value(preset.model, DEFAULT_SMBIOS_PRODUCT),
+            sanitize_smbios_value(preset.board, DEFAULT_SMBIOS_BOARD),
+            sanitize_smbios_value(preset.incremental, "1.0"),
+            sanitize_smbios_value(preset.bios_date, "05/05/2023"),
+            sanitize_smbios_value(preset.soc_manufacturer, "Qualcomm"),
+            preset.cpu_max_mhz,
+        ),
+        DeviceProfileMode::Custom => (
+            sanitize_smbios_value(&dp.manufacturer, DEFAULT_SMBIOS_MANUFACTURER),
+            sanitize_smbios_value(&dp.model, DEFAULT_SMBIOS_PRODUCT),
+            sanitize_smbios_value(&dp.brand, DEFAULT_SMBIOS_BOARD),
+            sanitize_smbios_value(preset.incremental, "1.0"),
+            sanitize_smbios_value(preset.bios_date, "05/05/2023"),
+            sanitize_smbios_value(preset.soc_manufacturer, "Qualcomm"),
+            preset.cpu_max_mhz,
+        ),
+    }
+}
+
+fn sanitize_cmdline_token(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect()
+}
+
+/// Guest audio device attached to PipeWire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioDeviceKind {
+    /// Paravirtual VirtIO sound device (required for clean AOSP GKI kernels).
+    #[default]
+    VirtioSound,
+    /// Legacy Intel HDA fallback for distro kernels that omit `virtio_snd`.
+    IntelHda,
+}
+
+/// Complete launch parameters needed to build a `qemu-system-x86_64` invocation.
+#[derive(Debug, Clone)]
+pub struct VmLaunchSpec {
+    pub settings: InstanceSettings,
+    pub paths: AppPaths,
+    pub gpu: Option<GpuInfo>,
+    pub userdata_path: PathBuf,
+    pub system_efs: Option<PathBuf>,
+    pub iso_fallback: Option<PathBuf>,
+    pub kernel_path: Option<PathBuf>,
+    pub initrd_path: Option<PathBuf>,
+    pub teto_overlay: Option<PathBuf>,
+    pub audio_device: AudioDeviceKind,
+    pub adb_enabled: bool,
+    pub adb_port: u16,
+    /// Host monitor refresh rate (Hz) used to avoid generating frames above compositor scanout.
+    pub host_refresh_hz: Option<u32>,
+    pub extra_cmdline: Vec<String>,
+}
+
+/// Resolves the guest display refresh target, clamping `fps_cap` to the host monitor refresh rate
+/// when known (`>= 60` Hz) so `FrameMailbox` does not discard frames or introduce beat judder.
+pub fn resolve_display_target_fps(fps_cap: u32, host_refresh_hz: Option<u32>) -> u32 {
+    let requested = fps_cap.max(1);
+    match host_refresh_hz {
+        Some(hz) if hz >= 60 => requested.min(hz),
+        _ => requested,
+    }
+}
+
+/// Fully constructed QEMU executable, arguments, and vendor-matched environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuCommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Builds the exact QEMU 11.1.4 command line and environment for `spec`.
+///
+/// Enforces key correctness invariants:
+/// - `vmport=off` on `-machine q35`
+/// - `max_hostmem=<N>G` alongside `hostmem=<N>G` (default `2G`)
+/// - `virtio-multitouch-pci` without `virtio-tablet-pci` (avoids `BTN_TOUCH` capture conflict)
+/// - `GRALLOC=minigbm_gbm_mesa`, `GRALLOC4_MINIGBM=1`, and `8250.nr_uarts=1` on kernel cmdline
+/// - `QP_DISABLE_ADB=1` with no `hostfwd` / `androidboot.adb.tcp.port` when `adb_enabled` is false;
+///   `QP_DEV_ADB=1`, `androidboot.adb.tcp.port=5555`, and `hostfwd` when `adb_enabled` is true
+pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
+    if spec.system_efs.is_none() && spec.iso_fallback.is_none() {
+        return Err(QemuError::InvalidConfig(
+            "either system.efs or an ISO fallback image must be specified".to_string(),
+        ));
+    }
+    if spec.adb_enabled && spec.adb_port < 1024 {
+        return Err(QemuError::InvalidConfig(format!(
+            "ADB host port {} must be >= 1024",
+            spec.adb_port
+        )));
+    }
+    if spec.settings.graphics.renderer_api.is_hardware() && spec.gpu.is_none() {
+        return Err(QemuError::NoGpuAvailable);
+    }
+
+    let id = &spec.settings.instance_id;
+    let ram_mb = spec.settings.ram_mb.max(600);
+    let vcpus = spec.settings.vcpu_count.max(1);
+    let width = spec.settings.display.width.max(320);
+    let height = spec.settings.display.height.max(240);
+    let dpi = spec.settings.display.dpi;
+    let fps = resolve_display_target_fps(spec.settings.fps_cap, spec.host_refresh_hz);
+    let hostmem_gb = spec.settings.graphics.max_hostmem_gb.max(1);
+
+    let (smbios_mfr, smbios_product, smbios_board, bios_ver, bios_date, soc_mfr, cpu_max_mhz) =
+        resolve_smbios_identity(&spec.settings);
+    let preset = DeviceProfileCatalog::resolve_preset(&spec.settings.device_profile.preset_id);
+    let serial = spec.settings.effective_serial();
+    let mac = spec.settings.effective_mac();
+    let disk_tag: String = id
+        .as_str()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect::<String>()
+        .to_ascii_uppercase();
+
+    let mut args = vec![
+        "-name".to_string(),
+        format!("QemuPlay-{id}"),
+        "-machine".to_string(),
+        "q35,accel=kvm,kernel-irqchip=on,vmport=off,hpet=off,memory-backend=qp_ram".to_string(),
+        "-smbios".to_string(),
+        format!("type=0,vendor={smbios_mfr},version={bios_ver},date={bios_date}"),
+        "-smbios".to_string(),
+        format!(
+            "type=1,manufacturer={smbios_mfr},product={smbios_product},version=1.0,serial={serial},family={}",
+            preset.smbios_family
+        ),
+        "-smbios".to_string(),
+        format!("type=2,manufacturer={smbios_mfr},product={smbios_board},version=1.0,serial=MB{serial}"),
+        "-smbios".to_string(),
+        format!("type=3,manufacturer={smbios_mfr},version=1.0,serial=CH{serial}"),
+        "-smbios".to_string(),
+        format!(
+            "type=4,sock_pfx=CPU,manufacturer={soc_mfr},version={},max-speed={cpu_max_mhz},current-speed={cpu_max_mhz}",
+            preset.soc_model
+        ),
+        "-smbios".to_string(),
+        format!("type=17,loc_pfx=DIMM,bank=BANK0,manufacturer=Samsung,serial=DM{serial},speed=4266"),
+        "-object".to_string(),
+        if spec.settings.graphics.renderer_api == RendererMode::VirGl {
+            // Anonymous RAM unlocks host THP (2 MiB pages) under default shmem_enabled=advise;
+            // memfd/share=on stays for Venus and Rutabaga which require shared memory mapping.
+            format!("memory-backend-ram,id=qp_ram,size={ram_mb}M,merge=off,prealloc=on,prealloc-threads=4")
+        } else {
+            format!("memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,prealloc=on,prealloc-threads=4")
+        },
+        "-cpu".to_string(),
+        "host,kvm=off,-hypervisor,+invtsc,migratable=no,host-cache-info=on,l3-cache=on".to_string(),
+        "-smp".to_string(),
+        format!("{vcpus},sockets=1,cores={vcpus},threads=1"),
+        "-m".to_string(),
+        format!("{ram_mb}M"),
+        "-vga".to_string(),
+        "none".to_string(),
+    ];
+
+    let (gpu_device, display_arg, mut env) = match spec.settings.graphics.renderer_api {
+        RendererMode::VirGl => {
+            let gpu = spec.gpu.as_ref().ok_or(QemuError::NoGpuAvailable)?;
+            (
+                format!(
+                    "virtio-gpu-gl-pci,edid=off,xres={width},yres={height},blob=on,ioeventfd=on,hostmem={hostmem_gb}G,max_hostmem={hostmem_gb}G"
+                ),
+                format!(
+                    "dbus,p2p=yes,gl=on,rendernode={}",
+                    gpu.render_node.display()
+                ),
+                vendor_env_vars(gpu)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        }
+        RendererMode::MesaVenus => {
+            let gpu = spec.gpu.as_ref().ok_or(QemuError::NoGpuAvailable)?;
+            (
+                format!(
+                    "virtio-gpu-gl-pci,edid=off,xres={width},yres={height},blob=on,ioeventfd=on,venus=on,hostmem={hostmem_gb}G,max_hostmem={hostmem_gb}G"
+                ),
+                format!(
+                    "dbus,p2p=yes,gl=on,rendernode={}",
+                    gpu.render_node.display()
+                ),
+                vendor_env_vars(gpu)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        }
+        RendererMode::RutabagaVulkan => {
+            let gpu = spec.gpu.as_ref().ok_or(QemuError::NoGpuAvailable)?;
+            (
+                format!(
+                    "virtio-gpu-rutabaga-pci,edid=off,xres={width},yres={height},gfxstream-vulkan=on,hostmem={hostmem_gb}G,max_hostmem={hostmem_gb}G,wsi=surfaceless"
+                ),
+                format!(
+                    "dbus,p2p=yes,gl=on,rendernode={}",
+                    gpu.render_node.display()
+                ),
+                vendor_env_vars(gpu)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        }
+        RendererMode::Software => (
+            format!("virtio-gpu-pci,edid=off,xres={width},yres={height}"),
+            "dbus,p2p=yes,gl=off".to_string(),
+            vec![("__GL_SYNC_TO_VBLANK".to_string(), "0".to_string())],
+        ),
+    };
+    let (program, is_custom_qemu) = resolve_qemu_binary(&spec.paths);
+    let custom_lib_dir = resolve_custom_qemu_lib_dir(&spec.paths);
+    if is_custom_qemu && std::path::Path::new("/usr/share/qemu/bios-256k.bin").is_file() {
+        args.extend(["-L".to_string(), "/usr/share/qemu".to_string()]);
+    }
+    if let Some(ref lib_dir) = custom_lib_dir {
+        let prefix = lib_dir.display().to_string();
+        if let Some((_, val)) = env.iter_mut().find(|(k, _)| k == "LD_LIBRARY_PATH") {
+            if val.is_empty() {
+                *val = prefix;
+            } else {
+                *val = format!("{prefix}:{val}");
+            }
+        } else {
+            let inherited = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let combined = if inherited.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}:{inherited}")
+            };
+            env.push(("LD_LIBRARY_PATH".to_string(), combined));
+        }
+    }
+
+    if let Some(gpu) = spec.gpu.as_ref() {
+        let shader_dir = spec.paths.cache_dir.join("shaders");
+        if gpu.vendor == qp_core::models::GpuVendor::Nvidia {
+            env.push((
+                "__GL_SHADER_DISK_CACHE_PATH".to_string(),
+                shader_dir.display().to_string(),
+            ));
+        } else if matches!(
+            gpu.vendor,
+            qp_core::models::GpuVendor::Amd | qp_core::models::GpuVendor::Intel
+        ) {
+            env.push((
+                "MESA_SHADER_CACHE_DIR".to_string(),
+                shader_dir.display().to_string(),
+            ));
+        }
+    }
+
+    args.extend([
+        "-device".to_string(),
+        gpu_device,
+        "-display".to_string(),
+        display_arg,
+        // Intentionally omit virtio-tablet-pci so BTN_TOUCH routes exclusively to virtio-multitouch-pci.
+        "-device".to_string(),
+        "virtio-multitouch-pci,serial=FTS3528A01".to_string(),
+        "-device".to_string(),
+        "virtio-keyboard-pci,serial=GPIOKEYS01".to_string(),
+        "-device".to_string(),
+        "virtio-rng-pci".to_string(),
+        "-audiodev".to_string(),
+        resolve_audiodev_arg(),
+    ]);
+
+    match spec.audio_device {
+        AudioDeviceKind::VirtioSound => {
+            args.extend([
+                "-device".to_string(),
+                "virtio-sound-pci,audiodev=qp_audio".to_string(),
+            ]);
+        }
+        AudioDeviceKind::IntelHda => {
+            args.extend([
+                "-device".to_string(),
+                "intel-hda".to_string(),
+                "-device".to_string(),
+                "hda-duplex,audiodev=qp_audio".to_string(),
+            ]);
+        }
+    }
+
+    let netdev = if spec.adb_enabled {
+        format!(
+            "user,id=qp_net,hostfwd=tcp:127.0.0.1:{}-:5555",
+            spec.adb_port
+        )
+    } else {
+        "user,id=qp_net".to_string()
+    };
+    args.extend([
+        "-netdev".to_string(),
+        netdev,
+        "-device".to_string(),
+        format!("virtio-net-pci,netdev=qp_net,mac={mac}"),
+        "-object".to_string(),
+        "iothread,id=io1".to_string(),
+        "-drive".to_string(),
+        format!(
+            "id=qp_data,if=none,file={},format=raw,cache=writeback,aio=io_uring,discard=unmap",
+            spec.userdata_path.display()
+        ),
+        "-device".to_string(),
+        format!("virtio-blk-pci,drive=qp_data,iothread=io1,num-queues=4,serial=UFS001{disk_tag}"),
+    ]);
+
+    if let Some(ref system_efs) = spec.system_efs {
+        args.extend([
+            "-drive".to_string(),
+            format!(
+                "id=qp_sys,if=none,readonly=on,file={},format=raw,cache=writeback,aio=io_uring",
+                system_efs.display()
+            ),
+            "-device".to_string(),
+            format!("virtio-blk-pci,drive=qp_sys,iothread=io1,serial=UFS002{disk_tag}"),
+        ]);
+    } else if let Some(ref iso) = spec.iso_fallback {
+        args.extend([
+            "-drive".to_string(),
+            format!(
+                "id=qp_cd,if=none,readonly=on,file={},media=cdrom",
+                iso.display()
+            ),
+            "-device".to_string(),
+            "ide-cd,drive=qp_cd".to_string(),
+        ]);
+    }
+
+    let use_teto = spec.teto_overlay.is_some();
+    if use_teto {
+        if let Some(ref ov) = spec.teto_overlay {
+            args.extend([
+                "-drive".to_string(),
+                format!(
+                    "id=qp_ov,if=none,readonly=on,file={},format=raw,cache=writeback,aio=io_uring",
+                    ov.display()
+                ),
+                "-device".to_string(),
+                format!("virtio-blk-pci,drive=qp_ov,iothread=io1,serial=UFS003{disk_tag}"),
+            ]);
+        }
+    }
+
+    if let Some(ref kernel) = spec.kernel_path {
+        args.extend(["-kernel".to_string(), kernel.display().to_string()]);
+        if let Some(ref initrd) = spec.initrd_path {
+            args.extend(["-initrd".to_string(), initrd.display().to_string()]);
+        }
+        let bridge_flag = if use_teto { "teto" } else { "ndk" };
+        let default_mode = match spec.settings.native_bridge {
+            NativeBridgeMode::Teto => "teto",
+            NativeBridgeMode::NdkTranslation => "ndk",
+        };
+        let mut rules = vec![format!("default64:{default_mode}")];
+        for (pkg, mode) in &spec.settings.per_app_native_bridge {
+            let clean_pkg: String = pkg
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .collect();
+            if clean_pkg.is_empty() || clean_pkg == "default64" {
+                continue;
+            }
+            let mode_str = match mode {
+                NativeBridgeMode::Teto => "teto",
+                NativeBridgeMode::NdkTranslation => "ndk",
+            };
+            rules.push(format!("{clean_pkg}:{mode_str}"));
+        }
+        let rules_arg = rules.join(",");
+        let carrier = DeviceProfileCatalog::resolve_carrier(&spec.settings.device_profile.carrier_code);
+        let mut cmdline = format!(
+            "root=/dev/ram0 8250.nr_uarts=1 console=ttyS0,115200n8 loglevel=3 mitigations=off \
+nowatchdog nmi_watchdog=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc SRC= DATA=vda \
+HWC=drm_minigbm GRALLOC=minigbm_gbm_mesa GRALLOC4_MINIGBM=1 FFMPEG_HWACCEL_DISABLE=1 SETUPWIZARD=0 \
+DPI={dpi} video=Virtual-1:{width}x{height}MR@{fps} QP_TARGET_FPS={fps} QP_BRIDGE={bridge_flag} \
+QP_BRIDGE_RULES={rules_arg} QP_PROFILE={} QP_CARRIER={} QP_SERIAL={serial}",
+            preset.id, carrier.code
+        );
+        if spec.settings.device_profile.mode == DeviceProfileMode::Custom {
+            let cmfr = sanitize_cmdline_token(&spec.settings.device_profile.manufacturer);
+            let cbrand = sanitize_cmdline_token(&spec.settings.device_profile.brand);
+            let cmodel = sanitize_cmdline_token(&spec.settings.device_profile.model);
+            if !cmfr.is_empty() {
+                cmdline.push_str(&format!(" QP_CUSTOM_MFR={cmfr}"));
+            }
+            if !cbrand.is_empty() {
+                cmdline.push_str(&format!(" QP_CUSTOM_BRAND={cbrand}"));
+            }
+            if !cmodel.is_empty() {
+                cmdline.push_str(&format!(" QP_CUSTOM_MODEL={cmodel}"));
+            }
+        }
+        if spec.adb_enabled {
+            cmdline.push_str(" androidboot.adb.tcp.port=5555 QP_DEV_ADB=1");
+        } else {
+            cmdline.push_str(" QP_DISABLE_ADB=1");
+        }
+        for extra in &spec.extra_cmdline {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                cmdline.push(' ');
+                cmdline.push_str(trimmed);
+            }
+        }
+        args.extend(["-append".to_string(), cmdline]);
+    }
+
+    args.extend([
+        "-qmp".to_string(),
+        format!("unix:{},server=on,wait=off", spec.paths.qmp_sock(id).display()),
+        "-chardev".to_string(),
+        format!(
+            "socket,id=qp_serial,path={},server=on,wait=off,logfile={},logappend=off",
+            spec.paths.serial_sock(id).display(),
+            spec.paths.serial_log(id).display()
+        ),
+        "-serial".to_string(),
+        "chardev:qp_serial".to_string(),
+        "-no-reboot".to_string(),
+    ]);
+
+    Ok(QemuCommandSpec {
+        program,
+        args,
+        env,
+    })
+}
+
+fn resolve_audiodev_arg_from_env(
+    pw_runtime_dir: Option<&std::path::Path>,
+    xdg_runtime_dir: Option<&std::path::Path>,
+    pulse_server: Option<&str>,
+) -> String {
+    if pw_runtime_dir.is_some_and(|d| d.join("pipewire-0").exists())
+        || xdg_runtime_dir.is_some_and(|d| d.join("pipewire-0").exists())
+    {
+        return "pipewire,id=qp_audio,out.buffer-length=21333,out.mixing-engine=on".to_string();
+    }
+    if pulse_server.is_some_and(|s| !s.trim().is_empty())
+        || xdg_runtime_dir.is_some_and(|d| d.join("pulse/native").exists())
+    {
+        return "pa,id=qp_audio".to_string();
+    }
+    "none,id=qp_audio".to_string()
+}
+
+fn resolve_audiodev_arg() -> String {
+    let pw_dir = std::env::var_os("PIPEWIRE_RUNTIME_DIR").map(PathBuf::from);
+    let xdg_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let pulse_srv = std::env::var("PULSE_SERVER").ok();
+    resolve_audiodev_arg_from_env(
+        pw_dir.as_deref(),
+        xdg_dir.as_deref(),
+        pulse_srv.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qp_core::models::{GpuVendor, InstanceId};
+
+    fn sample_spec(renderer: RendererMode, adb_enabled: bool) -> VmLaunchSpec {
+        let mut settings = InstanceSettings {
+            instance_id: InstanceId::new("test1").expect("valid id"),
+            vcpu_count: 6,
+            ram_mb: 6144,
+            fps_cap: 240,
+            ..InstanceSettings::default()
+        };
+        settings.display.width = 1600;
+        settings.display.height = 900;
+        settings.display.dpi = 160;
+        settings.graphics.renderer_api = renderer;
+        settings.graphics.max_hostmem_gb = 2;
+
+        let gpu = GpuInfo {
+            vendor: GpuVendor::Nvidia,
+            vendor_id: 0x10de,
+            device_id: 0x2d05,
+            name: "NVIDIA RTX".to_string(),
+            render_node: PathBuf::from("/dev/dri/renderD129"),
+            driver: "nvidia".to_string(),
+            supports_vulkan: true,
+            supports_astc_hw: false,
+            is_discrete: true,
+        };
+
+        VmLaunchSpec {
+            settings,
+            paths: AppPaths::with_base("/tmp/cfg", "/tmp/data", "/tmp/cache", "/tmp/run"),
+            gpu: Some(gpu),
+            userdata_path: PathBuf::from("/tmp/data/userdata.ext4"),
+            system_efs: Some(PathBuf::from("/tmp/cache/system.efs")),
+            iso_fallback: None,
+            kernel_path: Some(PathBuf::from("/tmp/cache/bzImage")),
+            initrd_path: Some(PathBuf::from("/tmp/cache/initrd-gki61.img")),
+            teto_overlay: Some(PathBuf::from("/tmp/cache/teto-overlay.img")),
+            audio_device: AudioDeviceKind::VirtioSound,
+            adb_enabled,
+            adb_port: 5565,
+            host_refresh_hz: None,
+            extra_cmdline: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn command_builder_enforces_gaming_invariants_without_adb() {
+        let cmd = build_qemu_command(&sample_spec(RendererMode::MesaVenus, false)).expect("build");
+        let joined = cmd.args.join(" ");
+
+        assert!(joined.contains("q35,accel=kvm,kernel-irqchip=on,vmport=off,hpet=off,memory-backend=qp_ram"));
+        assert!(joined.contains("memory-backend-memfd,id=qp_ram,size=6144M,share=on,prealloc=on,prealloc-threads=4"));
+        assert!(joined.contains("virtio-gpu-gl-pci,edid=off,xres=1600,yres=900,blob=on,ioeventfd=on,venus=on,hostmem=2G,max_hostmem=2G"));
+        assert!(joined.contains("dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD129"));
+        assert!(joined.contains("virtio-multitouch-pci,serial=FTS3528A01"));
+        assert!(!joined.contains("virtio-tablet-pci"));
+        assert!(joined.contains("virtio-keyboard-pci,serial=GPIOKEYS01"));
+        assert!(joined.contains("virtio-rng-pci"));
+        assert!(joined.contains("virtio-sound-pci,audiodev=qp_audio"));
+        assert!(joined.contains("8250.nr_uarts=1"));
+        assert!(joined.contains("loglevel=3 mitigations=off nowatchdog nmi_watchdog=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc"));
+        assert!(joined.contains("GRALLOC=minigbm_gbm_mesa"));
+        assert!(joined.contains("GRALLOC4_MINIGBM=1"));
+        assert!(joined.contains("QP_DISABLE_ADB=1"));
+        assert!(!joined.contains("QP_DEV_ADB=1"));
+        assert!(joined.contains("-cpu host,kvm=off,-hypervisor,+invtsc,migratable=no,host-cache-info=on,l3-cache=on"));
+        assert!(joined.contains("mac=ac:37:43:"));
+        assert!(!joined.contains("52:54:00"));
+        assert!(joined.contains("serial=UFS001TEST1"));
+        assert!(joined.contains("num-queues=4"));
+        assert!(joined.contains("QP_PROFILE=rog_phone_5_a13"));
+        assert!(joined.contains("QP_CARRIER=310260"));
+        assert!(joined.contains("QP_SERIAL="));
+        assert!(joined.contains("id=qp_ov,if=none,readonly=on,file=/tmp/cache/teto-overlay.img"));
+        assert!(joined.contains("QP_BRIDGE=teto"));
+        assert!(joined.contains("QP_BRIDGE_RULES=default64:teto,com.axlebolt.standoff2:ndk"));
+        assert!(joined.contains("QP_TARGET_FPS=240"));
+        assert!(joined.contains("video=Virtual-1:1600x900MR@240"));
+        assert!(joined.contains("-chardev socket,id=qp_serial,path=/tmp/run/test1/serial.sock,server=on,wait=off,logfile=/tmp/run/test1/serial.log,logappend=off"));
+        assert!(joined.contains("-serial chardev:qp_serial"));
+        assert!(!joined.contains("hostfwd"));
+        assert!(!joined.contains("androidboot.adb.tcp.port"));
+
+        // With teto_overlay present, dual-bridge stays active with default64:ndk so per-game rules still apply.
+        let mut ndk_spec = sample_spec(RendererMode::VirGl, false);
+        ndk_spec.settings.native_bridge = NativeBridgeMode::NdkTranslation;
+        let ndk_joined = build_qemu_command(&ndk_spec).expect("ndk").args.join(" ");
+        assert!(ndk_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,prealloc=on,prealloc-threads=4"));
+        assert!(ndk_joined.contains("QP_BRIDGE=teto"));
+        assert!(ndk_joined.contains("QP_BRIDGE_RULES=default64:ndk,com.axlebolt.standoff2:ndk"));
+        assert!(ndk_joined.contains("id=qp_ov"));
+
+        // Only without teto_overlay does it fall back to legacy QP_BRIDGE=ndk.
+        let mut legacy_spec = sample_spec(RendererMode::VirGl, false);
+        legacy_spec.teto_overlay = None;
+        let legacy_joined = build_qemu_command(&legacy_spec)
+            .expect("legacy")
+            .args
+            .join(" ");
+        assert!(legacy_joined.contains("QP_BRIDGE=ndk"));
+        assert!(!legacy_joined.contains("id=qp_ov"));
+    }
+
+    #[test]
+    fn command_builder_handles_all_renderers_and_adb_enabled() {
+        let virgl = build_qemu_command(&sample_spec(RendererMode::VirGl, true)).expect("virgl");
+        let virgl_joined = virgl.args.join(" ");
+        assert!(virgl_joined.contains("blob=on,ioeventfd=on,hostmem=2G,max_hostmem=2G"));
+        assert!(!virgl_joined.contains("venus=on"));
+        assert!(virgl_joined.contains("GRALLOC4_MINIGBM=1"));
+        assert!(virgl_joined.contains("hostfwd=tcp:127.0.0.1:5565-:5555"));
+        assert!(virgl_joined.contains("androidboot.adb.tcp.port=5555"));
+        assert!(virgl_joined.contains("QP_DEV_ADB=1"));
+        assert!(!virgl_joined.contains("QP_DISABLE_ADB=1"));
+
+        let ruta =
+            build_qemu_command(&sample_spec(RendererMode::RutabagaVulkan, false)).expect("rutabaga");
+        assert!(ruta
+            .args
+            .join(" ")
+            .contains("virtio-gpu-rutabaga-pci,edid=off,xres=1600,yres=900,gfxstream-vulkan=on,hostmem=2G,max_hostmem=2G,wsi=surfaceless"));
+
+        let mut sw_spec = sample_spec(RendererMode::Software, false);
+        sw_spec.gpu = None;
+        sw_spec.audio_device = AudioDeviceKind::IntelHda;
+        sw_spec.system_efs = None;
+        sw_spec.iso_fallback = Some(PathBuf::from("/tmp/cache/bliss.iso"));
+        let sw = build_qemu_command(&sw_spec).expect("software");
+        let sw_joined = sw.args.join(" ");
+        assert!(sw_joined.contains("virtio-gpu-pci,edid=off,xres=1600,yres=900"));
+        assert!(sw_joined.contains("dbus,p2p=yes,gl=off"));
+        assert!(!sw_joined.contains("rendernode="));
+        assert!(sw_joined.contains("intel-hda"));
+        assert!(sw_joined.contains("hda-duplex,audiodev=qp_audio"));
+        assert!(sw_joined.contains("media=cdrom"));
+    }
+
+    #[test]
+    fn command_builder_emits_sanitized_smbios_identity() {
+        // Default preset resolves to ROG Phone 5 (Android 13) SMBIOS tables without QEMU/BOCHS/Standard PC.
+        let preset_cmd =
+            build_qemu_command(&sample_spec(RendererMode::MesaVenus, false)).expect("preset");
+        let type0 = preset_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=0,"))
+            .map(|w| w[1].as_str())
+            .expect("smbios type=0");
+        let type1 = preset_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=1,"))
+            .map(|w| w[1].as_str())
+            .expect("smbios type=1");
+        let type2 = preset_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=2,"))
+            .map(|w| w[1].as_str())
+            .expect("smbios type=2");
+        let type3 = preset_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=3,"))
+            .map(|w| w[1].as_str())
+            .expect("smbios type=3");
+        let type4 = preset_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=4,"))
+            .map(|w| w[1].as_str())
+            .expect("smbios type=4");
+        let type17 = preset_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=17,"))
+            .map(|w| w[1].as_str())
+            .expect("smbios type=17");
+        assert_eq!(type0, "type=0,vendor=asus,version=33.0210.0210.242-0,date=05/05/2023");
+        assert!(type1.starts_with("type=1,manufacturer=asus,product=ASUS_I005DA,version=1.0,serial="));
+        assert!(type1.ends_with(",family=Snapdragon"));
+        assert!(type2.starts_with("type=2,manufacturer=asus,product=lahaina,version=1.0,serial=MB"));
+        assert!(type3.starts_with("type=3,manufacturer=asus,version=1.0,serial=CH"));
+        assert_eq!(
+            type4,
+            "type=4,sock_pfx=CPU,manufacturer=Qualcomm,version=SM8350,max-speed=2840,current-speed=2840"
+        );
+        assert!(type17.starts_with("type=17,loc_pfx=DIMM,bank=BANK0,manufacturer=Samsung,serial=DM"));
+        assert!(!preset_cmd.args.join(" ").contains("Standard PC"));
+
+        // Custom profile strips commas and control characters; empty fields fall back to Google/Pixel Tablet/tangorpro.
+        let mut custom_spec = sample_spec(RendererMode::MesaVenus, false);
+        custom_spec.settings.device_profile.mode = DeviceProfileMode::Custom;
+        custom_spec.settings.device_profile.manufacturer = "Acme,Corp\n\x07".to_string();
+        custom_spec.settings.device_profile.model = "Phone,Pro\t9".to_string();
+        custom_spec.settings.device_profile.brand = "  ".to_string();
+        let custom_cmd = build_qemu_command(&custom_spec).expect("custom");
+        let c1 = custom_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=1,"))
+            .map(|w| w[1].as_str())
+            .expect("custom smbios type=1");
+        let c2 = custom_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=2,"))
+            .map(|w| w[1].as_str())
+            .expect("custom smbios type=2");
+        assert!(c1.starts_with("type=1,manufacturer=AcmeCorp,product=PhonePro9,version=1.0,serial="));
+        assert!(c2.starts_with("type=2,manufacturer=AcmeCorp,product=tangorpro,version=1.0,serial=MB"));
+        assert_eq!(c1.matches(',').count(), 5);
+        assert_eq!(c2.matches(',').count(), 4);
+
+        // Fully empty custom profile defaults to Google / Pixel Tablet / tangorpro.
+        let mut empty_spec = sample_spec(RendererMode::MesaVenus, false);
+        empty_spec.settings.device_profile.mode = DeviceProfileMode::Custom;
+        empty_spec.settings.device_profile.manufacturer.clear();
+        empty_spec.settings.device_profile.model.clear();
+        empty_spec.settings.device_profile.brand.clear();
+        let empty_cmd = build_qemu_command(&empty_spec).expect("empty");
+        let e1 = empty_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=1,"))
+            .map(|w| w[1].as_str())
+            .expect("empty smbios type=1");
+        let e2 = empty_cmd
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-smbios" && w[1].starts_with("type=2,"))
+            .map(|w| w[1].as_str())
+            .expect("empty smbios type=2");
+        assert!(e1.starts_with("type=1,manufacturer=Google,product=Pixel Tablet,version=1.0,serial="));
+        assert!(e2.starts_with("type=2,manufacturer=Google,product=tangorpro,version=1.0,serial=MB"));
+    }
+
+    #[test]
+    fn display_target_fps_clamps_to_host_refresh_rate() {
+        assert_eq!(resolve_display_target_fps(1000, None), 1000);
+        assert_eq!(resolve_display_target_fps(1000, Some(240)), 240);
+        assert_eq!(resolve_display_target_fps(144, Some(240)), 144);
+        assert_eq!(resolve_display_target_fps(60, Some(240)), 60);
+        assert_eq!(resolve_display_target_fps(1000, Some(0)), 1000);
+        assert_eq!(resolve_display_target_fps(1000, Some(30)), 1000);
+        assert_eq!(resolve_display_target_fps(0, Some(240)), 1);
+
+        let mut spec = sample_spec(RendererMode::VirGl, false);
+        spec.settings.fps_cap = 1000;
+        spec.host_refresh_hz = Some(240);
+        let joined = build_qemu_command(&spec).expect("build").args.join(" ");
+        assert!(joined.contains("video=Virtual-1:1600x900MR@240"));
+        assert!(joined.contains("QP_TARGET_FPS=240"));
+    }
+
+    #[test]
+    fn resolve_audiodev_arg_falls_back_when_pipewire_unavailable() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_audiodev_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let empty = base.join("empty");
+        let pw_dir = base.join("pw");
+        let pa_dir = base.join("pa");
+        std::fs::create_dir_all(&empty).expect("mkdir empty");
+        std::fs::create_dir_all(&pw_dir).expect("mkdir pw");
+        std::fs::create_dir_all(pa_dir.join("pulse")).expect("mkdir pa");
+        std::fs::write(pw_dir.join("pipewire-0"), b"").expect("touch pw");
+        std::fs::write(pa_dir.join("pulse/native"), b"").expect("touch pa");
+
+        assert!(
+            resolve_audiodev_arg_from_env(Some(&pw_dir), Some(&empty), None)
+                .starts_with("pipewire,id=qp_audio")
+        );
+        assert!(
+            resolve_audiodev_arg_from_env(None, Some(&pw_dir), None)
+                .starts_with("pipewire,id=qp_audio")
+        );
+        assert_eq!(
+            resolve_audiodev_arg_from_env(None, Some(&pa_dir), None),
+            "pa,id=qp_audio"
+        );
+        assert_eq!(
+            resolve_audiodev_arg_from_env(None, Some(&empty), Some("unix:/tmp/pa.sock")),
+            "pa,id=qp_audio"
+        );
+        assert_eq!(
+            resolve_audiodev_arg_from_env(None, Some(&empty), None),
+            "none,id=qp_audio"
+        );
+        assert_eq!(
+            resolve_audiodev_arg_from_env(None, None, None),
+            "none,id=qp_audio"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn command_builder_wires_custom_qemu_and_lib_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_custom_qemu_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut spec = sample_spec(RendererMode::VirGl, false);
+        spec.paths = AppPaths::with_base(
+            base.join("cfg"),
+            base.join("data"),
+            base.join("cache"),
+            base.join("run"),
+        );
+        let stock = build_qemu_command(&spec).expect("stock");
+        assert_eq!(stock.program, PathBuf::from("qemu-system-x86_64"));
+        assert!(!stock.env.iter().any(|(k, _)| k == "LD_LIBRARY_PATH"));
+        assert!(!stock.args.join(" ").contains("QP_NATIVE_YUV=1"));
+
+        let custom_bin = spec
+            .paths
+            .cache_dir
+            .join(crate::provision::QEMUPLAY_QEMU_REL);
+        let custom_lib = spec
+            .paths
+            .cache_dir
+            .join(crate::provision::QEMUPLAY_LIB_REL);
+        std::fs::create_dir_all(custom_bin.parent().expect("bin parent")).expect("mkdir bin");
+        std::fs::create_dir_all(&custom_lib).expect("mkdir lib");
+        std::fs::write(&custom_bin, b"qemu").expect("write bin");
+        std::fs::write(custom_lib.join("libvirglrenderer.so.1"), b"so").expect("write so");
+
+        let custom = build_qemu_command(&spec).expect("custom");
+        assert_eq!(custom.program, custom_bin);
+        if std::path::Path::new("/usr/share/qemu/bios-256k.bin").is_file() {
+            assert!(custom.args.windows(2).any(|w| w[0] == "-L" && w[1] == "/usr/share/qemu"));
+        }
+        let ld = custom
+            .env
+            .iter()
+            .find(|(k, _)| k == "LD_LIBRARY_PATH")
+            .map(|(_, v)| v.as_str())
+            .expect("LD_LIBRARY_PATH");
+        assert!(
+            ld == custom_lib.display().to_string()
+                || ld.starts_with(&format!("{}:", custom_lib.display())),
+            "unexpected LD_LIBRARY_PATH: {ld}"
+        );
+        assert!(!custom.args.join(" ").contains("QP_NATIVE_YUV=1"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

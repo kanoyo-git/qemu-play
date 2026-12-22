@@ -1,0 +1,360 @@
+--- a/include/ui/input.h
++++ b/include/ui/input.h
+@@ -77,6 +77,9 @@
+ int qemu_input_scale_axis(int value,
+                           int min_in, int max_in,
+                           int min_out, int max_out);
++int qemu_input_scale_axis_f64(double value,
++                              int min_in, int max_in,
++                              int min_out, int max_out);
+ void qemu_input_queue_rel(QemuConsole *src, InputAxis axis, int value);
+ void qemu_input_queue_abs(QemuConsole *src, InputAxis axis, int value,
+                           int min_in, int max_in);
+@@ -85,11 +88,14 @@
+ void qemu_input_queue_mtt_abs(QemuConsole *src, InputAxis axis, int value,
+                               int min_in, int max_in,
+                               int slot, int tracking_id);
++void qemu_input_queue_mtt_abs_f64(QemuConsole *src, InputAxis axis, double value,
++                                  int min_in, int max_in,
++                                  int slot, int tracking_id);
+ 
+ /* Touch devices */
+ typedef struct touch_slot {
+-    int x;
+-    int y;
++    double x;
++    double y;
+     int tracking_id;
+ } touch_slot;
+ 
+--- a/ui/input.c
++++ b/ui/input.c
+@@ -1,4 +1,5 @@
+ #include "qemu/osdep.h"
++#include <math.h>
+ #include "system/system.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-commands-ui.h"
+@@ -499,6 +500,27 @@
+     return ((int64_t)value - min_in) * range_out / range_in + min_out;
+ }
+ 
++int qemu_input_scale_axis_f64(double value,
++                              int min_in, int max_in,
++                              int min_out, int max_out)
++{
++    double range_in = (double)max_in - (double)min_in;
++    double range_out = (double)max_out - (double)min_out;
++    int64_t scaled;
++
++    if (range_in < 1.0) {
++        return min_out + (int)(range_out / 2.0);
++    }
++    scaled = llround((value - (double)min_in) * range_out / range_in) + min_out;
++    if (scaled < min_out) {
++        return min_out;
++    }
++    if (scaled > max_out) {
++        return max_out;
++    }
++    return (int)scaled;
++}
++
+ void qemu_input_queue_rel(QemuConsole *src, InputAxis axis, int value)
+ {
+     QemuInputEvent evt = {
+@@ -562,6 +583,25 @@
+     qemu_input_event_send(src, &evt);
+ }
+ 
++void qemu_input_queue_mtt_abs_f64(QemuConsole *src, InputAxis axis, double value,
++                                  int min_in, int max_in, int slot, int tracking_id)
++{
++    QemuInputEvent evt = {
++        .type = INPUT_EVENT_KIND_MTT,
++        .mtt = {
++            .type = INPUT_MULTI_TOUCH_TYPE_DATA,
++            .slot = slot,
++            .tracking_id = tracking_id,
++            .axis = axis,
++            .value = qemu_input_scale_axis_f64(value, min_in, max_in,
++                                               INPUT_EVENT_ABS_MIN,
++                                               INPUT_EVENT_ABS_MAX),
++        }
++    };
++
++    qemu_input_event_send(src, &evt);
++}
++
+ void qemu_add_mouse_mode_change_notifier(Notifier *notify)
+ {
+     notifier_list_add(&mouse_mode_notifiers, notify);
+@@ -672,14 +712,14 @@
+         } else {
+             qemu_input_queue_mtt(con, update, i, slot->tracking_id);
+             qemu_input_queue_btn(con, INPUT_BUTTON_TOUCH, true);
+-            qemu_input_queue_mtt_abs(con,
+-                                    INPUT_AXIS_X, (int) slot->x,
+-                                    0, width,
+-                                    i, slot->tracking_id);
+-            qemu_input_queue_mtt_abs(con,
+-                                    INPUT_AXIS_Y, (int) slot->y,
+-                                    0, height,
+-                                    i, slot->tracking_id);
++            qemu_input_queue_mtt_abs_f64(con,
++                                         INPUT_AXIS_X, slot->x,
++                                         0, width,
++                                         i, slot->tracking_id);
++            qemu_input_queue_mtt_abs_f64(con,
++                                         INPUT_AXIS_Y, slot->y,
++                                         0, height,
++                                         i, slot->tracking_id);
+             needs_sync = true;
+         }
+     }
+--- a/hw/input/virtio-input.c
++++ b/hw/input/virtio-input.c
+@@ -259,8 +259,8 @@
+     assert(vinput->cfg_size <= sizeof(virtio_input_config));
+ 
+     virtio_init(vdev, VIRTIO_ID_INPUT, vinput->cfg_size);
+-    vinput->evt = virtio_add_queue(vdev, 64, virtio_input_handle_evt);
+-    vinput->sts = virtio_add_queue(vdev, 64, virtio_input_handle_sts);
++    vinput->evt = virtio_add_queue(vdev, 512, virtio_input_handle_evt);
++    vinput->sts = virtio_add_queue(vdev, 512, virtio_input_handle_sts);
+ }
+ 
+ static void virtio_input_finalize(Object *obj)
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -232,6 +232,9 @@
+     /* optional */
+     void (*dpy_gl_release_dmabuf)(DisplayChangeListener *dcl,
+                                   QemuDmaBuf *dmabuf);
++    /* optional */
++    void (*dpy_gl_release_texture)(DisplayChangeListener *dcl,
++                                   uint32_t tex_id);
+     /* required if GL */
+     void (*dpy_gl_update)(DisplayChangeListener *dcl,
+                           uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+@@ -311,6 +314,8 @@
+                                      uint32_t pos_x, uint32_t pos_y);
+ void qemu_console_gl_release_dmabuf(QemuConsole *con,
+                                     QemuDmaBuf *dmabuf);
++void qemu_console_gl_release_texture(QemuConsole *con,
++                                     uint32_t tex_id);
+ void qemu_console_gl_update(QemuConsole *con,
+                             uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+ 
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -1051,6 +1051,26 @@
+     }
+ }
+ 
++void qemu_console_gl_release_texture(QemuConsole *con,
++                                     uint32_t tex_id)
++{
++    DisplayState *s = con->ds;
++    DisplayChangeListener *dcl;
++
++    if (!tex_id) {
++        return;
++    }
++
++    QLIST_FOREACH(dcl, &s->listeners, next) {
++        if (con != dcl->con) {
++            continue;
++        }
++        if (dcl->ops->dpy_gl_release_texture) {
++            dcl->ops->dpy_gl_release_texture(dcl, tex_id);
++        }
++    }
++}
++
+ void qemu_console_gl_update(QemuConsole *con,
+                             uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -429,6 +429,19 @@
+                                        &num_iovs);
+     if (res_iovs != NULL && num_iovs != 0) {
+         virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
++    }
++    {
++        struct virgl_renderer_resource_info tex_info = {};
++        if (virgl_renderer_resource_get_info(res->base.resource_id, &tex_info) == 0 &&
++            tex_info.tex_id != 0) {
++            int max_out = g->parent_obj.conf.max_outputs;
++            for (int out_i = 0; out_i < max_out; out_i++) {
++                QemuConsole *con = g->parent_obj.scanout[out_i].con;
++                if (con) {
++                    qemu_console_gl_release_texture(con, tex_info.tex_id);
++                }
++            }
++        }
+     }
+     virgl_renderer_resource_unref(res->base.resource_id);
+ 
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -88,6 +88,18 @@
+     QemuDBusDisplay1ListenerUnixScanoutDMABUF2 *scanout_dmabuf_v2_proxy;
+ #endif
+ 
++#if defined(CONFIG_OPENGL) && defined(CONFIG_GBM)
++#define DBUS_DMABUF_CACHE_SIZE 16
++    struct {
++        uint32_t tex_id;
++        uint32_t w, h, backing_w, backing_h, x, y;
++        bool y0_top;
++        QemuDmaBuf *dmabuf;
++        uint64_t last_used;
++    } dmabuf_cache[DBUS_DMABUF_CACHE_SIZE];
++    uint64_t dmabuf_cache_seq;
++#endif
++
+     guint dbus_filter;
+     guint32 display_serial_to_discard;
+     guint32 cursor_serial_to_discard;
+@@ -115,10 +127,40 @@
+ }
+ 
+ #ifdef CONFIG_OPENGL
++#ifdef CONFIG_GBM
++static void dbus_dmabuf_cache_clear(DBusDisplayListener *ddl)
++{
++    for (int i = 0; i < DBUS_DMABUF_CACHE_SIZE; i++) {
++        if (ddl->dmabuf_cache[i].dmabuf) {
++            qemu_dmabuf_close(ddl->dmabuf_cache[i].dmabuf);
++            qemu_dmabuf_free(ddl->dmabuf_cache[i].dmabuf);
++            ddl->dmabuf_cache[i].dmabuf = NULL;
++        }
++        ddl->dmabuf_cache[i].tex_id = 0;
++        ddl->dmabuf_cache[i].last_used = 0;
++    }
++}
++
++static void dbus_release_texture(DisplayChangeListener *dcl, uint32_t tex_id)
++{
++    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
++    for (int i = 0; i < DBUS_DMABUF_CACHE_SIZE; i++) {
++        if (ddl->dmabuf_cache[i].dmabuf && ddl->dmabuf_cache[i].tex_id == tex_id) {
++            qemu_dmabuf_close(ddl->dmabuf_cache[i].dmabuf);
++            qemu_dmabuf_free(ddl->dmabuf_cache[i].dmabuf);
++            ddl->dmabuf_cache[i].dmabuf = NULL;
++            ddl->dmabuf_cache[i].tex_id = 0;
++            ddl->dmabuf_cache[i].last_used = 0;
++        }
++    }
++}
++#endif
++
+ static void dbus_scanout_disable(DisplayChangeListener *dcl)
+ {
+     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+ 
++#ifdef CONFIG_GBM
++    dbus_dmabuf_cache_clear(ddl);
++#endif
+     ddl_discard_display_messages(ddl);
+ 
+     qemu_dbus_display1_listener_call_disable(
+@@ -592,23 +634,70 @@
+     trace_dbus_scanout_texture(tex_id, backing_y_0_top,
+                                backing_width, backing_height, x, y, w, h);
+ #ifdef CONFIG_GBM
+-    g_autoptr(QemuDmaBuf) dmabuf = NULL;
++    DBusDisplayListener *ddl_gl = container_of(dcl, DBusDisplayListener, dcl);
+     int fd[DMABUF_MAX_PLANES], num_planes;
+     uint32_t offset[DMABUF_MAX_PLANES], stride[DMABUF_MAX_PLANES], fourcc;
+     uint64_t modifier;
++    int slot = -1;
++    int evict_idx = 0;
++    uint64_t oldest = UINT64_MAX;
+ 
+     assert(tex_id);
++    for (int i = 0; i < DBUS_DMABUF_CACHE_SIZE; i++) {
++        if (ddl_gl->dmabuf_cache[i].dmabuf && ddl_gl->dmabuf_cache[i].tex_id == tex_id) {
++            if (ddl_gl->dmabuf_cache[i].w == w &&
++                ddl_gl->dmabuf_cache[i].h == h &&
++                ddl_gl->dmabuf_cache[i].backing_w == backing_width &&
++                ddl_gl->dmabuf_cache[i].backing_h == backing_height &&
++                ddl_gl->dmabuf_cache[i].x == x &&
++                ddl_gl->dmabuf_cache[i].y == y &&
++                ddl_gl->dmabuf_cache[i].y0_top == backing_y_0_top) {
++                ddl_gl->dmabuf_cache[i].last_used = ++ddl_gl->dmabuf_cache_seq;
++                glFlush();
++                dbus_scanout_dmabuf(dcl, ddl_gl->dmabuf_cache[i].dmabuf);
++                return;
++            }
++            qemu_dmabuf_close(ddl_gl->dmabuf_cache[i].dmabuf);
++            qemu_dmabuf_free(ddl_gl->dmabuf_cache[i].dmabuf);
++            ddl_gl->dmabuf_cache[i].dmabuf = NULL;
++            ddl_gl->dmabuf_cache[i].tex_id = 0;
++            slot = i;
++            break;
++        }
++        if (!ddl_gl->dmabuf_cache[i].dmabuf && slot < 0) {
++            slot = i;
++        } else if (ddl_gl->dmabuf_cache[i].last_used < oldest) {
++            oldest = ddl_gl->dmabuf_cache[i].last_used;
++            evict_idx = i;
++        }
++    }
++
+     if (!egl_dmabuf_export_texture(tex_id, fd, (EGLint *)offset, (EGLint *)stride,
+                                    (EGLint *)&fourcc, &num_planes, &modifier)) {
+         error_report("%s: failed to export dmabuf for texture", __func__);
+         return;
+     }
+-    dmabuf = qemu_dmabuf_new(w, h, offset, stride, x, y, backing_width,
+-                             backing_height, fourcc, modifier, fd, num_planes,
+-                             false, backing_y_0_top);
+-
++    if (slot < 0) {
++        slot = evict_idx;
++        if (ddl_gl->dmabuf_cache[slot].dmabuf) {
++            qemu_dmabuf_close(ddl_gl->dmabuf_cache[slot].dmabuf);
++            qemu_dmabuf_free(ddl_gl->dmabuf_cache[slot].dmabuf);
++            ddl_gl->dmabuf_cache[slot].dmabuf = NULL;
++        }
++    }
++    QemuDmaBuf *dmabuf = qemu_dmabuf_new(w, h, offset, stride, x, y, backing_width,
++                                         backing_height, fourcc, modifier, fd, num_planes,
++                                         false, backing_y_0_top);
++    ddl_gl->dmabuf_cache[slot].tex_id = tex_id;
++    ddl_gl->dmabuf_cache[slot].w = w;
++    ddl_gl->dmabuf_cache[slot].h = h;
++    ddl_gl->dmabuf_cache[slot].backing_w = backing_width;
++    ddl_gl->dmabuf_cache[slot].backing_h = backing_height;
++    ddl_gl->dmabuf_cache[slot].x = x;
++    ddl_gl->dmabuf_cache[slot].y = y;
++    ddl_gl->dmabuf_cache[slot].y0_top = backing_y_0_top;
++    ddl_gl->dmabuf_cache[slot].dmabuf = dmabuf;
++    ddl_gl->dmabuf_cache[slot].last_used = ++ddl_gl->dmabuf_cache_seq;
++    glFlush();
+     dbus_scanout_dmabuf(dcl, dmabuf);
+-    qemu_dmabuf_close(dmabuf);
+ #endif
+ 
+ #ifdef WIN32
+@@ -937,6 +1026,7 @@
+     .dpy_gl_scanout_dmabuf   = dbus_scanout_dmabuf,
+     .dpy_gl_cursor_dmabuf    = dbus_cursor_dmabuf,
+     .dpy_gl_release_dmabuf   = dbus_release_dmabuf,
++    .dpy_gl_release_texture  = dbus_release_texture,
+ #endif
+     .dpy_gl_cursor_position  = dbus_gl_cursor_position,
+     .dpy_gl_update           = dbus_scanout_update,
+@@ -958,6 +1048,9 @@
+     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
+ 
+     qemu_console_unregister_listener(&ddl->dcl);
++#if defined(CONFIG_OPENGL) && defined(CONFIG_GBM)
++    dbus_dmabuf_cache_clear(ddl);
++#endif
+     g_clear_object(&ddl->conn);
+     g_clear_pointer(&ddl->bus_name, g_free);
+     g_clear_object(&ddl->proxy);

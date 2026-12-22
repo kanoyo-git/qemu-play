@@ -1,0 +1,194 @@
+--- a/src/vrend/vrend_winsys_gbm.c
++++ b/src/vrend/vrend_winsys_gbm.c
+@@ -34,6 +34,9 @@
+ #include <xf86drm.h>
+ #include <unistd.h>
+ #include <sys/mman.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <linux/dma-buf.h>
+ 
+ #include "util/u_math.h"
+ #include "util/u_memory.h"
+@@ -339,14 +342,29 @@
+                        uint32_t num_iovecs, const struct vrend_transfer_info *info)
+ {
+    void *map_data = NULL;
++   void *addr = NULL;
++   bool use_dmabuf_mmap = false;
++   int plane_fds[VIRGL_GBM_MAX_PLANES];
++   void *plane_maps[VIRGL_GBM_MAX_PLANES];
++   size_t plane_sizes[VIRGL_GBM_MAX_PLANES];
++   struct stat plane_stats[VIRGL_GBM_MAX_PLANES];
++   bool plane_owns_map[VIRGL_GBM_MAX_PLANES];
++   int ret = -1;
+    uint32_t guest_plane_offset, guest_stride0, host_map_stride0;
++
++   for (int i = 0; i < VIRGL_GBM_MAX_PLANES; i++) {
++      plane_fds[i] = -1;
++      plane_maps[i] = NULL;
++      plane_sizes[i] = 0;
++      plane_owns_map[i] = false;
++   }
+ 
+    uint32_t width = gbm_bo_get_width(bo);
+    uint32_t height = gbm_bo_get_height(bo);
+    uint32_t format = gbm_bo_get_format(bo);
+    int plane_count = gbm_bo_get_plane_count(bo);
+    const struct planar_layout *layout = layout_from_format(format);
+-   if (!layout)
++   if (!layout || plane_count <= 0 || plane_count > VIRGL_GBM_MAX_PLANES)
+       return -1;
+ 
+    host_map_stride0 = 0;
+@@ -358,9 +376,66 @@
+          info->box->width == (int)width && info->box->height == (int)height))
+       map_flags |= GBM_BO_TRANSFER_READ;
+ 
+-   void *addr = gbm_bo_map(bo, 0, 0, width, height, map_flags, &host_map_stride0, &map_data);
+-   if (!addr || addr == MAP_FAILED)
+-      return -1;
++   addr = gbm_bo_map(bo, 0, 0, width, height, map_flags, &host_map_stride0, &map_data);
++   if (!addr || addr == MAP_FAILED) {
++      /* NVIDIA proprietary GBM fails gbm_bo_map() on linear multi-plane YUV BOs even though
++       * mmap() + DMA_BUF_IOCTL_SYNC on the exported dma_buf fd succeeds. */
++      addr = NULL;
++      uint64_t mod = gbm_bo_get_modifier(bo);
++      if (mod != 0 && mod != 0x00ffffffffffffffULL)
++         return -1;
++      use_dmabuf_mmap = true;
++      uint64_t sync_flags = (direction == VIRGL_TRANSFER_TO_HOST)
++         ? (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW)
++         : (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++      for (int p = 0; p < plane_count; p++) {
++         int pfd = gbm_bo_get_fd_for_plane(bo, p);
++         if (pfd < 0)
++            goto out_unmap;
++         struct stat st;
++         if (fstat(pfd, &st) != 0) {
++            close(pfd);
++            goto out_unmap;
++         }
++         int reuse = -1;
++         for (int prev = 0; prev < p; prev++) {
++            if (plane_owns_map[prev] &&
++                plane_stats[prev].st_dev == st.st_dev &&
++                plane_stats[prev].st_ino == st.st_ino) {
++               reuse = prev;
++               break;
++            }
++         }
++         if (reuse >= 0) {
++            close(pfd);
++            plane_maps[p] = plane_maps[reuse];
++            plane_sizes[p] = plane_sizes[reuse];
++            plane_stats[p] = plane_stats[reuse];
++            plane_owns_map[p] = false;
++            continue;
++         }
++         off_t sz = lseek(pfd, 0, SEEK_END);
++         if (sz <= 0) {
++            close(pfd);
++            goto out_unmap;
++         }
++         void *m = mmap(NULL, (size_t)sz,
++                        (direction == VIRGL_TRANSFER_TO_HOST) ? (PROT_READ | PROT_WRITE) : PROT_READ,
++                        MAP_SHARED, pfd, 0);
++         if (m == MAP_FAILED) {
++            close(pfd);
++            goto out_unmap;
++         }
++         struct dma_buf_sync sync = { .flags = sync_flags };
++         (void)ioctl(pfd, DMA_BUF_IOCTL_SYNC, &sync);
++         plane_fds[p] = pfd;
++         plane_maps[p] = m;
++         plane_sizes[p] = (size_t)sz;
++         plane_stats[p] = st;
++         plane_owns_map[p] = true;
++      }
++      host_map_stride0 = gbm_bo_get_stride_for_plane(bo, 0);
++   }
+ 
+    guest_plane_offset = info->offset;
+    guest_stride0 = 0;
+@@ -373,13 +448,13 @@
+    if (info->stride || info->level) {
+       guest_stride0 = info->stride ? info->stride : info->level;
+       if (guest_stride0 < (uint32_t)info->box->width * layout->bytes_per_pixel[0])
+-         return -1;
++         goto out_unmap;
+    } else {
+       guest_stride0 = width * layout->bytes_per_pixel[0];
+    }
+ 
+    if (guest_stride0 > host_map_stride0)
+-      return -1;
++      goto out_unmap;
+ 
+    for (int plane = 0; plane < plane_count; plane++) {
+       uint32_t host_plane_offset = gbm_bo_get_offset(bo, plane);
+@@ -397,10 +472,19 @@
+             ? host_map_stride0 : gbm_bo_get_stride_for_plane(bo, plane);
+ 
+       uint32_t guest_resource_offset = guest_plane_offset;
+-      uint32_t host_resource_offset = host_plane_offset + (subsampled_y * host_plane_stride)
+-                                       + subsampled_x * layout->bytes_per_pixel[plane];
+-
+-      uint8_t *host_address = (uint8_t*)addr + host_resource_offset;
++      size_t host_resource_offset = (size_t)host_plane_offset + ((size_t)subsampled_y * host_plane_stride)
++                                    + (size_t)subsampled_x * layout->bytes_per_pixel[plane];
++      uint8_t *base = use_dmabuf_mmap ? (uint8_t *)plane_maps[plane] : (uint8_t *)addr;
++      if (use_dmabuf_mmap) {
++         size_t row_bytes = (size_t)subsampled_width * layout->bytes_per_pixel[plane];
++         size_t span = subsampled_height > 0
++            ? ((size_t)(subsampled_height - 1) * host_plane_stride + row_bytes)
++            : 0;
++         if (host_resource_offset > plane_sizes[plane] || span > plane_sizes[plane] - host_resource_offset)
++            goto out_unmap;
++      }
++
++      uint8_t *host_address = base + host_resource_offset;
+ 
+       /*
+        * Here we apply another hack. info->offset does not account for
+@@ -423,8 +507,25 @@
+       }
+    }
+ 
+-   gbm_bo_unmap(bo, map_data);
+-   return 0;
++   ret = 0;
++
++out_unmap:
++   if (use_dmabuf_mmap) {
++      uint64_t end_flags = (direction == VIRGL_TRANSFER_TO_HOST)
++         ? (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW)
++         : (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++      for (int p = 0; p < plane_count; p++) {
++         if (plane_owns_map[p]) {
++            struct dma_buf_sync sync = { .flags = end_flags };
++            (void)ioctl(plane_fds[p], DMA_BUF_IOCTL_SYNC, &sync);
++            munmap(plane_maps[p], plane_sizes[p]);
++            close(plane_fds[p]);
++         }
++      }
++   } else if (addr) {
++      gbm_bo_unmap(bo, map_data);
++   }
++   return ret;
+ }
+ 
+ uint32_t virgl_gbm_convert_flags(uint32_t virgl_bind_flags)
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -903,6 +903,10 @@
+       return true;
+ 
+ #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
++#if !defined(MINIGBM)
++   if (!vrend_state.gbm_layout_feat)
++      return false;
++#endif
+    uint32_t gbm_format = 0;
+    if (virgl_gbm_convert_format(&format, &gbm_format))
+       return false;

@@ -1,0 +1,17 @@
+target/
+reference/
+docs/cleanroom-spec/
+docs/userspace-benchmark.md
+config.log
+config-temp/
+.work/
+*.iso
+*.img
+*.ext4
+*.qcow2
+*.apk
+!assets/overlays/*.apk
+*.xapk
+*.apkm
+*.apks
+*.obb

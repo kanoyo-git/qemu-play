@@ -1,0 +1,4429 @@
+//! Zero-debug auto-provisioner for BlissOS 16.9.7 + clean AOSP GKI 6.1.182,
+//! rootless `initrd-gki61.img` builder, sparse disk management, and `.tar.zst` backups.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use qp_core::config::{
+    DEFAULT_COUNTRY_CODE, DEFAULT_LOCALE_TAG, DEFAULT_TIMEZONE, DeviceProfileCatalog,
+};
+use qp_core::paths::AppPaths;
+use sha2::{Digest, Sha256};
+use tempfile::{tempdir, tempdir_in};
+
+use crate::{QemuError, QemuResult};
+
+/// Verified upstream artifact descriptor stored under XDG cache directories.
+#[derive(Debug, Clone, Copy)]
+pub struct ArtifactSpec {
+    pub id: &'static str,
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+}
+
+pub const BLISS16_ISO: ArtifactSpec = ArtifactSpec {
+    id: "bliss16_iso",
+    filename: "Bliss-v16.9.7-x86_64-OFFICIAL-gapps-20241011.iso",
+    url: "https://sourceforge.net/projects/blissos-x86/files/Official/BlissOS16/Gapps/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-gapps-20241011.iso/download",
+    size_bytes: 2_429_550_592,
+    sha256: "17137711fb42236640ac6fe4421fcb3bd15710065fcf75c20807c018f42e3751",
+};
+
+pub const GKI61_BZIMAGE: ArtifactSpec = ArtifactSpec {
+    id: "gki61_bzimage",
+    filename: "gki-android14-6.1-17289402-bzImage",
+    url: "https://ci.android.com/builds/submitted/17289402/kernel_virt_x86_64/latest/raw/bzImage",
+    size_bytes: 18_494_464,
+    sha256: "2347987067331d60667c16ec244d366505ee5e61d36b5d6410aa27a2e9d6e172",
+};
+
+pub const GKI61_INITRAMFS: ArtifactSpec = ArtifactSpec {
+    id: "gki61_initramfs",
+    filename: "gki-android14-6.1-17289402-initramfs.img",
+    url: "https://ci.android.com/builds/submitted/17289402/kernel_virt_x86_64/latest/raw/initramfs.img",
+    size_bytes: 34_273_972,
+    sha256: "c893acebf5a54355a692f717104e4d137719f11c2cba6209de18e8e4b909deb4",
+};
+
+pub const TETO_A13_BUNDLE: ArtifactSpec = ArtifactSpec {
+    id: "teto_a13",
+    filename: "teto-a13-files.zip",
+    url: "https://github.com/YuryenUcahh/teto-waydroid-a13/releases/download/v1.0.0/teto-a13-files.zip",
+    size_bytes: 7_755_889,
+    sha256: "8a70cd0129ab9a6fedc3c53088ae031e9e3db0797df41e99990463080b085030",
+};
+
+pub const TETO_OVERLAY_FILENAME: &str = "teto-overlay.img";
+const TETO_OVERLAY_STAMP: &str = "teto-overlay.v3.sha256";
+const TETO_OVERLAY_SIZE_MB: u64 = 64;
+const QP_BRIDGE_C_SOURCE: &str = include_str!("../assets/qp_bridge.c");
+const QP_VK_SHIM_C_SOURCE: &str = include_str!("../assets/qp_vk_shim.c");
+const QP_APK_LABEL_C_SOURCE: &str = include_str!("../assets/qp_apk_label.c");
+const QP_WALLPAPER_GEN_C_SOURCE: &str = include_str!("../assets/qp_wallpaper_gen.c");
+const QP_BOOTANIMATION_ZIP: &[u8] = include_bytes!("../../../assets/boot/bootanimation.zip");
+const QP_WALLPAPER_PNG: &[u8] = include_bytes!("../../../assets/brand/wallpaper.png");
+const QP_EMBLEM_PNG: &[u8] = include_bytes!("../../../assets/brand/emblem-stacked.png");
+const QP_OVERLAY_LAUNCHER_APK: &[u8] =
+    include_bytes!("../../../assets/overlays/QemuPlayLauncherOverlay.apk");
+const QP_OVERLAY_SETTINGS_APK: &[u8] =
+    include_bytes!("../../../assets/overlays/QemuPlaySettingsOverlay.apk");
+const QP_OVERLAY_FRAMEWORK_APK: &[u8] =
+    include_bytes!("../../../assets/overlays/QemuPlayFrameworkOverlay.apk");
+
+/// 14 GKI VirtIO kernel modules required in dependency order inside `initrd-gki61.img`.
+pub const REQUIRED_GKI61_MODULES: [&str; 14] = [
+    "virtio_pci_legacy_dev.ko",
+    "virtio_pci_modern_dev.ko",
+    "virtio_pci.ko",
+    "virtio_blk.ko",
+    "virtio_console.ko",
+    "virtio_dma_buf.ko",
+    "virtio-gpu.ko",
+    "failover.ko",
+    "net_failover.ko",
+    "virtio_net.ko",
+    "virtio_balloon.ko",
+    "virtio-rng.ko",
+    "virtio_input.ko",
+    "virtio_snd.ko",
+];
+
+/// Mandatory guest `device.prop` entries preventing `composer@2.1` / `zygote` restart loops
+/// and unlocking smooth high refresh rates up to 240 Hz in `SurfaceFlinger`.
+/// BlissOS 16.9.7 ignores zero phase offsets unless `use_phase_offsets_as_durations=0` and the
+/// `high_fps_*` offsets are set; 500 us matches `mTimerSlack` (0.50 ms) and avoids the 5-in-6
+/// VSync sawtooth cap (~202 FPS at 240 Hz) seen with default 2 ms / 1 ms offsets.
+pub const DEFAULT_DEVICE_PROPS: [(&str, &str); 22] = [
+    ("ro.hardware.hwcomposer", "drm_minigbm"),
+    ("ro.hardware.gralloc", "minigbm_gbm_mesa"),
+    ("ro.hardware.vulkan", "virtio"),
+    ("ro.hardware.egl", "mesa"),
+    ("ro.surface_flinger.use_content_detection_for_refresh_rate", "false"),
+    ("ro.surface_flinger.set_idle_timer_ms", "0"),
+    ("ro.surface_flinger.set_touch_timer_ms", "0"),
+    ("ro.surface_flinger.set_display_power_timer_ms", "0"),
+    ("ro.surface_flinger.vsync_event_phase_offset_ns", "500000"),
+    ("ro.surface_flinger.vsync_sf_event_phase_offset_ns", "500000"),
+    ("debug.sf.use_phase_offsets_as_durations", "0"),
+    ("debug.sf.early_phase_offset_ns", "500000"),
+    ("debug.sf.early_app_phase_offset_ns", "500000"),
+    ("debug.sf.early_gl_phase_offset_ns", "500000"),
+    ("debug.sf.early_gl_app_phase_offset_ns", "500000"),
+    ("debug.sf.high_fps_early_phase_offset_ns", "500000"),
+    ("debug.sf.high_fps_early_app_phase_offset_ns", "500000"),
+    ("debug.sf.high_fps_early_gl_phase_offset_ns", "500000"),
+    ("debug.sf.high_fps_early_gl_app_phase_offset_ns", "500000"),
+    ("debug.sf.high_fps_late_app_phase_offset_ns", "500000"),
+    ("debug.sf.high_fps_late_sf_phase_offset_ns", "500000"),
+    ("ro.surface_flinger.max_frame_buffer_acquired_buffers", "3"),
+];
+
+pub const DEFAULT_USERDATA_SIZE_GB: u64 = 24;
+
+pub const QEMUPLAY_KERNEL_FILENAME: &str = "qemuplay-6.1-bzImage";
+pub const QEMUPLAY_QEMU_REL: &str = "qemu/bin/qemuplay-qemu";
+pub const QEMUPLAY_LIB_REL: &str = "qemu/lib";
+
+/// Returns the custom QemuPlay 6.1 kernel when present, otherwise falls back to stock GKI 6.1.
+pub fn resolve_kernel_bzimage(paths: &AppPaths) -> PathBuf {
+    let custom = paths.kernels_dir().join(QEMUPLAY_KERNEL_FILENAME);
+    if custom.is_file() {
+        custom
+    } else {
+        paths.kernels_dir().join(GKI61_BZIMAGE.filename)
+    }
+}
+
+/// Returns the custom patched `qemuplay-qemu` binary when present (`true`), otherwise falls back
+/// to stock `qemu-system-x86_64` on `PATH` (`false`).
+pub fn resolve_qemu_binary(paths: &AppPaths) -> (PathBuf, bool) {
+    let custom = paths.cache_dir.join(QEMUPLAY_QEMU_REL);
+    if custom.is_file() {
+        (custom, true)
+    } else {
+        (PathBuf::from("qemu-system-x86_64"), false)
+    }
+}
+
+/// Returns the custom patched `virglrenderer` library directory when present.
+pub fn resolve_custom_qemu_lib_dir(paths: &AppPaths) -> Option<PathBuf> {
+    let lib_dir = paths.cache_dir.join(QEMUPLAY_LIB_REL);
+    if lib_dir.join("libvirglrenderer.so.1").is_file() {
+        Some(lib_dir)
+    } else {
+        None
+    }
+}
+
+/// Schema revision embedded inside repacked `initrd-gki61.img` archives so older images rebuild.
+pub const INITRD_SCHEMA_VERSION: u32 = 27;
+pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v27";
+
+const INIT_PATCH_MARKER_V1: &str = "# QemuPlay GKI initrd hook";
+const INIT_PATCH_MARKER: &str = "# QemuPlay GKI initrd hook v27";
+
+const QP_PROC_SPOOF_SCRIPT: &str = r#"#!/system/bin/sh
+RAM_KB="12582912"
+CPU_CORES="8"
+SOC_MODEL="SM8350"
+CPUINFO_HARDWARE="Qualcomm Technologies, Inc SM8350"
+SERIAL="R5CW10QP9X2A"
+
+if [ -f /data/local/tmp/qp_gpu_profile.conf ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in
+            RAM_KB) [ -n "$v" ] && RAM_KB="$v" ;;
+            CPU_CORES) [ -n "$v" ] && CPU_CORES="$v" ;;
+            SOC_MODEL) [ -n "$v" ] && SOC_MODEL="$v" ;;
+            CPUINFO_HARDWARE) [ -n "$v" ] && CPUINFO_HARDWARE="$v" ;;
+            SERIAL) [ -n "$v" ] && SERIAL="$v" ;;
+        esac
+    done < /data/local/tmp/qp_gpu_profile.conf
+fi
+
+mkdir -p /dev/.qp_realproc /dev/.qp_mask
+chmod 0700 /dev/.qp_realproc 2>/dev/null || true
+chmod 0755 /dev/.qp_mask 2>/dev/null || true
+if ! grep -q " /dev/.qp_realproc " /proc/mounts 2>/dev/null; then
+    mount -t proc proc /dev/.qp_realproc 2>/dev/null || true
+fi
+
+REAL_MEM="/dev/.qp_realproc/meminfo"
+[ -r "$REAL_MEM" ] || REAL_MEM="/proc/meminfo"
+if [ -r "$REAL_MEM" ] && ! grep -q " /proc/meminfo " /proc/mounts 2>/dev/null; then
+    awk -v target="$RAM_KB" '
+        NR == FNR {
+            if ($1 == "MemTotal:") real_total = $2 + 0
+            if ($1 == "MemAvailable:") real_avail = $2 + 0
+            next
+        }
+        $1 == "MemTotal:" {
+            printf "%-16s%8d kB\n", "MemTotal:", target
+            next
+        }
+        $1 == "MemAvailable:" {
+            avail = $2 + 0
+            if (real_avail >= 786432 && target > real_total) {
+                delta = target - real_total
+                avail = real_avail + delta
+                cap = target - (real_total - real_avail)
+                if (avail > cap) avail = cap
+            }
+            printf "%-16s%8d kB\n", "MemAvailable:", avail
+            next
+        }
+        { print }
+    ' "$REAL_MEM" "$REAL_MEM" > /dev/.qp_mask/meminfo 2>/dev/null || true
+    if [ -s /dev/.qp_mask/meminfo ]; then
+        chmod 0444 /dev/.qp_mask/meminfo 2>/dev/null || true
+        mount --bind /dev/.qp_mask/meminfo /proc/meminfo 2>/dev/null || true
+    fi
+fi
+
+IS_KALAMA=0
+case "$SOC_MODEL:$CPUINFO_HARDWARE" in
+    *8550*|*KALAMA*|*kalama*) IS_KALAMA=1 ;;
+esac
+: > /dev/.qp_mask/cpuinfo
+_i=0
+while [ "$_i" -lt "$CPU_CORES" ]; do
+    if [ "$IS_KALAMA" = "1" ]; then
+        case "$_i" in
+            0|1|2) _var="0x1"; _part="0xd46"; _rev="0" ;;
+            3|4) _var="0x1"; _part="0xd47"; _rev="0" ;;
+            5|6) _var="0x1"; _part="0xd4d"; _rev="0" ;;
+            *) _var="0x1"; _part="0xd4e"; _rev="0" ;;
+        esac
+    else
+        case "$_i" in
+            0|1|2|3) _var="0x2"; _part="0xd05"; _rev="0" ;;
+            4|5|6) _var="0x1"; _part="0xd41"; _rev="1" ;;
+            *) _var="0x1"; _part="0xd44"; _rev="0" ;;
+        esac
+    fi
+    printf "processor\t: %d\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: %s\nCPU part\t: %s\nCPU revision\t: %s\n\n" \
+        "$_i" "$_var" "$_part" "$_rev" >> /dev/.qp_mask/cpuinfo
+    _i=$((_i + 1))
+done
+printf "Hardware\t: %s\n" "$CPUINFO_HARDWARE" >> /dev/.qp_mask/cpuinfo
+chmod 0444 /dev/.qp_mask/cpuinfo 2>/dev/null || true
+umount /proc/cpuinfo 2>/dev/null || true
+mount --bind /dev/.qp_mask/cpuinfo /proc/cpuinfo 2>/dev/null || true
+
+printf "androidboot.hardware=qcom androidboot.verifiedbootstate=green androidboot.flash.locked=1 androidboot.vbmeta.device_state=locked androidboot.serialno=%s buildvariant=user\n" "$SERIAL" > /dev/.qp_mask/cmdline
+chmod 0444 /dev/.qp_mask/cmdline 2>/dev/null || true
+if ! grep -q " /proc/cmdline " /proc/mounts 2>/dev/null; then
+    mount --bind /dev/.qp_mask/cmdline /proc/cmdline 2>/dev/null || true
+fi
+
+: > /dev/.qp_mask/modules
+chmod 0444 /dev/.qp_mask/modules 2>/dev/null || true
+if ! grep -q " /proc/modules " /proc/mounts 2>/dev/null; then
+    mount --bind /dev/.qp_mask/modules /proc/modules 2>/dev/null || true
+fi
+
+REAL_INPUT="/dev/.qp_realproc/bus/input/devices"
+[ -r "$REAL_INPUT" ] || REAL_INPUT="/proc/bus/input/devices"
+if [ -r "$REAL_INPUT" ] && ! grep -q " /proc/bus/input/devices " /proc/mounts 2>/dev/null; then
+    sed \
+        -e 's/QEMU Virtio MultiTouch/fts_ts/g' \
+        -e 's/QEMU Virtio Keyboard/gpio-keys/g' \
+        -e 's/QEMU Virtio Tablet/fts_ts_aux/g' \
+        -e 's/QEMU Virtio Mouse/input_mouse/g' \
+        -e 's|virtio[0-9]*/input[0-9]*|i2c-2/2-0038/input0|g' \
+        -e 's/virtio/i2c/g' \
+        "$REAL_INPUT" > /dev/.qp_mask/input_devices 2>/dev/null || true
+    if [ -s /dev/.qp_mask/input_devices ]; then
+        chmod 0444 /dev/.qp_mask/input_devices 2>/dev/null || true
+        mount --bind /dev/.qp_mask/input_devices /proc/bus/input/devices 2>/dev/null || true
+    fi
+fi
+
+# BlissOS linkerconfig appends /system/${LIB} after /system/${LIB}/arm64 in APEX sphal
+# namespaces, causing x86_64 processes like media.swcodec to dlopen EM_AARCH64 libcutils.so
+# and abort with "gralloc-mapper is missing". Move /system/${LIB} ahead of /system/${LIB}/arm.
+for _lc in /linkerconfig/ld.config.txt /linkerconfig/*/ld.config.txt; do
+    [ -f "$_lc" ] || continue
+    grep -q '^namespace\.sphal\.search\.paths += /system/\${LIB}/arm$' "$_lc" 2>/dev/null || continue
+    awk '
+        { lines[NR] = $0 }
+        END {
+            has_sys = 0; sys_pos = 0; arm_pos = 0
+            has_asan_data = 0; has_asan_sys = 0; asan_sys_pos = 0; asan_arm_pos = 0
+            for (i = 1; i <= NR; i++) {
+                l = lines[i]
+                if (l == "namespace.sphal.search.paths += /system/${LIB}") { has_sys = 1; sys_pos = i }
+                if (arm_pos == 0 && l == "namespace.sphal.search.paths += /system/${LIB}/arm") { arm_pos = i }
+                if (l == "namespace.sphal.asan.search.paths += /data/asan/system/${LIB}") { has_asan_data = 1 }
+                if (l == "namespace.sphal.asan.search.paths += /system/${LIB}") { has_asan_sys = 1; asan_sys_pos = i }
+                if (asan_arm_pos == 0 && l == "namespace.sphal.asan.search.paths += /data/asan/system/${LIB}/arm") { asan_arm_pos = i }
+            }
+            move_norm = (has_sys && arm_pos > 0 && sys_pos > arm_pos)
+            move_asan = (has_asan_sys && asan_arm_pos > 0 && asan_sys_pos > asan_arm_pos)
+            for (i = 1; i <= NR; i++) {
+                l = lines[i]
+                if (move_norm) {
+                    if (i == arm_pos) print "namespace.sphal.search.paths += /system/${LIB}"
+                    if (l == "namespace.sphal.search.paths += /system/${LIB}") continue
+                }
+                if (move_asan) {
+                    if (i == asan_arm_pos) {
+                        if (has_asan_data) print "namespace.sphal.asan.search.paths += /data/asan/system/${LIB}"
+                        print "namespace.sphal.asan.search.paths += /system/${LIB}"
+                    }
+                    if (has_asan_data && l == "namespace.sphal.asan.search.paths += /data/asan/system/${LIB}") continue
+                    if (l == "namespace.sphal.asan.search.paths += /system/${LIB}") continue
+                }
+                print l
+            }
+        }
+    ' "$_lc" > /dev/.qp_mask/.ld.config.tmp 2>/dev/null || continue
+    if [ -s /dev/.qp_mask/.ld.config.tmp ]; then
+        cat /dev/.qp_mask/.ld.config.tmp > "$_lc" 2>/dev/null || true
+    fi
+    rm -f /dev/.qp_mask/.ld.config.tmp
+done
+
+echo "QP_PROC_SPOOF ram_kb=${RAM_KB} cores=${CPU_CORES} soc=${SOC_MODEL}" > /dev/ttyS0 2>/dev/null || true
+"#;
+
+const QP_POST_BOOT_SCRIPT: &str = r#"#!/system/bin/sh
+TARGET_FPS=240
+VID_W=""
+VID_H=""
+CMDLINE_SRC="/dev/.qp_realproc/cmdline"
+[ -r "$CMDLINE_SRC" ] || CMDLINE_SRC="/proc/cmdline"
+CMDLINE_RAW=$(cat "$CMDLINE_SRC" 2>/dev/null || true)
+for tok in $CMDLINE_RAW; do
+    case "$tok" in
+        QP_TARGET_FPS=*)
+            val="${tok#QP_TARGET_FPS=}"
+            case "$val" in
+                ''|*[!0-9]*) ;;
+                *) TARGET_FPS="$val" ;;
+            esac
+            ;;
+        video=Virtual-1:*)
+            spec="${tok#video=Virtual-1:}"
+            spec="${spec%%MR*}"
+            VID_W="${spec%x*}"
+            VID_H="${spec#*x}"
+            ;;
+    esac
+done
+
+TIMEZONE="America/New_York"
+SERIAL="R5CW10QP9X2A"
+MODEL=""
+if [ -f /data/local/tmp/qp_gpu_profile.conf ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in
+            TIMEZONE) [ -n "$v" ] && TIMEZONE="$v" ;;
+            SERIAL) [ -n "$v" ] && SERIAL="$v" ;;
+            MODEL) [ -n "$v" ] && MODEL="$v" ;;
+        esac
+    done < /data/local/tmp/qp_gpu_profile.conf
+fi
+
+# Idempotent fallback procfs masks in case qp_proc_spoof did not run earlier.
+mkdir -p /dev/.qp_mask
+chmod 0755 /dev/.qp_mask 2>/dev/null || true
+
+if ! grep -q " /proc/cmdline " /proc/mounts 2>/dev/null; then
+    printf "androidboot.hardware=qcom androidboot.verifiedbootstate=green androidboot.flash.locked=1 androidboot.vbmeta.device_state=locked androidboot.serialno=%s buildvariant=user\n" "$SERIAL" > /dev/.qp_mask/cmdline
+    chmod 0444 /dev/.qp_mask/cmdline 2>/dev/null || true
+    mount --bind /dev/.qp_mask/cmdline /proc/cmdline 2>/dev/null || true
+fi
+
+if ! grep -q " /proc/modules " /proc/mounts 2>/dev/null; then
+    : > /dev/.qp_mask/modules
+    chmod 0444 /dev/.qp_mask/modules 2>/dev/null || true
+    mount --bind /dev/.qp_mask/modules /proc/modules 2>/dev/null || true
+fi
+
+if [ -r /proc/bus/input/devices ] && ! grep -q " /proc/bus/input/devices " /proc/mounts 2>/dev/null; then
+    sed \
+        -e 's/QEMU Virtio MultiTouch/fts_ts/g' \
+        -e 's/QEMU Virtio Keyboard/gpio-keys/g' \
+        -e 's/QEMU Virtio Tablet/fts_ts_aux/g' \
+        -e 's/QEMU Virtio Mouse/input_mouse/g' \
+        -e 's|virtio[0-9]*/input[0-9]*|i2c-2/2-0038/input0|g' \
+        -e 's/virtio/i2c/g' \
+        /proc/bus/input/devices > /dev/.qp_mask/input_devices 2>/dev/null || true
+    if [ -s /dev/.qp_mask/input_devices ]; then
+        chmod 0444 /dev/.qp_mask/input_devices 2>/dev/null || true
+        mount --bind /dev/.qp_mask/input_devices /proc/bus/input/devices 2>/dev/null || true
+    fi
+fi
+
+MATCH_W="$VID_W"
+MATCH_FPS=""
+if [ -n "$VID_W" ] && [ -n "$VID_H" ]; then
+    VID_W_ALIGNED=$((VID_W - (VID_W % 8)))
+    MATCH_PAIR=$(dumpsys display 2>/dev/null \
+        | tr -d '\r' \
+        | grep -oE "width=${VID_W}, height=${VID_H}, fps=[0-9.]+|width=${VID_W_ALIGNED}, height=${VID_H}, fps=[0-9.]+" \
+        | sed 's/width=\([0-9]*\), height=[0-9]*, fps=\([0-9.]*\)/\1 \2/' \
+        | awk -v max="$TARGET_FPS" '
+            {
+                w = $1
+                v = $2 + 0
+                if (v <= max + 1.0 && v > best) {
+                    best = v
+                    best_w = w
+                    best_str = $2
+                }
+            }
+            END { if (best_str != "") print best_w, best_str }
+        ')
+    if [ -n "$MATCH_PAIR" ]; then
+        MATCH_W="${MATCH_PAIR%% *}"
+        MATCH_FPS="${MATCH_PAIR#* }"
+    fi
+fi
+
+# Widen min/peak refresh bounds slightly around the actual mode FPS (e.g. 239.96324 -> 237.0..244.0)
+# so DisplayModeDirector does not reject 239.96 Hz for being < 240.0 and fall back to 59.97 Hz.
+if [ -n "$MATCH_FPS" ]; then
+    MIN_RR=$(awk -v f="$MATCH_FPS" 'BEGIN { m = int(f) - 2; if (m < 1) m = 1; printf "%.1f", m }')
+    PEAK_RR=$(awk -v f="$MATCH_FPS" 'BEGIN { printf "%.1f", int(f) + 5 }')
+    USER_RR="$MATCH_FPS"
+else
+    MIN_RR=$(awk -v f="$TARGET_FPS" 'BEGIN { m = int(f) - 2; if (m < 1) m = 1; printf "%.1f", m }')
+    PEAK_RR=$(awk -v f="$TARGET_FPS" 'BEGIN { printf "%.1f", int(f) + 5 }')
+    USER_RR="${TARGET_FPS}.0"
+fi
+
+settings put system min_refresh_rate "$MIN_RR" >/dev/null 2>&1 || true
+settings put system peak_refresh_rate "$PEAK_RR" >/dev/null 2>&1 || true
+settings put system user_refresh_rate "$USER_RR" >/dev/null 2>&1 || true
+settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
+settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+settings put global cached_apps_freezer disabled >/dev/null 2>&1 || true
+dumpsys deviceidle disable >/dev/null 2>&1 || true
+cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
+setprop persist.sys.timezone "$TIMEZONE" >/dev/null 2>&1 || true
+service call alarm 3 s16 "$TIMEZONE" >/dev/null 2>&1 || true
+locksettings set-disabled true >/dev/null 2>&1 || true
+settings put secure lockscreen.disabled 1 >/dev/null 2>&1 || true
+wm dismiss-keyguard >/dev/null 2>&1 || true
+# Set powered/level/health before present=1 so BatteryService never sees (present=true, level=0, unplugged) and triggers ShutdownActivity.
+dumpsys battery set ac 1 >/dev/null 2>&1 || true
+dumpsys battery set usb 0 >/dev/null 2>&1 || true
+dumpsys battery set wireless 0 >/dev/null 2>&1 || true
+dumpsys battery set level 100 >/dev/null 2>&1 || true
+dumpsys battery set status 5 >/dev/null 2>&1 || true
+dumpsys battery set health 2 >/dev/null 2>&1 || true
+dumpsys battery set temp 290 >/dev/null 2>&1 || true
+dumpsys battery set present 1 >/dev/null 2>&1 || true
+BAT_LVL=$(dumpsys battery 2>/dev/null | awk '/^[[:space:]]*level:/{print $2; exit}')
+
+ACTIVE_MODE_ID=$(dumpsys display 2>/dev/null \
+    | tr -d '\r' \
+    | sed -n 's/.*mActiveModeId=\([0-9][0-9]*\).*/\1/p' \
+    | head -n 1)
+ACTIVE_MATCHES=0
+if [ -n "$ACTIVE_MODE_ID" ] && [ -n "$MATCH_FPS" ] && [ -n "$MATCH_W" ] && [ -n "$VID_H" ]; then
+    if dumpsys display 2>/dev/null | tr -d '\r' | grep -q "id=${ACTIVE_MODE_ID}, width=${MATCH_W}, height=${VID_H}, fps=${MATCH_FPS}"; then
+        ACTIVE_MATCHES=1
+    fi
+fi
+if [ -n "$MATCH_FPS" ] && [ "$ACTIVE_MATCHES" != "1" ]; then
+    cmd display set-user-preferred-display-mode "$MATCH_W" "$VID_H" "$MATCH_FPS" >/dev/null 2>&1 || true
+fi
+
+pm disable-user --user 0 org.blissroms.aboutbliss >/dev/null 2>&1 || true
+pm disable-user --user 0 org.lineageos.updater >/dev/null 2>&1 || true
+pm disable-user --user 0 org.blisslabs.blissos.backgrounds >/dev/null 2>&1 || true
+pm disable-user --user 0 com.google.android.setupwizard >/dev/null 2>&1 || true
+pm disable-user --user 0 com.android.cellbroadcastreceiver.module >/dev/null 2>&1 || true
+pm disable-user --user 0 com.google.android.gm.exchange >/dev/null 2>&1 || true
+pm disable-user --user 0 com.google.android.projection.gearhead >/dev/null 2>&1 || true
+pm disable-user --user 0 com.android.printspooler >/dev/null 2>&1 || true
+pm disable-user --user 0 com.android.dynsystem >/dev/null 2>&1 || true
+pm disable-user --user 0 com.android.imsserviceentitlement >/dev/null 2>&1 || true
+pm disable-user --user 0 org.omnirom.omnijaws >/dev/null 2>&1 || true
+pm disable-user --user 0 player.phonograph.plus >/dev/null 2>&1 || true
+pm uninstall --user 0 me.weishu.kernelsu >/dev/null 2>&1 || true
+[ -n "$MODEL" ] && settings put global device_name "$MODEL" >/dev/null 2>&1 || true
+
+echo fq > /proc/sys/net/core/default_qdisc 2>/dev/null || true
+echo bbr > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
+echo 1 > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null || true
+echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
+echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+echo 1000000 > /proc/sys/kernel/sched_min_granularity_ns 2>/dev/null || true
+echo 1000000 > /proc/sys/kernel/sched_wakeup_granularity_ns 2>/dev/null || true
+echo 0 > /proc/sys/kernel/sched_autogroup_enabled 2>/dev/null || true
+if [ -d /sys/kernel/debug/sched ]; then
+    echo 1000000 > /sys/kernel/debug/sched/min_granularity_ns 2>/dev/null || true
+    echo 1000000 > /sys/kernel/debug/sched/wakeup_granularity_ns 2>/dev/null || true
+    echo 4000000 > /sys/kernel/debug/sched/latency_ns 2>/dev/null || true
+fi
+mkdir -p /data/cache/mesa_shader_cache 2>/dev/null || true
+chmod 0777 /data/cache/mesa_shader_cache 2>/dev/null || true
+for _q in /sys/block/vd*/queue; do
+    [ -d "$_q" ] || continue
+    echo none > "$_q/scheduler" 2>/dev/null || true
+    echo 2 > "$_q/rq_affinity" 2>/dev/null || true
+    echo 0 > "$_q/add_random" 2>/dev/null || true
+    echo 0 > "$_q/iostats" 2>/dev/null || true
+    echo 64 > "$_q/read_ahead_kb" 2>/dev/null || true
+done
+
+if [ ! -f /data/local/tmp/.qp_notif_defaults_v1 ]; then
+    settings put global heads_up_notifications_enabled 0 >/dev/null 2>&1 || true
+    settings put secure notification_bubbles 0 >/dev/null 2>&1 || true
+    settings put system notification_sound_set 1 >/dev/null 2>&1 || true
+    # Android 13 SettingsProvider ignores empty/null strings for notification_sound; deleting
+    # the row while notification_sound_set=1 leaves it null (silent) without fallback.
+    settings delete system notification_sound >/dev/null 2>&1 || true
+    settings delete system notification_sound_cache >/dev/null 2>&1 || true
+    MUSIC_VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null \
+        | sed -n 's/.*volume is \([0-9][0-9]*\).*/\1/p' | head -n 1)
+    cmd media_session volume --stream 5 --set 0 >/dev/null 2>&1 || true
+    MUSIC_AFTER=$(cmd media_session volume --stream 3 --get 2>/dev/null \
+        | sed -n 's/.*volume is \([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ -n "$MUSIC_VOL" ] && [ "$MUSIC_VOL" -gt 0 ] 2>/dev/null && [ "$MUSIC_AFTER" = "0" ]; then
+        cmd media_session volume --stream 3 --set "$MUSIC_VOL" >/dev/null 2>&1 || true
+    fi
+    if [ "$(settings get global heads_up_notifications_enabled 2>/dev/null | tr -d '\r\n')" = "0" ]; then
+        : > /data/local/tmp/.qp_notif_defaults_v1
+    fi
+fi
+
+if [ ! -f /data/local/tmp/.qp_grid_v1 ]; then
+    _g=0
+    while [ "$_g" -lt 6 ]; do
+        _opts=$(content query --uri content://com.android.launcher3.grid_control/list_options 2>/dev/null || true)
+        case "$_opts" in
+            *"name=6_by_5,"*)
+                if echo "$_opts" | grep -q "name=6_by_5,.*is_default=true"; then
+                    : > /data/local/tmp/.qp_grid_v1
+                    break
+                fi
+                content update --uri content://com.android.launcher3.grid_control/default_grid --bind name:s:6_by_5 >/dev/null 2>&1 || true
+                sleep 1
+                if content query --uri content://com.android.launcher3.grid_control/list_options 2>/dev/null | grep -q "name=6_by_5,.*is_default=true"; then
+                    : > /data/local/tmp/.qp_grid_v1
+                    break
+                fi
+                ;;
+        esac
+        _g=$((_g + 1))
+        sleep 1
+    done
+fi
+HU_VAL=$(settings get global heads_up_notifications_enabled 2>/dev/null | tr -d '\r\n')
+echo "QP_POST_BOOT fps=${TARGET_FPS} rr=${MIN_RR}-${PEAK_RR} mode=${MATCH_W}x${VID_H}@${MATCH_FPS} tz=${TIMEZONE} bat=${BAT_LVL} hu=${HU_VAL}" > /dev/ttyS0 2>/dev/null || true
+"#;
+
+const QP_POWEROFF_SCRIPT: &str = r#"#!/system/bin/sh
+PWR_DEV=""
+_try=0
+while [ "$_try" -lt 20 ] && [ -z "$PWR_DEV" ]; do
+    for _f in /sys/class/input/event*/device/name; do
+        [ -r "$_f" ] || continue
+        if [ "$(cat "$_f" 2>/dev/null)" = "Power Button" ]; then
+            _ev="${_f#/sys/class/input/}"
+            _ev="${_ev%/device/name}"
+            PWR_DEV="/dev/input/${_ev}"
+            break
+        fi
+    done
+    [ -z "$PWR_DEV" ] && sleep 1
+    _try=$((_try + 1))
+done
+[ -c "$PWR_DEV" ] || exit 0
+getevent -l "$PWR_DEV" 2>/dev/null | while IFS= read -r _line; do
+    case "$_line" in
+        *KEY_POWER*DOWN*)
+            echo "QP_ACPI_POWEROFF" > /dev/ttyS0 2>/dev/null || true
+            sync
+            setprop sys.powerctl shutdown,userrequested
+            exit 0
+            ;;
+    esac
+done
+"#;
+
+const QP_FG_WATCH_SCRIPT: &str = r#"#!/system/bin/sh
+last_pkg=""
+last_ime=""
+RAM_KB=""
+if [ -f /data/local/tmp/qp_gpu_profile.conf ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in
+            RAM_KB) [ -n "$v" ] && RAM_KB="$v" ;;
+        esac
+    done < /data/local/tmp/qp_gpu_profile.conf
+fi
+
+# Start on a clean serial line so QP_FG_APP= is never concatenated to QP_BOOT_COMPLETED.
+printf '\n' > /dev/ttyS0 2>/dev/null || true
+
+QP_LOCALE=$(getprop persist.sys.locale 2>/dev/null)
+[ -n "$QP_LOCALE" ] || QP_LOCALE=$(getprop ro.product.locale 2>/dev/null)
+QP_LANG=$(printf '%s' "$QP_LOCALE" | cut -c1-2 | tr 'A-Z' 'a-z')
+LABEL_CACHE="/dev/.qp_app_labels"
+ICON_SENT="/dev/.qp_app_icons_sent"
+touch "$LABEL_CACHE" "$ICON_SENT" 2>/dev/null || true
+
+is_protected_pkg() {
+    case "$1" in
+        android|com.android.systemui|com.android.launcher3|com.google.android.apps.nexuslauncher|com.android.launcher|org.blissos.launcher)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+emit_app_icon() {
+    _pkg="$1"
+    case "$_pkg" in
+        com.android.launcher3|com.google.android.apps.nexuslauncher|com.android.launcher|org.blissos.launcher)
+            return 0
+            ;;
+    esac
+    [ -x /data/local/tmp/qp_apk_label ] || return 0
+    if grep -Fxq "$_pkg" "$ICON_SENT" 2>/dev/null; then
+        return 0
+    fi
+    _apks=$(pm path "$_pkg" 2>/dev/null | sed -n 's/^package://p' | tr -d '\r')
+    [ -n "$_apks" ] || return 0
+    (
+        IFS='
+'
+        set -f
+        # shellcheck disable=SC2086
+        set -- $_apks
+        set +f
+        _sent_any=0
+        /data/local/tmp/qp_apk_label --icon "$@" 2>/dev/null | {
+            while IFS= read -r _b64; do
+                [ -n "$_b64" ] || continue
+                if [ "$_sent_any" -eq 0 ]; then
+                    printf 'QP_APP_ICON_BEGIN=%s\n' "$_pkg" > /dev/ttyS0 2>/dev/null || true
+                    _sent_any=1
+                fi
+                printf 'QP_APP_ICON_DATA=%s|%s\n' "$_pkg" "$_b64" > /dev/ttyS0 2>/dev/null || true
+            done
+            if [ "$_sent_any" -eq 1 ]; then
+                printf 'QP_APP_ICON_END=%s\n' "$_pkg" > /dev/ttyS0 2>/dev/null || true
+            fi
+        }
+    )
+    printf '%s\n' "$_pkg" >> "$ICON_SENT" 2>/dev/null || true
+}
+
+is_ignored_pkg() {
+    case "$1" in
+        android|com.android.systemui|com.android.permissioncontroller|com.google.android.permissioncontroller|com.android.packageinstaller|com.google.android.packageinstaller|com.android.inputmethod.latin|com.google.android.inputmethod.latin)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_label() {
+    _pkg="$1"
+    case "$_pkg" in
+        com.android.launcher3|com.google.android.apps.nexuslauncher|com.android.launcher|org.blissos.launcher)
+            return 0
+            ;;
+    esac
+    _cached=$(awk -F'|' -v p="$_pkg" '$1==p{print $2; exit}' "$LABEL_CACHE" 2>/dev/null)
+    if [ -n "$_cached" ]; then
+        printf '%s' "$_cached"
+        return 0
+    fi
+    if [ -x /data/local/tmp/qp_apk_label ]; then
+        _apk=$(pm path "$_pkg" 2>/dev/null | sed -n 's/^package://p' | head -n 1 | tr -d '\r')
+        if [ -n "$_apk" ] && [ -f "$_apk" ]; then
+            _lbl=$(/data/local/tmp/qp_apk_label "$_apk" "$QP_LANG" 2>/dev/null | tr -d '\r\n|' | head -c 128)
+            if [ -n "$_lbl" ]; then
+                printf '%s|%s\n' "$_pkg" "$_lbl" >> "$LABEL_CACHE" 2>/dev/null || true
+                printf '%s' "$_lbl"
+                return 0
+            fi
+        fi
+    fi
+}
+
+emit_fg_app() {
+    _pkg="$1"
+    case "$_pkg" in
+        ''|*[!A-Za-z0-9._-]*) return 0 ;;
+        *.*) ;;
+        *) return 0 ;;
+    esac
+    is_ignored_pkg "$_pkg" && return 0
+    if [ "$_pkg" = "$last_pkg" ]; then
+        return 0
+    fi
+    last_pkg="$_pkg"
+    _lbl=$(resolve_label "$_pkg")
+    if [ -n "$_lbl" ]; then
+        printf 'QP_FG_APP=%s|%s\n' "$_pkg" "$_lbl" > /dev/ttyS0 2>/dev/null || true
+    else
+        printf 'QP_FG_APP=%s\n' "$_pkg" > /dev/ttyS0 2>/dev/null || true
+    fi
+    emit_app_icon "$_pkg"
+}
+
+extract_comp() {
+    printf '%s\n' "$1" | sed -n 's/.* u[0-9][0-9]* \([A-Za-z0-9._][A-Za-z0-9._-]*\/[^ }]*\).*/\1/p' | head -n 1
+}
+
+# One-shot initial foreground snapshot so the shell gets the active app immediately on boot.
+win_dump=$(dumpsys window displays 2>/dev/null)
+focus_line=$(printf '%s\n' "$win_dump" | grep -m1 'mCurrentFocus=')
+comp=$(extract_comp "$focus_line")
+if [ -z "$comp" ]; then
+    app_line=$(printf '%s\n' "$win_dump" | grep -m1 'mFocusedApp=')
+    comp=$(extract_comp "$app_line")
+fi
+case "$comp" in
+    *FallbackHome*|'') ;;
+    */*)
+        emit_fg_app "${comp%%/*}"
+        ;;
+esac
+
+# Lightweight background loop: IME check every 2s (no WMS lock) and meminfo mask refresh every 30s.
+(
+    mem_tick=0
+    while true; do
+        ime_line=$(dumpsys input_method 2>/dev/null | awk '/mInputShown=/{if(!f){print; f=1}}')
+        ime_val=""
+        case "$ime_line" in
+            *mInputShown=true*) ime_val="1" ;;
+            *mInputShown=false*) ime_val="0" ;;
+        esac
+        if [ -n "$ime_val" ] && [ "$ime_val" != "$last_ime" ]; then
+            last_ime="$ime_val"
+            printf 'QP_IME=%s\n' "$ime_val" > /dev/ttyS0 2>/dev/null || true
+        fi
+
+        mem_tick=$((mem_tick + 1))
+        if [ "$mem_tick" -ge 15 ]; then
+            mem_tick=0
+            if [ -n "$RAM_KB" ] && [ -r /dev/.qp_realproc/meminfo ] && [ -f /dev/.qp_mask/meminfo ]; then
+                awk -v target="$RAM_KB" '
+                    NR == FNR {
+                        if ($1 == "MemTotal:") real_total = $2 + 0
+                        if ($1 == "MemAvailable:") real_avail = $2 + 0
+                        next
+                    }
+                    $1 == "MemTotal:" {
+                        printf "%-16s%8d kB\n", "MemTotal:", target
+                        next
+                    }
+                    $1 == "MemAvailable:" {
+                        avail = $2 + 0
+                        if (real_avail >= 786432 && target > real_total) {
+                            delta = target - real_total
+                            avail = real_avail + delta
+                            cap = target - (real_total - real_avail)
+                            if (avail > cap) avail = cap
+                        }
+                        printf "%-16s%8d kB\n", "MemAvailable:", avail
+                        next
+                    }
+                    { print }
+                ' /dev/.qp_realproc/meminfo /dev/.qp_realproc/meminfo > /dev/.qp_mask/.meminfo.tmp 2>/dev/null || true
+                if [ -s /dev/.qp_mask/.meminfo.tmp ]; then
+                    # Write in-place so the /proc/meminfo bind-mount keeps pointing to the same inode.
+                    cat /dev/.qp_mask/.meminfo.tmp > /dev/.qp_mask/meminfo 2>/dev/null || true
+                    rm -f /dev/.qp_mask/.meminfo.tmp 2>/dev/null || true
+                fi
+            fi
+        fi
+        sleep 2
+    done
+) &
+
+# Host-to-guest control command receiver over /dev/ttyS0 (zero ADB, echo disabled).
+if [ -x /data/local/tmp/qp_apk_label ]; then
+    (
+        /data/local/tmp/qp_apk_label --serial-rx /dev/ttyS0 2>/dev/null | while IFS= read -r _cmd; do
+            case "$_cmd" in
+                QP_CMD:STOP:*)
+                    _pkg="${_cmd#QP_CMD:STOP:}"
+                    case "$_pkg" in
+                        ''|*[!A-Za-z0-9._-]*) continue ;;
+                        *.*) ;;
+                        *) continue ;;
+                    esac
+                    is_protected_pkg "$_pkg" && continue
+                    am force-stop "$_pkg" >/dev/null 2>&1 || true
+                    if [ "$last_pkg" = "$_pkg" ]; then
+                        last_pkg=""
+                    fi
+                    printf 'QP_APP_STOPPED=%s\n' "$_pkg" > /dev/ttyS0 2>/dev/null || true
+                    ;;
+                QP_CMD:LAUNCH:*)
+                    _pkg="${_cmd#QP_CMD:LAUNCH:}"
+                    case "$_pkg" in
+                        ''|*[!A-Za-z0-9._-]*) continue ;;
+                        *.*) ;;
+                        *) continue ;;
+                    esac
+                    _comp=$(cmd package resolve-activity --brief "$_pkg" 2>/dev/null | tr -d '\r' | tail -n 1)
+                    case "$_comp" in
+                        */*) am start -n "$_comp" >/dev/null 2>&1 || true ;;
+                        *) monkey -p "$_pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true ;;
+                    esac
+                    ;;
+            esac
+        done
+    ) &
+fi
+
+# Event-driven foreground package tracking from input_focus events (zero dumpsys WMS locking).
+logcat -b events -T 1 -v brief input_focus:I '*:S' 2>/dev/null | while IFS= read -r line; do
+    case "$line" in
+        *"Focus entering "*)
+            rest="${line#*Focus entering }"
+            rest="${rest#* }"
+            comp="${rest%% *}"
+            case "$comp" in
+                *FallbackHome*) continue ;;
+                */*)
+                    tok="${comp%%/*}"
+                    emit_fg_app "$tok"
+                    ;;
+            esac
+            ;;
+    esac
+done
+"#;
+
+pub const TANGORPRO_FINGERPRINT: &str =
+    "google/tangorpro/tangorpro:13/TQ3A.230901.001.C1/10546950:user/release-keys";
+const TANGORPRO_DESCRIPTION: &str =
+    "tangorpro-user 13 TQ3A.230901.001.C1 10546950 release-keys";
+
+/// Hardened non-root, non-QEMU identity, storage, and build properties for `device.prop`.
+pub const HARDENED_DEVICE_PROPS: [(&str, &str); 33] = [
+    ("ro.product.bliss.device", "tangorpro"),
+    ("ro.product.bliss.name", "tangorpro"),
+    ("ro.product.bliss.brand", "google"),
+    ("ro.product.bliss.manufacturer", "Google"),
+    ("ro.product.bliss.model", "Pixel Tablet"),
+    ("ro.product.board", "tangorpro"),
+    ("ro.product.brand", "google"),
+    ("ro.product.device", "tangorpro"),
+    ("ro.product.manufacturer", "Google"),
+    ("ro.product.model", "Pixel Tablet"),
+    ("ro.product.name", "tangorpro"),
+    ("ro.build.type", "user"),
+    ("ro.build.tags", "release-keys"),
+    ("ro.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.bootimage.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.odm.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.product.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.system.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.system_ext.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.vendor.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.vendor_dlkm.build.fingerprint", TANGORPRO_FINGERPRINT),
+    ("ro.build.description", TANGORPRO_DESCRIPTION),
+    ("ro.build.flavor", "tangorpro-user"),
+    ("ro.bliss.fingerprint", TANGORPRO_FINGERPRINT),
+    ("external_storage.sdcardfs.enabled", "0"),
+    ("external_storage.projid.enabled", "0"),
+    ("external_storage.casefold.enabled", "0"),
+    ("ro.sys.sdcardfs", "false"),
+    ("persist.sys.sdcardfs", "force_off"),
+    ("persist.sys.fuse", "true"),
+    ("ro.debuggable", "0"),
+    ("ro.secure", "1"),
+    ("service.adb.root", "0"),
+];
+
+/// Generates `/gki-mods/qp_profile_apply.sh` from `DeviceProfileCatalog` (single source of truth).
+pub fn generate_profile_apply_script() -> String {
+    let mut s = String::new();
+    s.push_str("#!/bin/sh\n");
+    s.push_str("QP_PROFILE=\"rog_phone_5_a13\"\n");
+    s.push_str("QP_CARRIER=\"310260\"\n");
+    s.push_str("QP_SERIAL=\"R5CW10QP9X2A\"\n");
+    s.push_str("QP_CUSTOM_MFR=\"\"\n");
+    s.push_str("QP_CUSTOM_BRAND=\"\"\n");
+    s.push_str("QP_CUSTOM_MODEL=\"\"\n");
+    s.push_str("QP_DPI=\"\"\n");
+    s.push_str("for _tok in $(cat /proc/cmdline 2>/dev/null); do\n");
+    s.push_str("    case \"$_tok\" in\n");
+    s.push_str("        QP_PROFILE=*) QP_PROFILE=\"${_tok#QP_PROFILE=}\" ;;\n");
+    s.push_str("        QP_CARRIER=*) QP_CARRIER=\"${_tok#QP_CARRIER=}\" ;;\n");
+    s.push_str("        QP_SERIAL=*) QP_SERIAL=\"${_tok#QP_SERIAL=}\" ;;\n");
+    s.push_str("        QP_CUSTOM_MFR=*) QP_CUSTOM_MFR=\"${_tok#QP_CUSTOM_MFR=}\" ;;\n");
+    s.push_str("        QP_CUSTOM_BRAND=*) QP_CUSTOM_BRAND=\"${_tok#QP_CUSTOM_BRAND=}\" ;;\n");
+    s.push_str("        QP_CUSTOM_MODEL=*) QP_CUSTOM_MODEL=\"${_tok#QP_CUSTOM_MODEL=}\" ;;\n");
+    s.push_str("        DPI=*) QP_DPI=\"${_tok#DPI=}\" ;;\n");
+    s.push_str("    esac\n");
+    s.push_str("done\n\n");
+
+    s.push_str("case \"$QP_PROFILE\" in\n");
+    for (idx, p) in DeviceProfileCatalog::PRESETS
+        .iter()
+        .enumerate()
+        .skip(1)
+        .chain(DeviceProfileCatalog::PRESETS.iter().enumerate().take(1))
+    {
+        let pattern = if idx == 0 {
+            format!("{}|*)", p.id)
+        } else {
+            format!("{})", p.id)
+        };
+        s.push_str(&format!("    {pattern}\n"));
+        s.push_str(&format!("        P_ANDROID_VER=\"{}\"\n", sh_dq_escape(p.android_version)));
+        s.push_str(&format!("        P_MFR=\"{}\"\n", sh_dq_escape(p.manufacturer)));
+        s.push_str(&format!("        P_BRAND=\"{}\"\n", sh_dq_escape(p.brand)));
+        s.push_str(&format!("        P_MODEL=\"{}\"\n", sh_dq_escape(p.model)));
+        s.push_str(&format!("        P_DEVICE=\"{}\"\n", sh_dq_escape(p.device)));
+        s.push_str(&format!("        P_NAME=\"{}\"\n", sh_dq_escape(p.product_name)));
+        s.push_str(&format!("        P_BOARD=\"{}\"\n", sh_dq_escape(p.board)));
+        s.push_str(&format!("        P_CHIP=\"{}\"\n", sh_dq_escape(p.chipname)));
+        s.push_str(&format!("        P_SOC_MFR=\"{}\"\n", sh_dq_escape(p.soc_manufacturer)));
+        s.push_str(&format!("        P_SOC_MODEL=\"{}\"\n", sh_dq_escape(p.soc_model)));
+        s.push_str(&format!("        P_CPU_HW=\"{}\"\n", sh_dq_escape(p.cpuinfo_hardware)));
+        s.push_str(&format!("        P_CPU_CORES=\"{}\"\n", p.cpu_cores));
+        s.push_str(&format!("        P_CPU_MAX_KHZ=\"{}\"\n", p.cpu_max_mhz * 1000));
+        s.push_str(&format!("        P_RAM_MB=\"{}\"\n", p.ram_mb));
+        s.push_str(&format!("        P_RAM_KB=\"{}\"\n", p.ram_mb * 1024));
+        s.push_str(&format!("        P_DPI=\"{}\"\n", p.default_dpi));
+        s.push_str(&format!("        P_GL_VENDOR=\"{}\"\n", sh_dq_escape(p.gl_vendor)));
+        s.push_str(&format!("        P_GL_RENDERER=\"{}\"\n", sh_dq_escape(p.gl_renderer)));
+        s.push_str(&format!("        P_GL_VERSION=\"{}\"\n", sh_dq_escape(p.gl_version)));
+        s.push_str(&format!("        P_VK_VENDOR_ID=\"0x{:04x}\"\n", p.vk_vendor_id));
+        s.push_str(&format!("        P_VK_DEVICE_ID=\"0x{:08x}\"\n", p.vk_device_id));
+        s.push_str(&format!("        P_BUILD_ID=\"{}\"\n", sh_dq_escape(p.build_id)));
+        s.push_str(&format!("        P_DISPLAY_ID=\"{}\"\n", sh_dq_escape(p.display_id)));
+        s.push_str(&format!("        P_INCR=\"{}\"\n", sh_dq_escape(p.incremental)));
+        s.push_str(&format!("        P_FLAVOR=\"{}\"\n", sh_dq_escape(p.flavor)));
+        s.push_str(&format!("        P_PATCH=\"{}\"\n", sh_dq_escape(p.security_patch)));
+        s.push_str(&format!("        P_FP=\"{}\"\n", sh_dq_escape(p.fingerprint)));
+        s.push_str(&format!("        P_DESC=\"{}\"\n", sh_dq_escape(p.description)));
+        s.push_str(&format!("        P_CHARS=\"{}\"\n", sh_dq_escape(p.characteristics)));
+        s.push_str("        ;;\n");
+    }
+    s.push_str("esac\n\n");
+
+    s.push_str("[ -n \"$QP_CUSTOM_MFR\" ] && P_MFR=\"$QP_CUSTOM_MFR\"\n");
+    s.push_str("[ -n \"$QP_CUSTOM_BRAND\" ] && P_BRAND=\"$QP_CUSTOM_BRAND\"\n");
+    s.push_str("[ -n \"$QP_CUSTOM_MODEL\" ] && P_MODEL=\"$QP_CUSTOM_MODEL\"\n");
+    s.push_str("[ -n \"$QP_DPI\" ] && P_DPI=\"$QP_DPI\"\n\n");
+
+    s.push_str("case \"$QP_CARRIER\" in\n");
+    for (idx, c) in DeviceProfileCatalog::CARRIERS
+        .iter()
+        .enumerate()
+        .skip(1)
+        .chain(DeviceProfileCatalog::CARRIERS.iter().enumerate().take(1))
+    {
+        let pattern = if idx == 0 {
+            format!("{}|*)", c.code)
+        } else {
+            format!("{})", c.code)
+        };
+        s.push_str(&format!("    {pattern}\n"));
+        s.push_str(&format!("        C_ALPHA=\"{}\"\n", sh_dq_escape(c.alpha)));
+        s.push_str(&format!("        C_NUM=\"{}\"\n", sh_dq_escape(c.code)));
+        s.push_str(&format!("        C_ISO=\"{}\"\n", sh_dq_escape(c.iso_country)));
+        s.push_str("        ;;\n");
+    }
+    s.push_str("esac\n\n");
+
+    s.push_str(&format!(
+        "P_LOCALE=\"{}\"\nP_LANG=\"en\"\nP_REGION=\"{}\"\nP_TZ=\"{}\"\n\n",
+        sh_dq_escape(DEFAULT_LOCALE_TAG),
+        sh_dq_escape(DEFAULT_COUNTRY_CODE),
+        sh_dq_escape(DEFAULT_TIMEZONE),
+    ));
+
+    s.push_str("VK_HAL=\"virtio\"\n");
+    s.push_str("if [ -f /tmp/qp_vhw64/vulkan.adreno.so ]; then VK_HAL=\"adreno\"; fi\n");
+    s.push_str("QP_DEX2OAT_THREADS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 4)\n");
+    s.push_str("case \"$QP_DEX2OAT_THREADS\" in ''|*[!0-9]*) QP_DEX2OAT_THREADS=4 ;; esac\n");
+    s.push_str("QP_DEX2OAT_THREADS=$((QP_DEX2OAT_THREADS - 1))\n");
+    s.push_str("[ \"$QP_DEX2OAT_THREADS\" -lt 2 ] && QP_DEX2OAT_THREADS=2\n");
+    s.push_str("[ \"$QP_DEX2OAT_THREADS\" -gt 6 ] && QP_DEX2OAT_THREADS=6\n\n");
+
+    s.push_str("cat <<QP_PROP_EOF > /tmp/device.prop\n");
+    for prefix in [
+        "ro.product.",
+        "ro.product.system.",
+        "ro.product.system_ext.",
+        "ro.product.odm.",
+        "ro.product.product.",
+        "ro.product.bliss.",
+    ] {
+        s.push_str(&format!("{prefix}manufacturer=$P_MFR\n"));
+        s.push_str(&format!("{prefix}brand=$P_BRAND\n"));
+        s.push_str(&format!("{prefix}model=$P_MODEL\n"));
+        s.push_str(&format!("{prefix}device=$P_DEVICE\n"));
+        s.push_str(&format!("{prefix}name=$P_NAME\n"));
+    }
+    s.push_str("ro.product.board=$P_BOARD\n");
+    s.push_str("ro.board.platform=$P_BOARD\n");
+    s.push_str("ro.hardware.chipname=$P_CHIP\n");
+    s.push_str("ro.soc.manufacturer=$P_SOC_MFR\n");
+    s.push_str("ro.soc.model=$P_SOC_MODEL\n");
+    s.push_str("ro.bliss.cpuname=$P_CPU_HW\n");
+    s.push_str("ro.opengles.version=196610\n");
+    s.push_str("ro.sf.lcd_density=$P_DPI\n");
+    s.push_str("ro.build.id=$P_BUILD_ID\n");
+    s.push_str("ro.build.display.id=$P_DISPLAY_ID\n");
+    s.push_str("ro.build.version.incremental=$P_INCR\n");
+    s.push_str("ro.build.version.security_patch=$P_PATCH\n");
+    s.push_str("ro.vendor.build.security_patch=$P_PATCH\n");
+    s.push_str("ro.build.type=user\n");
+    s.push_str("ro.build.tags=release-keys\n");
+    s.push_str("ro.build.user=android-build\n");
+    s.push_str("ro.build.host=android-build\n");
+    s.push_str("ro.build.flavor=$P_FLAVOR\n");
+    s.push_str("ro.build.description=$P_DESC\n");
+    s.push_str("ro.build.characteristics=$P_CHARS\n");
+    for fp_key in [
+        "ro.build.fingerprint",
+        "ro.bootimage.build.fingerprint",
+        "ro.odm.build.fingerprint",
+        "ro.product.build.fingerprint",
+        "ro.system.build.fingerprint",
+        "ro.system_ext.build.fingerprint",
+        "ro.vendor.build.fingerprint",
+        "ro.vendor_dlkm.build.fingerprint",
+        "ro.bliss.fingerprint",
+    ] {
+        s.push_str(&format!("{fp_key}=$P_FP\n"));
+    }
+    s.push_str("gsm.operator.alpha=$C_ALPHA\n");
+    s.push_str("gsm.operator.numeric=$C_NUM\n");
+    s.push_str("gsm.operator.iso-country=$C_ISO\n");
+    s.push_str("gsm.sim.operator.alpha=$C_ALPHA\n");
+    s.push_str("gsm.sim.operator.numeric=$C_NUM\n");
+    s.push_str("gsm.sim.operator.iso-country=$C_ISO\n");
+    s.push_str("gsm.sim.state=READY\n");
+    s.push_str("gsm.network.type=LTE\n");
+    s.push_str("ro.telephony.default_network=26\n");
+    s.push_str("ro.product.locale=$P_LOCALE\n");
+    s.push_str("ro.product.locale.language=$P_LANG\n");
+    s.push_str("ro.product.locale.region=$P_REGION\n");
+    s.push_str("persist.sys.locale=$P_LOCALE\n");
+    s.push_str("persist.sys.country=$P_REGION\n");
+    s.push_str("persist.sys.timezone=$P_TZ\n");
+    s.push_str("ro.csc.country_code=$P_REGION\n");
+    s.push_str("ro.csc.countryiso_code=$P_REGION\n");
+    s.push_str("external_storage.sdcardfs.enabled=0\n");
+    s.push_str("external_storage.projid.enabled=0\n");
+    s.push_str("external_storage.casefold.enabled=0\n");
+    s.push_str("ro.sys.sdcardfs=false\n");
+    s.push_str("persist.sys.sdcardfs=force_off\n");
+    s.push_str("persist.sys.fuse=true\n");
+    s.push_str("ro.debuggable=0\n");
+    s.push_str("ro.secure=1\n");
+    s.push_str("service.adb.root=0\n");
+    s.push_str("ro.kernel.qemu=0\n");
+    s.push_str("ro.boot.qemu=0\n");
+    s.push_str("ro.serialno=$QP_SERIAL\n");
+    s.push_str("ro.boot.serialno=$QP_SERIAL\n");
+    s.push_str("ro.boot.verifiedbootstate=green\n");
+    s.push_str("ro.boot.flash.locked=1\n");
+    s.push_str("ro.boot.vbmeta.device_state=locked\n");
+    s.push_str("ro.hardware.hwcomposer=drm_minigbm\n");
+    s.push_str("ro.hardware.gralloc=minigbm_gbm_mesa\n");
+    s.push_str("ro.hardware.vulkan=$VK_HAL\n");
+    s.push_str("ro.hardware.egl=mesa\n");
+    s.push_str("ro.surface_flinger.use_content_detection_for_refresh_rate=false\n");
+    s.push_str("ro.surface_flinger.set_idle_timer_ms=0\n");
+    s.push_str("ro.surface_flinger.set_touch_timer_ms=0\n");
+    s.push_str("ro.surface_flinger.set_display_power_timer_ms=0\n");
+    s.push_str("ro.surface_flinger.vsync_event_phase_offset_ns=500000\n");
+    s.push_str("ro.surface_flinger.vsync_sf_event_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.use_phase_offsets_as_durations=0\n");
+    s.push_str("debug.sf.early_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.early_app_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.early_gl_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.early_gl_app_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.high_fps_early_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.high_fps_early_app_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.high_fps_early_gl_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.high_fps_early_gl_app_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.high_fps_late_app_phase_offset_ns=500000\n");
+    s.push_str("debug.sf.high_fps_late_sf_phase_offset_ns=500000\n");
+    s.push_str("ro.surface_flinger.max_frame_buffer_acquired_buffers=3\n");
+    s.push_str("ro.surface_flinger.force_hwc_copy_for_virtual_displays=false\n");
+    s.push_str("debug.sf.latch_unsignaled=1\n");
+    s.push_str("debug.sf.auto_latch_unsignaled=true\n");
+    s.push_str("debug.sf.disable_backpressure=1\n");
+    s.push_str("debug.sf.enable_gl_backpressure=0\n");
+    s.push_str("debug.sf.predict_hwc_composition_strategy=0\n");
+    s.push_str("ro.input.resampling=0\n");
+    s.push_str("persist.sys.sf.native_mode=1\n");
+    s.push_str("dalvik.vm.heapgrowthlimit=256m\n");
+    s.push_str("dalvik.vm.heapsize=512m\n");
+    s.push_str("dalvik.vm.heaptargetutilization=0.75\n");
+    s.push_str("dalvik.vm.dex2oat-threads=$QP_DEX2OAT_THREADS\n");
+    s.push_str("QP_PROP_EOF\n\n");
+
+    s.push_str("cat <<QP_GPU_EOF > /tmp/qp_gpu_profile.conf\n");
+    s.push_str("GL_VENDOR=$P_GL_VENDOR\n");
+    s.push_str("GL_RENDERER=$P_GL_RENDERER\n");
+    s.push_str("GL_VERSION=$P_GL_VERSION\n");
+    s.push_str("VK_DEVICE_NAME=$P_GL_RENDERER\n");
+    s.push_str("VK_VENDOR_ID=$P_VK_VENDOR_ID\n");
+    s.push_str("VK_DEVICE_ID=$P_VK_DEVICE_ID\n");
+    s.push_str("SOC_MODEL=$P_SOC_MODEL\n");
+    s.push_str("CPUINFO_HARDWARE=$P_CPU_HW\n");
+    s.push_str("CPU_CORES=$P_CPU_CORES\n");
+    s.push_str("CPU_MAX_KHZ=$P_CPU_MAX_KHZ\n");
+    s.push_str("RAM_MB=$P_RAM_MB\n");
+    s.push_str("RAM_KB=$P_RAM_KB\n");
+    s.push_str("TIMEZONE=$P_TZ\n");
+    s.push_str("CARRIER_ALPHA=$C_ALPHA\n");
+    s.push_str("CARRIER_NUMERIC=$C_NUM\n");
+    s.push_str("CARRIER_ISO=$C_ISO\n");
+    s.push_str("SERIAL=$QP_SERIAL\n");
+    s.push_str("MODEL=$P_MODEL\n");
+    s.push_str("QP_GPU_EOF\n");
+    s.push_str("busybox chmod 0644 /tmp/qp_gpu_profile.conf\n");
+    s.push_str("if [ -d /tmp/qp_vhw64 ]; then busybox cp -f /tmp/qp_gpu_profile.conf /tmp/qp_vhw64/.vk_profile.conf && busybox chmod 0644 /tmp/qp_vhw64/.vk_profile.conf; fi\n");
+    s.push_str("if [ -d /tmp/qp_vhw32 ]; then busybox cp -f /tmp/qp_gpu_profile.conf /tmp/qp_vhw32/.vk_profile.conf && busybox chmod 0644 /tmp/qp_vhw32/.vk_profile.conf; fi\n\n");
+
+    s.push_str(
+        r#"IS_KALAMA=0
+case "$P_SOC_MODEL:$P_CPU_HW" in
+    *8550*|*KALAMA*|*kalama*) IS_KALAMA=1 ;;
+esac
+: > /tmp/qp_cpuinfo.txt
+_ci=0
+while [ "$_ci" -lt "$P_CPU_CORES" ]; do
+    if [ "$IS_KALAMA" = "1" ]; then
+        case "$_ci" in
+            0|1|2) _var="0x1"; _part="0xd46"; _rev="0" ;;
+            3|4) _var="0x1"; _part="0xd47"; _rev="0" ;;
+            5|6) _var="0x1"; _part="0xd4d"; _rev="0" ;;
+            *) _var="0x1"; _part="0xd4e"; _rev="0" ;;
+        esac
+    else
+        case "$_ci" in
+            0|1|2|3) _var="0x2"; _part="0xd05"; _rev="0" ;;
+            4|5|6) _var="0x1"; _part="0xd41"; _rev="1" ;;
+            *) _var="0x1"; _part="0xd44"; _rev="0" ;;
+        esac
+    fi
+    printf "processor\t: %d\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: %s\nCPU part\t: %s\nCPU revision\t: %s\n\n" \
+        "$_ci" "$_var" "$_part" "$_rev" >> /tmp/qp_cpuinfo.txt
+    _ci=$((_ci + 1))
+done
+printf "Hardware\t: %s\n" "$P_CPU_HW" >> /tmp/qp_cpuinfo.txt
+busybox chmod 0444 /tmp/qp_cpuinfo.txt
+for _cf in system/etc/cpuinfo.arm64.txt system/etc/cpuinfo.arm.txt; do
+    if [ -f "$_cf" ] && ! grep -q " /android/$_cf " /proc/mounts; then
+        mount --bind /tmp/qp_cpuinfo.txt "$_cf" 2>/dev/null || true
+    fi
+done
+
+"#,
+    );
+
+    let bp_targets = HARDENED_BUILD_PROP_TARGETS.join(" ");
+    s.push_str(&format!(
+        "for bp in {bp_targets}; do\n\
+\tif [ -f \"$bp\" ]; then\n\
+\t\ttmpbp=\"/tmp/bp_$(echo \"$bp\" | busybox tr / _)\"\n\
+\t\tbusybox sed \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.fingerprint\\)=.*|\\1=$P_FP|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.id\\)=.*|\\1=$P_BUILD_ID|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.display\\.id\\)=.*|\\1=$P_DISPLAY_ID|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.version\\.incremental\\)=.*|\\1=$P_INCR|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.version\\.security_patch\\)=.*|\\1=$P_PATCH|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.type\\)=.*|\\1=user|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.tags\\)=.*|\\1=release-keys|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.description\\)=.*|\\1=$P_DESC|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.[a-z0-9_.]*build\\.characteristics\\)=.*|\\1=$P_CHARS|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.debuggable\\)=.*|\\1=0|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.secure\\)=.*|\\1=1|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.build\\.flavor\\)=.*|\\1=$P_FLAVOR|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.product\\.[a-z0-9_.]*brand\\)=.*|\\1=$P_BRAND|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.product\\.[a-z0-9_.]*manufacturer\\)=.*|\\1=$P_MFR|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.product\\.[a-z0-9_.]*model\\)=.*|\\1=$P_MODEL|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.product\\.[a-z0-9_.]*device\\)=.*|\\1=$P_DEVICE|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.product\\.[a-z0-9_.]*name\\)=.*|\\1=$P_NAME|\" \\\n\
+\t\t\t-e \"s|^\\(ro\\.hardware\\.vulkan\\)=.*|\\1=$VK_HAL|\" \\\n\
+\t\t\t-e \"/[Qq][Ee][Mm][Uu]/d\" \\\n\
+\t\t\t-e \"/[Vv][Ii][Rr][Tt][Ii][Oo]/d\" \\\n\
+\t\t\t\"$bp\" > \"$tmpbp\"\n\
+\t\tif grep -q \"QP_BRIDGE=teto\" /proc/cmdline && [ -s \"$tmpbp\" ]; then\n\
+\t\t\tbusybox sed -i \\\n\
+\t\t\t\t-e 's|^\\(ro\\.dalvik\\.vm\\.native\\.bridge\\)=.*|\\1=libqp_bridge.so|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.dalvik\\.vm\\.isa\\.arm\\)=.*|\\1=x86|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.vendor\\.enable\\.native\\.bridge\\.exec\\)=.*|\\1=0|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.vendor\\.enable\\.native\\.bridge\\.exec64\\)=.*|\\1=0|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.enable\\.native\\.bridge\\.exec\\)=.*|\\1=0|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.enable\\.native\\.bridge\\.exec64\\)=.*|\\1=0|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist\\)=.*|\\1=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist32\\)=.*|\\1=x86,armeabi-v7a,armeabi|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist64\\)=.*|\\1=x86_64,arm64-v8a|' \\\n\
+\t\t\t\t\"$tmpbp\"\n\
+\t\tfi\n\
+\t\tif [ -s \"$tmpbp\" ]; then\n\
+\t\t\tbusybox chmod 0644 \"$tmpbp\"\n\
+\t\t\tif ! grep -q \" /android/$bp \" /proc/mounts; then\n\
+\t\t\t\tmount --bind \"$tmpbp\" \"$bp\"\n\
+\t\t\tfi\n\
+\t\telse\n\
+\t\t\techo \"[gki61] WARN empty patched $bp, skipping\"\n\
+\t\tfi\n\
+\tfi\n\
+done\n"
+    ));
+
+    s.push_str(
+        r#"# Verified D1 subset for system/build.prop; product/type/tags/debuggable/secure come safely
+# from /vendor/etc/device.prop without stalling Android init/boot.
+if [ -f system/build.prop ] && ! grep -q " /android/system/build.prop " /proc/mounts; then
+	tmpnb="/tmp/bp_system_build.prop"
+	busybox sed \
+		-e "s|^\(ro\.[a-z0-9_.]*build\.fingerprint\)=.*|\1=$P_FP|" \
+		-e "s|^\(ro\.build\.id\)=.*|\1=$P_BUILD_ID|" \
+		-e "s|^\(ro\.build\.display\.id\)=.*|\1=$P_DISPLAY_ID|" \
+		-e "s|^\(ro\.build\.version\.incremental\)=.*|\1=$P_INCR|" \
+		-e "s|^\(ro\.build\.version\.security_patch\)=.*|\1=$P_PATCH|" \
+		-e "s|^\(ro\.build\.description\)=.*|\1=$P_DESC|" \
+		-e "s|^\(ro\.build\.flavor\)=.*|\1=$P_FLAVOR|" \
+		-e "s|^\(ro\.bliss\.device\)=.*|\1=$P_DEVICE|" \
+		-e "s|^\(ro\.bliss\.codename\)=.*|\1=$P_BOARD|" \
+		-e "s|^\(ro\.bliss\.version\)=.*|\1=$P_ANDROID_VER|" \
+		-e "s|^\(ro\.bliss\.build\.status\)=.*|\1=release-keys|" \
+		-e "s|^\(ro\.bliss\.changelog\.version\)=.*|\1=$P_BUILD_ID|" \
+		-e "s|^\(ro\.bliss\.fingerprint\)=.*|\1=$P_FP|" \
+		-e "s|^\(ro\.bliss\.build\)=.*|\1=$P_DISPLAY_ID|" \
+		-e "s|^\(ro\.hardware\.vulkan\)=.*|\1=$VK_HAL|" \
+		-e "s|^\(dalvik\.vm\.heapgrowthlimit\)=.*|\1=256m|" \
+		-e "s|^\(dalvik\.vm\.heapsize\)=.*|\1=512m|" \
+		system/build.prop > "$tmpnb"
+	if grep -q "QP_BRIDGE=teto" /proc/cmdline && [ -s "$tmpnb" ]; then
+		busybox sed -i \
+			-e 's|^ro\.dalvik\.vm\.native\.bridge=.*|ro.dalvik.vm.native.bridge=libqp_bridge.so|' \
+			-e 's|^ro\.dalvik\.vm\.isa\.arm=.*|ro.dalvik.vm.isa.arm=x86|' \
+			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec=.*|ro.vendor.enable.native.bridge.exec=0|' \
+			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec64=.*|ro.vendor.enable.native.bridge.exec64=0|' \
+			-e 's|^ro\.enable\.native\.bridge\.exec=.*|ro.enable.native.bridge.exec=0|' \
+			-e 's|^ro\.enable\.native\.bridge\.exec64=.*|ro.enable.native.bridge.exec64=0|' \
+			-e 's|^\(ro\.[a-z0-9_.]*product\.cpu\.abilist\)=.*|\1=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi|' \
+			-e 's|^\(ro\.[a-z0-9_.]*product\.cpu\.abilist32\)=.*|\1=x86,armeabi-v7a,armeabi|' \
+			-e 's|^\(ro\.[a-z0-9_.]*product\.cpu\.abilist64\)=.*|\1=x86_64,arm64-v8a|' \
+			"$tmpnb"
+	fi
+	if [ -s "$tmpnb" ]; then
+		busybox chmod 0644 "$tmpnb"
+		mount --bind "$tmpnb" system/build.prop
+		echo "[gki61] patched system/build.prop for profile $QP_PROFILE"
+	fi
+fi
+
+# Only patch safe non-ro.product.vendor.* keys in system/vendor/build.prop so surfaceflinger stays healthy.
+# Keep ro.board.platform untouched for BlissOS HAL lookup.
+if [ -f system/vendor/build.prop ] && ! grep -q " /android/system/vendor/build.prop " /proc/mounts; then
+	tmpvb="/tmp/bp_vendor_build.prop"
+	busybox sed \
+		-e "s|^\(ro\.vendor\.build\.fingerprint\)=.*|\1=$P_FP|" \
+		-e "s|^\(ro\.vendor\.build\.security_patch\)=.*|\1=$P_PATCH|" \
+		-e "s|^\(ro\.product\.board\)=.*|\1=$P_BOARD|" \
+		-e "s|^\(ro\.hardware\.vulkan\)=.*|\1=$VK_HAL|" \
+		-e "s|^\(dalvik\.vm\.heapgrowthlimit\)=.*|\1=256m|" \
+		-e "s|^\(dalvik\.vm\.heapsize\)=.*|\1=512m|" \
+		-e "/[Qq][Ee][Mm][Uu]/d" \
+		-e "/[Vv][Ii][Rr][Tt][Ii][Oo]/d" \
+		system/vendor/build.prop > "$tmpvb"
+	if grep -q "QP_BRIDGE=teto" /proc/cmdline && [ -s "$tmpvb" ]; then
+		busybox sed -i \
+			-e 's|^ro\.dalvik\.vm\.native\.bridge=.*|ro.dalvik.vm.native.bridge=libqp_bridge.so|' \
+			-e 's|^ro\.dalvik\.vm\.isa\.arm=.*|ro.dalvik.vm.isa.arm=x86|' \
+			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec=.*|ro.vendor.enable.native.bridge.exec=0|' \
+			-e 's|^ro\.vendor\.enable\.native\.bridge\.exec64=.*|ro.vendor.enable.native.bridge.exec64=0|' \
+			-e 's|^ro\.enable\.native\.bridge\.exec=.*|ro.enable.native.bridge.exec=0|' \
+			-e 's|^ro\.enable\.native\.bridge\.exec64=.*|ro.enable.native.bridge.exec64=0|' \
+			-e 's|^\(ro\.[a-z0-9_.]*product\.cpu\.abilist\)=.*|\1=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi|' \
+			-e 's|^\(ro\.[a-z0-9_.]*product\.cpu\.abilist32\)=.*|\1=x86,armeabi-v7a,armeabi|' \
+			-e 's|^\(ro\.[a-z0-9_.]*product\.cpu\.abilist64\)=.*|\1=x86_64,arm64-v8a|' \
+			"$tmpvb"
+	fi
+	if [ -s "$tmpvb" ]; then
+		busybox chmod 0644 "$tmpvb"
+		mount --bind "$tmpvb" system/vendor/build.prop
+		echo "[gki61] patched safe keys in system/vendor/build.prop"
+	fi
+fi
+"#,
+    );
+    s
+}
+
+fn sh_dq_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// `build.prop` overlays rewritten via `busybox sed` + bind-mount.
+/// Explicitly excludes `system/vendor/build.prop`: rewriting it triggers a `surfaceflinger` SIGABRT loop.
+const HARDENED_BUILD_PROP_TARGETS: [&str; 4] = [
+    "system/product/etc/build.prop",
+    "system/vendor/odm/etc/build.prop",
+    "system/system_ext/etc/build.prop",
+    "system/vendor/vendor_dlkm/etc/build.prop",
+];
+
+// Decimal offsets match verified Wave 2B BlissOS 16.9.7 / Mesa 24.0.8 binaries:
+// - libinputreader.so:  0x49867 = 301159 (bypass VT7 check on non-VT GKI 6.1.182)
+// - vulkan.virtio64.so: 0xd2ffd = 864253 (bypass mandatory CROSS_DEVICE check)
+// - vulkan.virtio32.so: 0xb0f21 = 724769 (bypass mandatory CROSS_DEVICE check)
+const GUARDED_NOP6_PATCHES: [(&str, &str, u64, &str); 3] = [
+    (
+        "/android/system/lib64/libinputreader.so",
+        "/tmp/libinputreader.novt.so",
+        0x49867,
+        "0f859bfcffff",
+    ),
+    (
+        "/android/system/vendor/lib64/hw/vulkan.virtio.so",
+        "/tmp/vulkan.virtio64.nocross.so",
+        0xd2ffd,
+        "0f84bc010000",
+    ),
+    (
+        "/android/system/vendor/lib/hw/vulkan.virtio.so",
+        "/tmp/vulkan.virtio32.nocross.so",
+        0xb0f21,
+        "0f84f8010000",
+    ),
+];
+
+/// Shell helper that verifies the exact 6-byte signature before patching a tmpfs copy with NOPs.
+/// Uses octal `\220` (`0x90`) for POSIX `printf` portability and `0644` because initramfs runs
+/// before SELinux policy load (and BlissOS initrd busybox omits `chcon`).
+const QP_PATCH_SO_FN: &str = r#"qp_patch_so_nop6() {
+	src="$1"
+	dst="$2"
+	off="$3"
+	expected="$4"
+	[ -f "$src" ] || return 0
+	actual=$(busybox od -An -tx1 -j "$off" -N 6 "$src" 2>/dev/null | busybox tr -d ' \n\t')
+	if [ "$actual" != "$expected" ]; then
+		echo "[gki61] skip patch $src @$off (got=$actual want=$expected)"
+		return 0
+	fi
+	if ! busybox cp -f "$src" "$dst"; then
+		echo "[gki61] WARN cp failed for $src"
+		return 0
+	fi
+	if ! busybox printf '\220\220\220\220\220\220' | busybox dd of="$dst" bs=1 seek="$off" count=6 conv=notrunc 2>/dev/null; then
+		echo "[gki61] WARN dd failed for $dst"
+		busybox rm -f "$dst"
+		return 0
+	fi
+	verify=$(busybox od -An -tx1 -j "$off" -N 6 "$dst" 2>/dev/null | busybox tr -d ' \n\t')
+	if [ "$verify" != "909090909090" ]; then
+		echo "[gki61] WARN verify failed for $dst (got=$verify)"
+		busybox rm -f "$dst"
+		return 0
+	fi
+	# Match system library mode; initramfs runs prior to SELinux policy load and lacks chcon.
+	busybox chmod 0644 "$dst"
+	if ! grep -q " $src " /proc/mounts; then
+		mount --bind "$dst" "$src" && echo "[gki61] patched and bound $src"
+	fi
+}
+qp_patch_so_bytes4() {
+	src="$1"
+	dst="$2"
+	guard_off="$3"
+	expected="$4"
+	patch_off="$5"
+	octal_bytes="$6"
+	want_hex="$7"
+	[ -f "$src" ] || return 0
+	actual=$(busybox od -An -tx1 -j "$guard_off" -N 5 "$src" 2>/dev/null | busybox tr -d ' \n\t')
+	if [ "$actual" != "$expected" ]; then
+		echo "[gki61] skip bytes4 patch $src @$guard_off (got=$actual want=$expected)"
+		return 0
+	fi
+	if ! busybox cp -f "$src" "$dst"; then
+		echo "[gki61] WARN cp failed for $src"
+		return 0
+	fi
+	if ! busybox printf "$octal_bytes" | busybox dd of="$dst" bs=1 seek="$patch_off" count=4 conv=notrunc 2>/dev/null; then
+		echo "[gki61] WARN dd failed for $dst"
+		busybox rm -f "$dst"
+		return 0
+	fi
+	verify=$(busybox od -An -tx1 -j "$guard_off" -N 5 "$dst" 2>/dev/null | busybox tr -d ' \n\t')
+	if [ "$verify" != "$want_hex" ]; then
+		echo "[gki61] WARN verify failed for $dst (got=$verify want=$want_hex)"
+		busybox rm -f "$dst"
+		return 0
+	fi
+	busybox chmod 0644 "$dst"
+	if ! grep -q " $src " /proc/mounts; then
+		mount --bind "$dst" "$src" && echo "[gki61] patched and bound $src"
+	fi
+}
+"#;
+
+/// Extension point for extra `device.prop` entries and vendor `.idc` input configs.
+#[derive(Debug, Clone, Default)]
+pub struct InitrdPatchConfig {
+    pub extra_device_props: Vec<(String, String)>,
+    /// Pairs of `(filename, contents)` injected into `system/vendor/usr/idc/` at boot.
+    pub idc_files: Vec<(String, String)>,
+}
+
+/// Progress phases reported by the auto-provisioner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisionStage {
+    VerifyingCache,
+    Downloading,
+    ExtractingIso,
+    BuildingInitrd,
+    Completed,
+}
+
+/// Live progress update passed to UI callbacks.
+#[derive(Debug, Clone)]
+pub struct ProvisionProgress {
+    pub stage: ProvisionStage,
+    pub artifact: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub fraction: f32,
+}
+
+/// Local paths to all verified and built runtime assets in `~/.cache/qemuplay/`.
+#[derive(Debug, Clone)]
+pub struct ProvisionedAssets {
+    pub iso_path: PathBuf,
+    pub kernel_bzimage: PathBuf,
+    pub kernel_initramfs: PathBuf,
+    pub system_efs: PathBuf,
+    pub base_initrd: PathBuf,
+    pub initrd_gki61: PathBuf,
+    pub teto_overlay: PathBuf,
+}
+
+/// Computes the lowercase hex SHA-256 digest of `path`.
+pub fn sha256_file(path: &Path) -> QemuResult<String> {
+    let mut file = File::open(path).map_err(|err| QemuError::io_path(path, err))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|err| QemuError::io_path(path, err))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Returns `true` if `path` exists and its SHA-256 matches `expected_hex`.
+pub fn verify_sha256(path: &Path, expected_hex: &str) -> QemuResult<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let actual = sha256_file(path)?;
+    Ok(actual.eq_ignore_ascii_case(expected_hex.trim()))
+}
+
+/// Ensures `spec` is present in `dest_dir` with matching SHA-256, reusing cached files immediately.
+pub fn ensure_artifact(
+    dest_dir: &Path,
+    spec: &ArtifactSpec,
+    on_progress: &mut dyn FnMut(ProvisionProgress),
+) -> QemuResult<PathBuf> {
+    fs::create_dir_all(dest_dir).map_err(|err| QemuError::io_path(dest_dir, err))?;
+    let dest = dest_dir.join(spec.filename);
+
+    on_progress(ProvisionProgress {
+        stage: ProvisionStage::VerifyingCache,
+        artifact: spec.filename.to_string(),
+        downloaded_bytes: 0,
+        total_bytes: Some(spec.size_bytes),
+        fraction: 0.0,
+    });
+
+    if dest.is_file() {
+        let meta = fs::metadata(&dest).map_err(|err| QemuError::io_path(&dest, err))?;
+        if meta.len() == spec.size_bytes && verify_sha256(&dest, spec.sha256)? {
+            on_progress(ProvisionProgress {
+                stage: ProvisionStage::Completed,
+                artifact: spec.filename.to_string(),
+                downloaded_bytes: spec.size_bytes,
+                total_bytes: Some(spec.size_bytes),
+                fraction: 1.0,
+            });
+            return Ok(dest);
+        }
+        tracing::warn!(
+            path = %dest.display(),
+            expected_size = spec.size_bytes,
+            actual_size = meta.len(),
+            "cached artifact failed verification; re-downloading"
+        );
+    }
+
+    let part_path = dest_dir.join(format!("{}.part", spec.filename));
+    let download_result = (|| -> QemuResult<()> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("QemuPlay/0.1")
+            .build()
+            .map_err(|err| QemuError::DownloadFailed {
+                artifact: spec.id.to_string(),
+                url: spec.url.to_string(),
+                detail: err.to_string(),
+            })?;
+        let mut resp = client.get(spec.url).send().map_err(|err| QemuError::DownloadFailed {
+            artifact: spec.id.to_string(),
+            url: spec.url.to_string(),
+            detail: err.to_string(),
+        })?;
+        if !resp.status().is_success() {
+            return Err(QemuError::DownloadFailed {
+                artifact: spec.id.to_string(),
+                url: spec.url.to_string(),
+                detail: format!("HTTP {}", resp.status()),
+            });
+        }
+
+        let total = resp.content_length().or(Some(spec.size_bytes));
+        let mut out = File::create(&part_path).map_err(|err| QemuError::io_path(&part_path, err))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+        let mut buf = vec![0u8; 128 * 1024];
+
+        loop {
+            let n = resp.read(&mut buf).map_err(|err| QemuError::DownloadFailed {
+                artifact: spec.id.to_string(),
+                url: spec.url.to_string(),
+                detail: err.to_string(),
+            })?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|err| QemuError::io_path(&part_path, err))?;
+            hasher.update(&buf[..n]);
+            downloaded += n as u64;
+            let fraction = total
+                .filter(|&t| t > 0)
+                .map(|t| (downloaded as f64 / t as f64).clamp(0.0, 1.0) as f32)
+                .unwrap_or(0.0);
+            on_progress(ProvisionProgress {
+                stage: ProvisionStage::Downloading,
+                artifact: spec.filename.to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                fraction,
+            });
+        }
+        out.sync_all()
+            .map_err(|err| QemuError::io_path(&part_path, err))?;
+        drop(out);
+
+        if downloaded != spec.size_bytes {
+            return Err(QemuError::SizeMismatch {
+                artifact: spec.id.to_string(),
+                expected: spec.size_bytes,
+                actual: downloaded,
+            });
+        }
+        let actual_hash = hex::encode(hasher.finalize());
+        if !actual_hash.eq_ignore_ascii_case(spec.sha256) {
+            return Err(QemuError::ChecksumMismatch {
+                artifact: spec.id.to_string(),
+                expected: spec.sha256.to_string(),
+                actual: actual_hash,
+            });
+        }
+
+        fs::rename(&part_path, &dest).map_err(|err| QemuError::io_path(&dest, err))?;
+        Ok(())
+    })();
+
+    if let Err(err) = download_result {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    on_progress(ProvisionProgress {
+        stage: ProvisionStage::Completed,
+        artifact: spec.filename.to_string(),
+        downloaded_bytes: spec.size_bytes,
+        total_bytes: Some(spec.size_bytes),
+        fraction: 1.0,
+    });
+    Ok(dest)
+}
+
+/// Extracts `system.efs` and `initrd.img` from a BlissOS ISO without root via `bsdtar`.
+pub fn extract_bliss16_from_iso(iso_path: &Path, runtime_dir: &Path) -> QemuResult<(PathBuf, PathBuf)> {
+    let bsdtar = require_tool("bsdtar")?;
+    fs::create_dir_all(runtime_dir).map_err(|err| QemuError::io_path(runtime_dir, err))?;
+
+    let system_efs = runtime_dir.join("system.efs");
+    let base_initrd = runtime_dir.join("initrd.img");
+    if system_efs.is_file() && base_initrd.is_file() {
+        return Ok((system_efs, base_initrd));
+    }
+
+    let staging = tempdir_in(runtime_dir).map_err(|err| QemuError::io_path(runtime_dir, err))?;
+    run_checked(
+        Command::new(&bsdtar)
+            .arg("-xf")
+            .arg(iso_path)
+            .arg("-C")
+            .arg(staging.path())
+            .arg("system.efs")
+            .arg("initrd.img"),
+        "bsdtar",
+    )?;
+
+    let extracted_efs = staging.path().join("system.efs");
+    let extracted_initrd = staging.path().join("initrd.img");
+    if !extracted_efs.is_file() || !extracted_initrd.is_file() {
+        return Err(QemuError::InitrdPatch(
+            "ISO did not contain expected system.efs and initrd.img entries".to_string(),
+        ));
+    }
+
+    fs::rename(&extracted_efs, &system_efs).map_err(|err| QemuError::io_path(&system_efs, err))?;
+    fs::rename(&extracted_initrd, &base_initrd)
+        .map_err(|err| QemuError::io_path(&base_initrd, err))?;
+    Ok((system_efs, base_initrd))
+}
+
+/// Patches BlissOS 16's initramfs `init` script to load the 14 GKI VirtIO modules, mount raw
+/// EROFS `system.efs` on `/dev/vdb`, write hardened `device.prop` and `build.prop` overlays
+/// (excluding `system/vendor/build.prop`), apply guarded 6-byte NOP bind-mounts for
+/// `libinputreader.so` and `vulkan.virtio.so`, and optionally overlay vendor `.idc` configs.
+pub fn patch_bliss16_init_script(script: &str, patch: &InitrdPatchConfig) -> QemuResult<String> {
+    if script.contains(INIT_PATCH_MARKER) {
+        return Ok(script.to_string());
+    }
+    if script.contains(INIT_PATCH_MARKER_V1) {
+        return Err(QemuError::InitrdPatch(
+            "init script uses an older QemuPlay patch schema; pass the unpatched base init script"
+                .to_string(),
+        ));
+    }
+
+    let loop_marker = "cd /\nwhile :; do";
+    // Match the call site rather than the `device_information()` function definition.
+    let devinfo_marker = "\ndevice_information\n";
+    let switch_marker = "exec ${SWITCH:-switch_root} /android /init";
+
+    if !script.contains(loop_marker) {
+        return Err(QemuError::InitrdPatch(
+            "could not locate root scan loop marker in BlissOS init script".to_string(),
+        ));
+    }
+    if !script.contains(devinfo_marker) {
+        return Err(QemuError::InitrdPatch(
+            "could not locate device_information call marker in BlissOS init script".to_string(),
+        ));
+    }
+    if !script.contains(switch_marker) {
+        return Err(QemuError::InitrdPatch(
+            "could not locate switch_root marker in BlissOS init script".to_string(),
+        ));
+    }
+
+    let mut insmod_block = String::new();
+    insmod_block.push_str(INIT_PATCH_MARKER);
+    insmod_block.push('\n');
+    insmod_block.push_str("if [ ! -d /sys/bus/virtio/drivers/virtio_blk ]; then\n");
+    for module in REQUIRED_GKI61_MODULES {
+        insmod_block.push_str(&format!(
+            "\t[ -f /gki-mods/{module} ] && busybox insmod /gki-mods/{module}\n"
+        ));
+    }
+    insmod_block.push_str("fi\n");
+    insmod_block.push_str(
+        "busybox mdev -s\n\
+for _qp_i in $(seq 1 20); do\n\
+\t[ -b /dev/vdb ] && break\n\
+\tsleep 0.2\n\
+\tbusybox mdev -s\n\
+done\n\
+mkdir -p /sfs\n\
+[ -b /dev/loop0 ] || mknod -m 660 /dev/loop0 b 7 0\n\
+QP_EROFS_MOUNTED=0\n\
+if [ -b /dev/vdb ] && mount -t erofs -o ro /dev/vdb /sfs 2>/dev/null; then\n\
+\tif [ -f /sfs/system.img ] && mount -o loop,ro /sfs/system.img /android 2>/dev/null; then\n\
+\t\tQP_EROFS_MOUNTED=1\n\
+\telse\n\
+\t\tumount /sfs 2>/dev/null || true\n\
+\tfi\n\
+fi\n\
+cd /\n\
+if [ \"$QP_EROFS_MOUNTED\" != \"1\" ]; then\n\
+while :; do",
+    );
+
+    let patched = script.replacen(loop_marker, &insmod_block, 1);
+
+    // Close the conditional wrapper around the fallback `while :; do ... done` scan loop.
+    let after_loop_end = "\techo -n .\ndone";
+    if !patched.contains(after_loop_end) {
+        return Err(QemuError::InitrdPatch(
+            "could not locate end of root scan loop in BlissOS init script".to_string(),
+        ));
+    }
+    let patched = patched.replacen(after_loop_end, "\techo -n .\ndone\nfi", 1);
+
+    // Mount the dual ARM translation overlayfs before bliss_feature so bliss_feature's fakeboot.xml
+    // bind-mount stays visible above /android/system instead of being masked by the overlayfs lowerdir.
+    // Also preserve stock BlissOS NDK64 under /system/{lib64,bin}/ndk64 with same-length ELF path rewrites.
+    let teto_overlay_block = r#"
+if grep -q "QP_BRIDGE=teto" /proc/cmdline; then
+	for _qp_j in $(seq 1 15); do
+		[ -b /dev/vdc ] && break
+		sleep 0.1
+		busybox mdev -s
+	done
+	mkdir -p /qp_ov /qp_orig_arm64 /qp_orig_bin_arm64
+	if [ -b /dev/vdc ] && mount -t ext4 -o ro /dev/vdc /qp_ov 2>/dev/null; then
+		if [ -d /android/system/lib64/arm64 ]; then
+			mount --bind /android/system/lib64/arm64 /qp_orig_arm64 && echo "[gki61] saved stock arm64 libs"
+		fi
+		if [ -d /android/system/bin/arm64 ]; then
+			mount --bind /android/system/bin/arm64 /qp_orig_bin_arm64 && echo "[gki61] saved stock arm64 bin"
+		fi
+		if [ -f /android/system/etc/ld.config.arm64.txt ]; then
+			busybox sed 's|/arm64|/ndk64|g' /android/system/etc/ld.config.arm64.txt > /tmp/ld.config.ndk64.txt
+			busybox chmod 0644 /tmp/ld.config.ndk64.txt
+		fi
+		if [ -f /android/system/bin/arm64/linker64 ]; then
+			_orig_sz=$(busybox wc -c < /android/system/bin/arm64/linker64)
+			LC_ALL=C busybox sed \
+				-e 's|/system/etc/ld\.config\.arm64\.txt|/system/etc/ld.config.ndk64.txt|g' \
+				-e 's|/system/lib64/arm64/|/system/lib64/ndk64/|g' \
+				/android/system/bin/arm64/linker64 > /tmp/ndk64_linker64
+			_new_sz=$(busybox wc -c < /tmp/ndk64_linker64)
+			if [ "$_orig_sz" = "$_new_sz" ]; then
+				busybox chmod 0755 /tmp/ndk64_linker64
+				echo "[gki61] prepared isolated ndk64/linker64 ($_new_sz bytes)"
+			else
+				echo "[gki61] WARN ndk64 linker64 size mismatch ($_orig_sz vs $_new_sz)"
+				rm -f /tmp/ndk64_linker64
+			fi
+		fi
+		if [ -f /android/system/lib64/libndk_translation.so ]; then
+			_orig_sz=$(busybox wc -c < /android/system/lib64/libndk_translation.so)
+			LC_ALL=C busybox sed \
+				-e 's|/system/bin/arm64/|/system/bin/ndk64/|g' \
+				-e 's|/system/lib64/arm64/|/system/lib64/ndk64/|g' \
+				/android/system/lib64/libndk_translation.so > /tmp/libndk_translation_iso.so
+			_new_sz=$(busybox wc -c < /tmp/libndk_translation_iso.so)
+			if [ "$_orig_sz" = "$_new_sz" ]; then
+				busybox chmod 0755 /tmp/libndk_translation_iso.so
+				echo "[gki61] prepared isolated libndk_translation_iso.so ($_new_sz bytes)"
+			else
+				echo "[gki61] WARN libndk_translation_iso.so size mismatch ($_orig_sz vs $_new_sz)"
+				rm -f /tmp/libndk_translation_iso.so
+			fi
+		fi
+		if mount -t overlay overlay -o ro,lowerdir=/qp_ov/system:/android/system /android/system 2>/dev/null; then
+			echo "[gki61] mounted teto overlayfs on /android/system"
+			if [ -d /qp_ov/system/lib64/arm64 ] && [ -d /android/system/lib64/arm64 ]; then
+				mount --bind /qp_ov/system/lib64/arm64 /android/system/lib64/arm64 && echo "[gki61] bound clean /system/lib64/arm64"
+			fi
+			if [ -d /qp_ov/system/bin/arm64 ] && [ -d /android/system/bin/arm64 ]; then
+				mount --bind /qp_ov/system/bin/arm64 /android/system/bin/arm64 && echo "[gki61] bound clean /system/bin/arm64"
+			fi
+			if [ -d /android/system/lib64/ndk64 ] && [ -d /qp_orig_arm64 ]; then
+				mount --bind /qp_orig_arm64 /android/system/lib64/ndk64 && echo "[gki61] bound /system/lib64/ndk64"
+			fi
+			if [ -d /android/system/bin/ndk64 ] && [ -d /qp_orig_bin_arm64 ]; then
+				mount --bind /qp_orig_bin_arm64 /android/system/bin/ndk64 && echo "[gki61] bound /system/bin/ndk64"
+			fi
+			if [ -f /tmp/ndk64_linker64 ] && [ -f /android/system/bin/ndk64/linker64 ]; then
+				mount --bind /tmp/ndk64_linker64 /android/system/bin/ndk64/linker64 && echo "[gki61] bound isolated ndk64/linker64"
+			fi
+			if [ -f /tmp/ld.config.ndk64.txt ] && [ -f /android/system/etc/ld.config.ndk64.txt ]; then
+				mount --bind /tmp/ld.config.ndk64.txt /android/system/etc/ld.config.ndk64.txt && echo "[gki61] bound /system/etc/ld.config.ndk64.txt"
+			fi
+			if [ -f /tmp/libndk_translation_iso.so ] && [ -f /android/system/lib64/libndk_translation_iso.so ]; then
+				mount --bind /tmp/libndk_translation_iso.so /android/system/lib64/libndk_translation_iso.so && echo "[gki61] bound /system/lib64/libndk_translation_iso.so"
+			fi
+			if [ -f /android/system/lib/libndk_translation.so ] && [ -f /android/system/lib/libqp_bridge.so ]; then
+				mount --bind /android/system/lib/libndk_translation.so /android/system/lib/libqp_bridge.so && echo "[gki61] bound 32-bit libqp_bridge.so -> libndk_translation.so"
+			fi
+		else
+			echo "[gki61] WARN overlayfs mount failed on /android/system"
+		fi
+	else
+		echo "[gki61] WARN /dev/vdc teto overlay not mounted"
+	fi
+fi
+"#;
+    let bliss_marker = "\nbliss_feature\n";
+    let patched = if patched.contains(bliss_marker) {
+        patched.replacen(bliss_marker, &format!("{teto_overlay_block}bliss_feature\n"), 1)
+    } else {
+        patched
+    };
+
+    let mut prop_block = String::from("\n");
+    if !patched.contains("mounted teto overlayfs on /android/system") {
+        prop_block.push_str(teto_overlay_block);
+    }
+    prop_block.push_str(QP_PATCH_SO_FN);
+    for (src, dst, off, expected) in GUARDED_NOP6_PATCHES {
+        prop_block.push_str(&format!(
+            "qp_patch_so_nop6 \"{src}\" \"{dst}\" {off} \"{expected}\"\n"
+        ));
+    }
+    // Return DRM_FORMAT_INVALID (0x30303030) for HAL_PIXEL_FORMAT_YV12 in minigbm_gbm_mesa when
+    // running on stock virglrenderer so Codec2 AVC/H.264 output fails cleanly instead of poisoning
+    // SurfaceFlinger. Patched virglrenderer sets QP_NATIVE_YUV=1 and keeps native YV12 enabled.
+    prop_block.push_str(&format!(
+        "if ! grep -q \"QP_NATIVE_YUV=1\" /proc/cmdline 2>/dev/null; then\n\
+         qp_patch_so_bytes4 \"/android/system/vendor/lib64/libminigbm_gralloc_gbm_mesa.so\" \
+         \"/tmp/libminigbm_gralloc_gbm_mesa.noyv12.so\" {} \"b839393937\" {} '\\060\\060\\060\\060' \"b830303030\"\n\
+         fi\n",
+        0x10483u64, 0x10484u64
+    ));
+    prop_block.push_str(
+        r#"for _vk_bits in 64 32; do
+	if [ "$_vk_bits" = "64" ]; then
+		_vk_dir="/android/system/vendor/lib64/hw"
+		_vk_patched="/tmp/vulkan.virtio64.nocross.so"
+		_vk_shim="/gki-mods/vulkan.adreno64.so"
+		_vk_stage="/tmp/qp_vhw64"
+	else
+		_vk_dir="/android/system/vendor/lib/hw"
+		_vk_patched="/tmp/vulkan.virtio32.nocross.so"
+		_vk_shim="/gki-mods/vulkan.adreno32.so"
+		_vk_stage="/tmp/qp_vhw32"
+	fi
+	if [ -f "$_vk_shim" ] && [ -d "$_vk_dir" ] && [ -f "$_vk_dir/vulkan.virtio.so" ]; then
+		mkdir -p "$_vk_stage"
+		for _hw_entry in "$_vk_dir"/*; do
+			[ -e "$_hw_entry" ] || continue
+			_hw_base=$(basename "$_hw_entry")
+			[ "$_hw_base" = "vulkan.virtio.so" ] && continue
+			busybox cp -af "$_hw_entry" "$_vk_stage/$_hw_base"
+		done
+		if [ -f "$_vk_patched" ]; then
+			busybox cp -f "$_vk_patched" "$_vk_stage/.vk_backend.so"
+		else
+			busybox cp -f "$_vk_dir/vulkan.virtio.so" "$_vk_stage/.vk_backend.so"
+		fi
+		busybox cp -f "$_vk_shim" "$_vk_stage/vulkan.adreno.so"
+		busybox chmod 0644 "$_vk_stage/.vk_backend.so" "$_vk_stage/vulkan.adreno.so"
+		umount "$_vk_dir/vulkan.virtio.so" 2>/dev/null || true
+		if mount --bind "$_vk_stage" "$_vk_dir"; then
+			echo "[gki61] mounted Adreno Vulkan proxy on $_vk_dir"
+		else
+			echo "[gki61] WARN failed to mount Vulkan proxy on $_vk_dir"
+		fi
+	fi
+done
+if [ -f /gki-mods/qp_profile_apply.sh ]; then
+	. /gki-mods/qp_profile_apply.sh
+fi
+"#,
+    );
+    for (k, v) in &patch.extra_device_props {
+        validate_prop_line(k, v)?;
+        prop_block.push_str(&format!("echo \"{k}={v}\" >> /tmp/device.prop\n"));
+    }
+    prop_block.push_str(
+        "if grep -q \"QP_BRIDGE=teto\" /proc/cmdline; then\n\
+\techo \"ro.dalvik.vm.native.bridge=libqp_bridge.so\" >> /tmp/device.prop\n\
+\techo \"ro.dalvik.vm.isa.arm=x86\" >> /tmp/device.prop\n\
+\techo \"ro.dalvik.vm.isa.arm64=x86_64\" >> /tmp/device.prop\n\
+\techo \"ro.enable.native.bridge.exec=0\" >> /tmp/device.prop\n\
+\techo \"ro.enable.native.bridge.exec64=0\" >> /tmp/device.prop\n\
+\techo \"ro.vendor.enable.native.bridge.exec=0\" >> /tmp/device.prop\n\
+\techo \"ro.vendor.enable.native.bridge.exec64=0\" >> /tmp/device.prop\n\
+\techo \"ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi\" >> /tmp/device.prop\n\
+\techo \"ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi\" >> /tmp/device.prop\n\
+\techo \"ro.product.cpu.abilist64=x86_64,arm64-v8a\" >> /tmp/device.prop\n\
+\techo \"ro.berberis.flags=android-mmap-noreserve\" >> /tmp/device.prop\n\
+\techo \"log.tag.berberis=W\" >> /tmp/device.prop\n\
+\techo \"persist.log.tag.berberis=W\" >> /tmp/device.prop\n\
+fi\n\
+echo \"log.tag.android.hardware.thermal@2.0-service.intel=S\" >> /tmp/device.prop\n\
+if ! grep -q \"QP_DEV_ADB=1\" /proc/cmdline; then\n\
+\techo \"ro.adb.secure=1\" >> /tmp/device.prop\n\
+\techo \"persist.sys.usb.config=none\" >> /tmp/device.prop\n\
+fi\n\
+busybox chmod 0644 /tmp/device.prop\n\
+if [ -f system/vendor/etc/device.prop ] && ! grep -q \" /android/system/vendor/etc/device.prop \" /proc/mounts; then\n\
+\tmount --bind /tmp/device.prop system/vendor/etc/device.prop\n\
+fi\n",
+    );
+
+    // Only rewrite native-bridge/ABI keys in system/build.prop and system/vendor/build.prop;
+    // altering ro.product.vendor.* in system/vendor/build.prop crash-loops surfaceflinger.
+    prop_block.push_str(
+        "if grep -q \"QP_BRIDGE=teto\" /proc/cmdline; then\n\
+\tfor nb_bp in system/build.prop system/vendor/build.prop; do\n\
+\t\tif [ -f \"$nb_bp\" ] && ! grep -q \" /android/$nb_bp \" /proc/mounts; then\n\
+\t\t\ttmpnb=\"/tmp/nb_$(echo \"$nb_bp\" | busybox tr / _)\"\n\
+\t\t\tbusybox sed \\\n\
+\t\t\t\t-e 's|^ro\\.dalvik\\.vm\\.native\\.bridge=.*|ro.dalvik.vm.native.bridge=libqp_bridge.so|' \\\n\
+\t\t\t\t-e 's|^ro\\.dalvik\\.vm\\.isa\\.arm=.*|ro.dalvik.vm.isa.arm=x86|' \\\n\
+\t\t\t\t-e 's|^ro\\.vendor\\.enable\\.native\\.bridge\\.exec=.*|ro.vendor.enable.native.bridge.exec=0|' \\\n\
+\t\t\t\t-e 's|^ro\\.vendor\\.enable\\.native\\.bridge\\.exec64=.*|ro.vendor.enable.native.bridge.exec64=0|' \\\n\
+\t\t\t\t-e 's|^ro\\.enable\\.native\\.bridge\\.exec=.*|ro.enable.native.bridge.exec=0|' \\\n\
+\t\t\t\t-e 's|^ro\\.enable\\.native\\.bridge\\.exec64=.*|ro.enable.native.bridge.exec64=0|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist\\)=.*|\\1=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist32\\)=.*|\\1=x86,armeabi-v7a,armeabi|' \\\n\
+\t\t\t\t-e 's|^\\(ro\\.[a-z0-9_.]*product\\.cpu\\.abilist64\\)=.*|\\1=x86_64,arm64-v8a|' \\\n\
+\t\t\t\t\"$nb_bp\" > \"$tmpnb\"\n\
+\t\t\tif [ -s \"$tmpnb\" ]; then\n\
+\t\t\t\tbusybox chmod 0644 \"$tmpnb\"\n\
+\t\t\t\tmount --bind \"$tmpnb\" \"$nb_bp\"\n\
+\t\t\t\techo \"[gki61] switched native bridge in $nb_bp to libqp_bridge.so\"\n\
+\t\t\tfi\n\
+\t\tfi\n\
+\tdone\n\
+fi\n",
+    );
+
+    prop_block.push_str(
+        r#"for _qp_rc in /android/system/etc/init/hw/init.rc /android/init.rc; do
+	if [ -f "$_qp_rc" ] && ! grep -q " $_qp_rc " /proc/mounts; then
+		cp "$_qp_rc" /tmp/qp_init.rc
+		if ! grep -q "QP_DEV_ADB=1" /proc/cmdline; then
+			cat <<'QP_ADB_EOF' >> /tmp/qp_init.rc
+
+on early-init
+    setprop persist.sys.usb.config none
+    setprop service.adb.root 0
+
+on post-fs-data
+    stop adbd
+
+on boot
+    stop adbd
+
+on property:init.svc.adbd=running
+    stop adbd
+
+on property:init.svc.adbd=restarting
+    stop adbd
+
+on property:sys.boot_completed=1
+    stop adbd
+QP_ADB_EOF
+		fi
+		cat <<'QP_RC_EOF' >> /tmp/qp_init.rc
+
+service qp_proc_spoof /system/bin/sh /data/local/tmp/qp_proc_spoof.sh
+    class late_start
+    user root
+    group root shell system
+    seclabel u:r:vendor_init:s0
+    oneshot
+    disabled
+
+service qp_post_boot /system/bin/sh /data/local/tmp/qp_post_boot.sh
+    class late_start
+    user root
+    group root shell system input graphics
+    seclabel u:r:vendor_init:s0
+    oneshot
+    disabled
+
+service qp_fg_watch /system/bin/sh /data/local/tmp/qp_fg_watch.sh
+    class late_start
+    user root
+    group root shell system input graphics
+    seclabel u:r:vendor_init:s0
+    disabled
+
+service qp_poweroff /system/bin/sh /data/local/tmp/qp_poweroff.sh
+    class late_start
+    user root
+    group root shell system input
+    seclabel u:r:vendor_init:s0
+    disabled
+
+on init
+    export MESA_NO_ERROR 1
+
+on post-fs-data
+    exec_start qp_proc_spoof
+
+on property:sys.boot_completed=1
+    write /dev/ttyS0 "QP_BOOT_COMPLETED sys.boot_completed=1\n"
+    write /dev/kmsg "<3>QP_BOOT_COMPLETED sys.boot_completed=1\n"
+    start qp_post_boot
+    start qp_fg_watch
+    start qp_poweroff
+QP_RC_EOF
+		busybox chmod 0644 /tmp/qp_init.rc
+		mount --bind /tmp/qp_init.rc "$_qp_rc"
+		echo "[gki61] hooked $_qp_rc for boot completion"
+		break
+	fi
+done
+"#,
+    );
+
+    prop_block.push_str(
+        r#"if [ -f /gki-mods/qp_bootanimation.zip ] && [ -f /android/system/media/bootanimation.zip ] && ! grep -q " /android/system/media/bootanimation.zip " /proc/mounts; then
+	busybox cp -f /gki-mods/qp_bootanimation.zip /tmp/qp_bootanimation.zip
+	busybox chmod 0644 /tmp/qp_bootanimation.zip
+	if mount --bind /tmp/qp_bootanimation.zip /android/system/media/bootanimation.zip; then
+		echo "[gki61] mounted QemuPlay bootanimation.zip"
+	fi
+fi
+if [ -d /android/system/product/overlay ] && [ -f /gki-mods/QemuPlayLauncherOverlay.apk ] && ! grep -q " /android/system/product/overlay " /proc/mounts; then
+	mkdir -p /tmp/qp_rro_upper
+	for _ov in QemuPlayLauncherOverlay.apk QemuPlaySettingsOverlay.apk QemuPlayFrameworkOverlay.apk; do
+		if [ -f "/gki-mods/$_ov" ]; then
+			busybox cp -f "/gki-mods/$_ov" "/tmp/qp_rro_upper/$_ov"
+			busybox chmod 0644 "/tmp/qp_rro_upper/$_ov"
+		fi
+	done
+	if mount -t overlay overlay -o ro,lowerdir=/tmp/qp_rro_upper:/android/system/product/overlay /android/system/product/overlay; then
+		echo "[gki61] mounted QemuPlay RRO overlays on /android/system/product/overlay"
+	fi
+fi
+"#,
+    );
+
+    if !patch.idc_files.is_empty() {
+        prop_block.push_str(
+            "if [ -d /gki-idc ] && [ -d system/vendor/usr/idc ]; then\n\
+\tmkdir -p /tmp/qp-idc\n\
+\tcp -af system/vendor/usr/idc/. /tmp/qp-idc/\n\
+\tfor f in /gki-idc/*.idc; do [ -f \"$f\" ] && cp -f \"$f\" \"/tmp/qp-idc/$(basename \"$f\")\"; done\n\
+\tmount --bind /tmp/qp-idc system/vendor/usr/idc\n\
+fi\n",
+        );
+    }
+
+    let patched = patched.replacen(devinfo_marker, &prop_block, 1);
+
+    let data_mount_hook = r#"mkdir -p /dev/block /android/data
+[ -e /dev/block/vda ] || [ ! -b /dev/vda ] || ln -s /dev/vda /dev/block/vda
+if [ -b /dev/vda ] && ! mountpoint -q /android/data; then
+	mount -t ext4 -o noatime /dev/vda /android/data
+fi
+if mountpoint -q /android/data; then
+	mkdir -p /android/data/local/tmp
+	if [ -f /gki-mods/qp_proc_spoof.sh ]; then
+		cp -f /gki-mods/qp_proc_spoof.sh /android/data/local/tmp/qp_proc_spoof.sh
+		busybox chmod 755 /android/data/local/tmp/qp_proc_spoof.sh
+	fi
+	if [ -f /gki-mods/qp_post_boot.sh ]; then
+		cp -f /gki-mods/qp_post_boot.sh /android/data/local/tmp/qp_post_boot.sh
+		busybox chmod 755 /android/data/local/tmp/qp_post_boot.sh
+	fi
+	if [ -f /gki-mods/qp_fg_watch.sh ]; then
+		cp -f /gki-mods/qp_fg_watch.sh /android/data/local/tmp/qp_fg_watch.sh
+		busybox chmod 755 /android/data/local/tmp/qp_fg_watch.sh
+	fi
+	if [ -f /gki-mods/qp_apk_label ]; then
+		cp -f /gki-mods/qp_apk_label /android/data/local/tmp/qp_apk_label
+		busybox chmod 755 /android/data/local/tmp/qp_apk_label
+	fi
+	if [ -f /gki-mods/qp_poweroff.sh ]; then
+		cp -f /gki-mods/qp_poweroff.sh /android/data/local/tmp/qp_poweroff.sh
+		busybox chmod 755 /android/data/local/tmp/qp_poweroff.sh
+	fi
+	_qp_vid_w=""
+	_qp_vid_h=""
+	for _qp_tok in $(busybox cat /proc/cmdline 2>/dev/null); do
+		case "$_qp_tok" in
+			video=Virtual-1:*)
+				_qp_spec="${_qp_tok#video=Virtual-1:}"
+				_qp_spec="${_qp_spec%%@*}"
+				_qp_spec="${_qp_spec%%MR*}"
+				_qp_spec="${_qp_spec%%M*}"
+				_qp_spec="${_qp_spec%%R*}"
+				_qp_vid_w="${_qp_spec%x*}"
+				_qp_vid_h="${_qp_spec#*x}"
+				;;
+		esac
+	done
+	case "$_qp_vid_w" in ''|*[!0-9]*) _qp_vid_w=1600 ;; esac
+	case "$_qp_vid_h" in ''|*[!0-9]*) _qp_vid_h=900 ;; esac
+	if [ "$_qp_vid_w" -lt 320 ] || [ "$_qp_vid_w" -gt 4096 ]; then _qp_vid_w=1600; fi
+	if [ "$_qp_vid_h" -lt 320 ] || [ "$_qp_vid_h" -gt 4096 ]; then _qp_vid_h=900; fi
+	_qp_vid_w=$((_qp_vid_w - (_qp_vid_w % 8)))
+	_qp_wall_res="${_qp_vid_w}x${_qp_vid_h}"
+	_qp_wall_state_file="/android/data/local/tmp/.qp_wallpaper_state"
+	_qp_wall_regen=0
+	if [ ! -f /android/data/system/users/0/wallpaper ] || [ ! -f "$_qp_wall_state_file" ]; then
+		_qp_wall_regen=1
+	else
+		_qp_wall_state=$(busybox cat "$_qp_wall_state_file" 2>/dev/null || true)
+		_qp_ws_ver="${_qp_wall_state%%:*}"
+		_qp_ws_rest="${_qp_wall_state#*:}"
+		_qp_ws_res="${_qp_ws_rest%%:*}"
+		_qp_ws_md5="${_qp_ws_rest#*:}"
+		_qp_cur_md5=$(busybox md5sum /android/data/system/users/0/wallpaper 2>/dev/null | busybox awk '{print $1}')
+		if [ "$_qp_ws_ver" != "v2" ]; then
+			_qp_wall_regen=1
+		elif [ -n "$_qp_cur_md5" ] && [ "$_qp_cur_md5" = "$_qp_ws_md5" ] && [ "$_qp_ws_res" != "$_qp_wall_res" ]; then
+			_qp_wall_regen=1
+		fi
+	fi
+	if [ "$_qp_wall_regen" = "1" ]; then
+		_qp_wall_src=""
+		_qp_wall_kind="fallback"
+		if [ -x /gki-mods/qp_wallpaper_gen ] && [ -f /gki-mods/qp_emblem.png ]; then
+			if /gki-mods/qp_wallpaper_gen /gki-mods/qp_emblem.png /tmp/qp_wall_gen.png "$_qp_vid_w" "$_qp_vid_h"; then
+				_qp_wall_src="/tmp/qp_wall_gen.png"
+				_qp_wall_kind="adaptive"
+			fi
+		fi
+		if [ -z "$_qp_wall_src" ] && [ -f /gki-mods/qp_wallpaper.png ]; then
+			_qp_wall_src="/gki-mods/qp_wallpaper.png"
+		fi
+		if [ -n "$_qp_wall_src" ]; then
+			mkdir -p /android/data/system/users/0
+			busybox cp -f "$_qp_wall_src" /android/data/system/users/0/wallpaper
+			busybox cp -f "$_qp_wall_src" /android/data/system/users/0/wallpaper_orig
+			busybox rm -f /tmp/qp_wall_gen.png /android/data/local/tmp/.qp_wallpaper_v1
+			printf '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n<wp id="2" width="%s" height="%s" cropLeft="0" cropTop="0" cropRight="%s" cropBottom="%s" name="QemuPlay" />\n' "$_qp_vid_w" "$_qp_vid_h" "$_qp_vid_w" "$_qp_vid_h" > /android/data/system/users/0/wallpaper_info.xml
+			busybox chown 1000:1000 /android/data/system/users/0/wallpaper /android/data/system/users/0/wallpaper_orig /android/data/system/users/0/wallpaper_info.xml 2>/dev/null || true
+			busybox chmod 0600 /android/data/system/users/0/wallpaper /android/data/system/users/0/wallpaper_orig /android/data/system/users/0/wallpaper_info.xml 2>/dev/null || true
+			_qp_new_md5=$(busybox md5sum /android/data/system/users/0/wallpaper 2>/dev/null | busybox awk '{print $1}')
+			if [ -n "$_qp_new_md5" ]; then
+				printf 'v2:%s:%s\n' "$_qp_wall_res" "$_qp_new_md5" > "$_qp_wall_state_file"
+				busybox chmod 0644 "$_qp_wall_state_file"
+			fi
+			echo "[gki61] installed ${_qp_wall_kind} QemuPlay wallpaper ${_qp_wall_res}"
+		fi
+	fi
+	if [ -f /tmp/qp_gpu_profile.conf ]; then
+		cp -f /tmp/qp_gpu_profile.conf /android/data/local/tmp/qp_gpu_profile.conf
+		busybox chmod 644 /android/data/local/tmp/qp_gpu_profile.conf
+	fi
+	for _qp_tok in $(cat /proc/cmdline 2>/dev/null); do
+		case "$_qp_tok" in
+			QP_BRIDGE_RULES=*)
+				_qp_raw="${_qp_tok#QP_BRIDGE_RULES=}"
+				: > /android/data/local/tmp/qp_bridge_rules.conf
+				_old_ifs="$IFS"
+				IFS=','
+				for _qp_entry in $_qp_raw; do
+					_k="${_qp_entry%%:*}"
+					_v="${_qp_entry#*:}"
+					if [ "$_k" != "$_qp_entry" ] && [ -n "$_k" ] && { [ "$_v" = "teto" ] || [ "$_v" = "ndk" ]; }; then
+						echo "${_k}=${_v}" >> /android/data/local/tmp/qp_bridge_rules.conf
+					fi
+				done
+				IFS="$_old_ifs"
+				busybox chmod 0644 /android/data/local/tmp/qp_bridge_rules.conf
+				echo "[gki61] wrote /data/local/tmp/qp_bridge_rules.conf"
+				;;
+		esac
+	done
+fi
+exec ${SWITCH:-switch_root} /android /init"#;
+    let patched = patched.replacen(switch_marker, data_mount_hook, 1);
+
+    Ok(patched)
+}
+
+/// Builds a bootable rootless `initrd-gki61.img` combining BlissOS's initrd with the 14 GKI
+/// VirtIO `.ko` modules and `device.prop` bind-mount hook.
+pub fn build_gki61_initrd(
+    base_initrd: &Path,
+    kernel_initramfs: &Path,
+    out_path: &Path,
+    patch: &InitrdPatchConfig,
+) -> QemuResult<PathBuf> {
+    let gzip = require_tool("gzip")?;
+    let lz4 = require_tool("lz4")?;
+    let cpio = require_tool("cpio")?;
+
+    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| QemuError::io_path(parent, err))?;
+
+    let work = tempdir().map_err(QemuError::io)?;
+    let initrd_dir = work.path().join("initrd");
+    let gki_dir = work.path().join("gki");
+    fs::create_dir_all(&initrd_dir).map_err(|err| QemuError::io_path(&initrd_dir, err))?;
+    fs::create_dir_all(&gki_dir).map_err(|err| QemuError::io_path(&gki_dir, err))?;
+
+    // Unpack BlissOS initrd (gzip-compressed cpio).
+    pipe_decompress_to_cpio(&gzip, &["-dc"], base_initrd, &cpio, &["-idmu", "--quiet"], &initrd_dir)?;
+    // Unpack GKI module initramfs (lz4-compressed cpio).
+    pipe_decompress_to_cpio(&lz4, &["-dc"], kernel_initramfs, &cpio, &["-id", "--quiet"], &gki_dir)?;
+
+    let mut module_index = HashMap::<String, PathBuf>::new();
+    collect_ko_files(&gki_dir, &mut module_index)?;
+
+    let mods_dest = initrd_dir.join("gki-mods");
+    fs::create_dir_all(&mods_dest).map_err(|err| QemuError::io_path(&mods_dest, err))?;
+
+    for name in REQUIRED_GKI61_MODULES {
+        let src = module_index.get(name).ok_or_else(|| {
+            QemuError::InitrdPatch(format!("missing required GKI module '{name}' in initramfs"))
+        })?;
+        let dst = mods_dest.join(name);
+        fs::copy(src, &dst).map_err(|err| QemuError::io_path(&dst, err))?;
+    }
+
+    let schema_marker = initrd_dir.join(INITRD_SCHEMA_MARKER_REL);
+    fs::write(&schema_marker, format!("{INITRD_SCHEMA_VERSION}\n"))
+        .map_err(|err| QemuError::io_path(&schema_marker, err))?;
+
+    let proc_spoof_path = mods_dest.join("qp_proc_spoof.sh");
+    fs::write(&proc_spoof_path, QP_PROC_SPOOF_SCRIPT)
+        .map_err(|err| QemuError::io_path(&proc_spoof_path, err))?;
+    let post_boot_path = mods_dest.join("qp_post_boot.sh");
+    fs::write(&post_boot_path, QP_POST_BOOT_SCRIPT)
+        .map_err(|err| QemuError::io_path(&post_boot_path, err))?;
+    let fg_watch_path = mods_dest.join("qp_fg_watch.sh");
+    fs::write(&fg_watch_path, QP_FG_WATCH_SCRIPT)
+        .map_err(|err| QemuError::io_path(&fg_watch_path, err))?;
+    let poweroff_path = mods_dest.join("qp_poweroff.sh");
+    fs::write(&poweroff_path, QP_POWEROFF_SCRIPT)
+        .map_err(|err| QemuError::io_path(&poweroff_path, err))?;
+    let profile_apply_path = mods_dest.join("qp_profile_apply.sh");
+    fs::write(&profile_apply_path, generate_profile_apply_script())
+        .map_err(|err| QemuError::io_path(&profile_apply_path, err))?;
+    let bootanim_path = mods_dest.join("qp_bootanimation.zip");
+    fs::write(&bootanim_path, QP_BOOTANIMATION_ZIP)
+        .map_err(|err| QemuError::io_path(&bootanim_path, err))?;
+    let wallpaper_path = mods_dest.join("qp_wallpaper.png");
+    fs::write(&wallpaper_path, QP_WALLPAPER_PNG)
+        .map_err(|err| QemuError::io_path(&wallpaper_path, err))?;
+    let emblem_path = mods_dest.join("qp_emblem.png");
+    fs::write(&emblem_path, QP_EMBLEM_PNG)
+        .map_err(|err| QemuError::io_path(&emblem_path, err))?;
+    let ov_launcher_path = mods_dest.join("QemuPlayLauncherOverlay.apk");
+    fs::write(&ov_launcher_path, QP_OVERLAY_LAUNCHER_APK)
+        .map_err(|err| QemuError::io_path(&ov_launcher_path, err))?;
+    let ov_settings_path = mods_dest.join("QemuPlaySettingsOverlay.apk");
+    fs::write(&ov_settings_path, QP_OVERLAY_SETTINGS_APK)
+        .map_err(|err| QemuError::io_path(&ov_settings_path, err))?;
+    let ov_framework_path = mods_dest.join("QemuPlayFrameworkOverlay.apk");
+    fs::write(&ov_framework_path, QP_OVERLAY_FRAMEWORK_APK)
+        .map_err(|err| QemuError::io_path(&ov_framework_path, err))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for script_path in [
+            &proc_spoof_path,
+            &post_boot_path,
+            &fg_watch_path,
+            &poweroff_path,
+            &profile_apply_path,
+        ] {
+            let mut perms = fs::metadata(script_path)
+                .map_err(|err| QemuError::io_path(script_path, err))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(script_path, perms)
+                .map_err(|err| QemuError::io_path(script_path, err))?;
+        }
+        for asset_path in [
+            &bootanim_path,
+            &wallpaper_path,
+            &emblem_path,
+            &ov_launcher_path,
+            &ov_settings_path,
+            &ov_framework_path,
+        ] {
+            let mut perms = fs::metadata(asset_path)
+                .map_err(|err| QemuError::io_path(asset_path, err))?
+                .permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(asset_path, perms)
+                .map_err(|err| QemuError::io_path(asset_path, err))?;
+        }
+    }
+
+    let apk_label_out = mods_dest.join("qp_apk_label");
+    if let Err(err) = compile_qp_apk_label(&apk_label_out) {
+        tracing::warn!(?err, "failed to compile static qp_apk_label helper; continuing without guest label extraction");
+        let _ = fs::remove_file(&apk_label_out);
+    }
+
+    let wall_gen_out = mods_dest.join("qp_wallpaper_gen");
+    if let Err(err) = compile_qp_wallpaper_gen(&wall_gen_out) {
+        tracing::warn!(?err, "failed to compile static qp_wallpaper_gen helper; continuing with fallback wallpaper");
+        let _ = fs::remove_file(&wall_gen_out);
+    }
+
+    if which::which("clang").is_ok() && which::which("ld.lld").is_ok() {
+        let vk64_out = mods_dest.join("vulkan.adreno64.so");
+        compile_qp_vk_shim("x86_64-linux-android33", &vk64_out)?;
+        let vk32_out = mods_dest.join("vulkan.adreno32.so");
+        if let Err(err) = compile_qp_vk_shim("i686-linux-android33", &vk32_out) {
+            tracing::warn!(?err, "failed to compile 32-bit Vulkan proxy shim; continuing with 64-bit shim");
+            let _ = fs::remove_file(&vk32_out);
+        }
+    } else {
+        tracing::warn!("clang/ld.lld unavailable; skipping Vulkan GPU profile proxy shims");
+    }
+
+    if !patch.idc_files.is_empty() {
+        let idc_dir = initrd_dir.join("gki-idc");
+        fs::create_dir_all(&idc_dir).map_err(|err| QemuError::io_path(&idc_dir, err))?;
+        for (name, content) in &patch.idc_files {
+            if name.contains('/') || name.contains("..") || !name.ends_with(".idc") {
+                return Err(QemuError::InitrdPatch(format!(
+                    "invalid .idc filename '{name}'"
+                )));
+            }
+            let dest = idc_dir.join(name);
+            fs::write(&dest, content).map_err(|err| QemuError::io_path(&dest, err))?;
+        }
+    }
+
+    let init_path = initrd_dir.join("init");
+    let orig_init =
+        fs::read_to_string(&init_path).map_err(|err| QemuError::io_path(&init_path, err))?;
+    let patched_init = patch_bliss16_init_script(&orig_init, patch)?;
+    fs::write(&init_path, patched_init).map_err(|err| QemuError::io_path(&init_path, err))?;
+
+    let tmp_out = parent.join(format!(
+        ".{}.tmp",
+        out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("initrd-gki61.img")
+    ));
+    let pack_res = pack_dir_to_cpio_gzip(&initrd_dir, &cpio, &gzip, &tmp_out);
+    if let Err(err) = pack_res {
+        let _ = fs::remove_file(&tmp_out);
+        return Err(err);
+    }
+    fs::rename(&tmp_out, out_path).map_err(|err| QemuError::io_path(out_path, err))?;
+    Ok(out_path.to_path_buf())
+}
+
+/// Downloads/verifies BlissOS 16.9.7 + clean GKI 6.1.182 and builds `initrd-gki61.img` in XDG cache.
+pub fn provision_bliss16_gki61(
+    paths: &AppPaths,
+    patch: &InitrdPatchConfig,
+    on_progress: &mut dyn FnMut(ProvisionProgress),
+) -> QemuResult<ProvisionedAssets> {
+    let iso_path = ensure_artifact(&paths.images_dir(), &BLISS16_ISO, on_progress)?;
+    let _stock_bzimage = ensure_artifact(&paths.kernels_dir(), &GKI61_BZIMAGE, on_progress)?;
+    let kernel_bzimage = resolve_kernel_bzimage(paths);
+    let kernel_initramfs = ensure_artifact(&paths.kernels_dir(), &GKI61_INITRAMFS, on_progress)?;
+
+    let runtime_dir = paths.runtime_cache_dir();
+    on_progress(ProvisionProgress {
+        stage: ProvisionStage::ExtractingIso,
+        artifact: "system.efs".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        fraction: 0.0,
+    });
+    let (system_efs, base_initrd) = extract_bliss16_from_iso(&iso_path, &runtime_dir)?;
+
+    let initrd_gki61 = runtime_dir.join("initrd-gki61.img");
+    if initrd_needs_rebuild(&initrd_gki61) {
+        on_progress(ProvisionProgress {
+            stage: ProvisionStage::BuildingInitrd,
+            artifact: "initrd-gki61.img".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            fraction: 0.0,
+        });
+        build_gki61_initrd(&base_initrd, &kernel_initramfs, &initrd_gki61, patch)?;
+    }
+
+    let teto_overlay = ensure_teto_overlay(paths, on_progress)?;
+
+    on_progress(ProvisionProgress {
+        stage: ProvisionStage::Completed,
+        artifact: "initrd-gki61.img".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        fraction: 1.0,
+    });
+
+    Ok(ProvisionedAssets {
+        iso_path,
+        kernel_bzimage,
+        kernel_initramfs,
+        system_efs,
+        base_initrd,
+        initrd_gki61,
+        teto_overlay,
+    })
+}
+
+/// Downloads/verifies the open-source Teto 16.0.0 Android 13 ARM64 native bridge bundle and
+/// builds a readonly 64 MB ext4 overlay image (`teto-overlay.img`) owned `0:0` when `fakeroot`
+/// is available. Returns immediately when the stamped overlay already exists.
+pub fn ensure_teto_overlay(
+    paths: &AppPaths,
+    on_progress: &mut dyn FnMut(ProvisionProgress),
+) -> QemuResult<PathBuf> {
+    let runtime_dir = paths.runtime_cache_dir();
+    fs::create_dir_all(&runtime_dir).map_err(|err| QemuError::io_path(&runtime_dir, err))?;
+    let out_img = runtime_dir.join(TETO_OVERLAY_FILENAME);
+    let stamp_path = runtime_dir.join(TETO_OVERLAY_STAMP);
+
+    if out_img.is_file() {
+        if let Ok(stamp) = fs::read_to_string(&stamp_path) {
+            if stamp.trim().eq_ignore_ascii_case(TETO_A13_BUNDLE.sha256) {
+                return Ok(out_img);
+            }
+        }
+    }
+
+    let teto_dir = paths.cache_dir.join("teto");
+    let zip_path = ensure_artifact(&teto_dir, &TETO_A13_BUNDLE, on_progress)?;
+
+    let bsdtar = require_tool("bsdtar")?;
+    let truncate = require_tool("truncate")?;
+    let mkfs = require_tool("mkfs.ext4")?;
+
+    let staging = tempdir_in(&runtime_dir).map_err(|err| QemuError::io_path(&runtime_dir, err))?;
+    run_checked(
+        Command::new(&bsdtar)
+            .arg("-xf")
+            .arg(&zip_path)
+            .arg("-C")
+            .arg(staging.path()),
+        "bsdtar",
+    )?;
+
+    let stage_root = staging.path().join("teto-a13");
+    let system_dir = stage_root.join("system");
+    if !system_dir.is_dir() {
+        return Err(QemuError::InitrdPatch(
+            "teto-a13-files.zip did not contain teto-a13/system/".to_string(),
+        ));
+    }
+
+    // Prepare dual-bridge mount points, placeholders, and compiled libqp_bridge.so dispatcher.
+    for rel in ["lib64/ndk64", "bin/ndk64", "lib", "etc"] {
+        let p = system_dir.join(rel);
+        fs::create_dir_all(&p).map_err(|err| QemuError::io_path(&p, err))?;
+    }
+    for rel in [
+        "lib/libqp_bridge.so",
+        "lib64/libndk_translation_iso.so",
+        "etc/ld.config.ndk64.txt",
+    ] {
+        let p = system_dir.join(rel);
+        if !p.exists() {
+            fs::write(&p, b"").map_err(|err| QemuError::io_path(&p, err))?;
+        }
+    }
+    let bridge_out = system_dir.join("lib64/libqp_bridge.so");
+    compile_qp_bridge(&bridge_out)?;
+
+    let vk2_out = system_dir.join("lib64/libvk2.so");
+    compile_qp_libvk2(&vk2_out)?;
+
+    set_teto_permissions(&system_dir)?;
+
+    // Build an isolated ext4 root containing only `system/` (omit tools/docs/snippets).
+    let img_root = staging.path().join("img_root");
+    fs::create_dir_all(&img_root).map_err(|err| QemuError::io_path(&img_root, err))?;
+    fs::rename(&system_dir, img_root.join("system"))
+        .map_err(|err| QemuError::io_path(img_root.join("system"), err))?;
+
+    let tmp_img = runtime_dir.join(format!(".{TETO_OVERLAY_FILENAME}.tmp"));
+    let build_res = (|| -> QemuResult<()> {
+        run_checked(
+            Command::new(&truncate)
+                .args(["-s", &format!("{TETO_OVERLAY_SIZE_MB}M")])
+                .arg(&tmp_img),
+            "truncate",
+        )?;
+        if let Ok(fakeroot) = which::which("fakeroot") {
+            let status = Command::new(&fakeroot)
+                .arg("--")
+                .arg("sh")
+                .arg("-c")
+                .arg("chown -R 0:0 \"$1\" && \"$2\" -q -F -L qp_teto -d \"$1\" \"$3\"")
+                .arg("qp-teto-mkfs")
+                .arg(&img_root)
+                .arg(&mkfs)
+                .arg(&tmp_img)
+                .status()
+                .map_err(QemuError::io)?;
+            if !status.success() {
+                return Err(QemuError::ExternalCommand {
+                    program: "fakeroot mkfs.ext4".to_string(),
+                    code: status.code(),
+                    detail: "failed to pack teto-overlay.img with root ownership".to_string(),
+                });
+            }
+        } else {
+            run_checked(
+                Command::new(&mkfs)
+                    .args(["-q", "-F", "-L", "qp_teto", "-d"])
+                    .arg(&img_root)
+                    .arg(&tmp_img),
+                "mkfs.ext4",
+            )?;
+        }
+        label_teto_overlay_selinux(&tmp_img, &img_root)?;
+        fs::rename(&tmp_img, &out_img).map_err(|err| QemuError::io_path(&out_img, err))?;
+        fs::write(&stamp_path, format!("{}\n", TETO_A13_BUNDLE.sha256))
+            .map_err(|err| QemuError::io_path(&stamp_path, err))?;
+        Ok(())
+    })();
+    if build_res.is_err() {
+        let _ = fs::remove_file(&tmp_img);
+    }
+    build_res?;
+    Ok(out_img)
+}
+
+fn compile_static_c_helper(src_name: &str, source: &str, out_path: &Path, label: &str) -> QemuResult<()> {
+    let work = tempdir().map_err(QemuError::io)?;
+    let src = work.path().join(src_name);
+    fs::write(&src, source).map_err(|err| QemuError::io_path(&src, err))?;
+
+    let mut last_err = None;
+    for candidate in ["gcc", "cc", "clang"] {
+        let Ok(cc) = which::which(candidate) else {
+            continue;
+        };
+        let mut cmd = Command::new(&cc);
+        cmd.args(["-O2", "-static", "-s"]).arg(&src).arg("-o").arg(out_path);
+        match run_checked(&mut cmd, label) {
+            Ok(()) => {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(out_path)
+                    .map_err(|err| QemuError::io_path(out_path, err))?
+                    .permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(out_path, perms)
+                    .map_err(|err| QemuError::io_path(out_path, err))?;
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        QemuError::InitrdPatch(format!("no static C compiler (gcc/cc/clang) available for {src_name}"))
+    }))
+}
+
+fn compile_qp_apk_label(out_path: &Path) -> QemuResult<()> {
+    compile_static_c_helper("qp_apk_label.c", QP_APK_LABEL_C_SOURCE, out_path, "compile-qp-apk-label")
+}
+
+fn compile_qp_wallpaper_gen(out_path: &Path) -> QemuResult<()> {
+    compile_static_c_helper(
+        "qp_wallpaper_gen.c",
+        QP_WALLPAPER_GEN_C_SOURCE,
+        out_path,
+        "compile-qp-wallpaper-gen",
+    )
+}
+
+fn compile_qp_vk_shim(target_triple: &str, out_path: &Path) -> QemuResult<()> {
+    let clang = require_tool("clang")?;
+    let _lld = require_tool("ld.lld")?;
+    let work = tempdir().map_err(QemuError::io)?;
+
+    let stubs = [
+        (
+            "libc.so",
+            "#include <stddef.h>\n\
+             #include <stdint.h>\n\
+             int open(const char *p, int f, ...) { return -1; }\n\
+             long read(int fd, void *b, size_t c) { return -1; }\n\
+             int close(int fd) { return 0; }\n\
+             uint32_t getuid(void) { return 0; }\n\
+             void *memcpy(void *d, const void *s, size_t n) { return d; }\n\
+             void *memset(void *d, int c, size_t n) { return d; }\n\
+             size_t strlen(const char *s) { return 0; }\n\
+             int strcmp(const char *a, const char *b) { return 0; }\n\
+             int strncmp(const char *a, const char *b, size_t n) { return 0; }\n",
+        ),
+        (
+            "libdl.so",
+            "void *dlopen(const char *f, int fl) { return (void*)0; }\n\
+             void *dlsym(void *h, const char *s) { return (void*)0; }\n\
+             const char *dlerror(void) { return \"\"; }\n",
+        ),
+    ];
+
+    for (soname, code) in stubs {
+        let src = work.path().join(format!("{soname}.c"));
+        let dst = work.path().join(soname);
+        fs::write(&src, code).map_err(|err| QemuError::io_path(&src, err))?;
+        run_checked(
+            Command::new(&clang)
+                .args([
+                    "-target",
+                    target_triple,
+                    "-fPIC",
+                    "-shared",
+                    "-nostdlib",
+                    "-fuse-ld=lld",
+                ])
+                .arg(format!("-Wl,-soname,{soname}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&dst),
+            "clang-vk-stub",
+        )?;
+    }
+
+    let shim_src = work.path().join("qp_vk_shim.c");
+    fs::write(&shim_src, QP_VK_SHIM_C_SOURCE)
+        .map_err(|err| QemuError::io_path(&shim_src, err))?;
+    run_checked(
+        Command::new(&clang)
+            .args([
+                "-target",
+                target_triple,
+                "-fPIC",
+                "-O2",
+                "-shared",
+                "-nostdlib",
+                "-fuse-ld=lld",
+                "-Wl,-soname,vulkan.adreno.so",
+            ])
+            .arg(format!("-L{}", work.path().display()))
+            .arg(&shim_src)
+            .args(["-lc", "-ldl", "-o"])
+            .arg(out_path),
+        "clang-qp-vk-shim",
+    )?;
+    Ok(())
+}
+
+fn compile_qp_bridge(out_path: &Path) -> QemuResult<()> {
+    let clang = require_tool("clang")?;
+    let _lld = require_tool("ld.lld")?;
+    let work = tempdir().map_err(QemuError::io)?;
+
+    let stubs = [
+        (
+            "libc.so",
+            "int open(const char *p, int f, ...) { return -1; }\n\
+             long read(int fd, void *b, unsigned long c) { return -1; }\n\
+             int close(int fd) { return 0; }\n\
+             void *memcpy(void *d, const void *s, unsigned long n) { return d; }\n\
+             void *memset(void *d, int c, unsigned long n) { return d; }\n\
+             unsigned long strlen(const char *s) { return 0; }\n\
+             int strcmp(const char *a, const char *b) { return 0; }\n\
+             int strncmp(const char *a, const char *b, unsigned long n) { return 0; }\n\
+             char *strchr(const char *s, int c) { return (char*)0; }\n",
+        ),
+        (
+            "libdl.so",
+            "void *dlopen(const char *f, int fl) { return (void*)0; }\n\
+             void *dlsym(void *h, const char *s) { return (void*)0; }\n\
+             const char *dlerror(void) { return \"\"; }\n",
+        ),
+        (
+            "liblog.so",
+            "int __android_log_print(int p, const char *t, const char *f, ...) { return 0; }\n",
+        ),
+    ];
+
+    for (soname, code) in stubs {
+        let src = work.path().join(format!("{soname}.c"));
+        let dst = work.path().join(soname);
+        fs::write(&src, code).map_err(|err| QemuError::io_path(&src, err))?;
+        run_checked(
+            Command::new(&clang)
+                .args([
+                    "-target",
+                    "x86_64-linux-android33",
+                    "-fPIC",
+                    "-shared",
+                    "-nostdlib",
+                    "-fuse-ld=lld",
+                ])
+                .arg(format!("-Wl,-soname,{soname}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&dst),
+            "clang-stub",
+        )?;
+    }
+
+    let bridge_src = work.path().join("qp_bridge.c");
+    fs::write(&bridge_src, QP_BRIDGE_C_SOURCE)
+        .map_err(|err| QemuError::io_path(&bridge_src, err))?;
+    run_checked(
+        Command::new(&clang)
+            .args([
+                "-target",
+                "x86_64-linux-android33",
+                "-fPIC",
+                "-O2",
+                "-shared",
+                "-nostdlib",
+                "-fuse-ld=lld",
+                "-Wl,-soname,libqp_bridge.so",
+            ])
+            .arg(format!("-L{}", work.path().display()))
+            .arg(&bridge_src)
+            .args(["-lc", "-ldl", "-llog", "-o"])
+            .arg(out_path),
+        "clang-qp-bridge",
+    )?;
+    Ok(())
+}
+
+// Stubs for Vulkan 1.4 symbols absent on Android 13 plus Android 14+ NDK symbols referenced by
+// Teto 16.0.0 proxy libraries via DT_NEEDED (libvk2.so is linked by all libberberis_proxy_*.so).
+const QP_LIBVK2_C_SOURCE: &str = r#"
+void vkCmdBindDescriptorSets2(void) {}
+void vkCmdPushConstants2(void) {}
+void vkCmdPushDescriptorSet(void) {}
+void vkCmdPushDescriptorSet2(void) {}
+void vkCmdPushDescriptorSetWithTemplate2(void) {}
+void vkCmdSetRenderingAttachmentLocations(void) {}
+void vkCmdSetRenderingInputAttachmentIndices(void) {}
+int vkCopyImageToImage(void) { return -8; }
+int vkCopyImageToMemory(void) { return -8; }
+int vkCopyMemoryToImage(void) { return -8; }
+void vkGetDeviceImageSubresourceLayout(void) {}
+void vkGetImageSubresourceLayout2(void) {}
+void vkGetRenderingAreaGranularity(void) {}
+int vkMapMemory2(void) { return -8; }
+void vkTransitionImageLayout(void) {}
+int vkUnmapMemory2(void) { return -8; }
+
+int ACameraManager_openSharedCamera(void *manager, const char *camera_id,
+                                    void *callback, void **device,
+                                    unsigned char *is_primary_client) {
+    (void)manager;
+    (void)camera_id;
+    (void)callback;
+    if (device) {
+        *device = (void *)0;
+    }
+    if (is_primary_client) {
+        *is_primary_client = 0;
+    }
+    return -10011; /* ACAMERA_ERROR_UNSUPPORTED_OPERATION */
+}
+"#;
+
+const QP_LIBVK2_VERSION_SCRIPT: &str = r#"LIBCAMERA2NDK {
+    global:
+        ACameraManager_openSharedCamera;
+};
+"#;
+
+fn compile_qp_libvk2(out_path: &Path) -> QemuResult<()> {
+    let clang = require_tool("clang")?;
+    let _lld = require_tool("ld.lld")?;
+    let work = tempdir().map_err(QemuError::io)?;
+    let src = work.path().join("libvk2.c");
+    let map = work.path().join("libvk2.map");
+    fs::write(&src, QP_LIBVK2_C_SOURCE).map_err(|err| QemuError::io_path(&src, err))?;
+    fs::write(&map, QP_LIBVK2_VERSION_SCRIPT).map_err(|err| QemuError::io_path(&map, err))?;
+    run_checked(
+        Command::new(&clang)
+            .args([
+                "-target",
+                "x86_64-linux-android33",
+                "-fPIC",
+                "-O2",
+                "-shared",
+                "-nostdlib",
+                "-fuse-ld=lld",
+                "-Wl,-soname,libvk2.so",
+            ])
+            .arg(format!("-Wl,--version-script={}", map.display()))
+            .arg(&src)
+            .args(["-o"])
+            .arg(out_path),
+        "clang-qp-libvk2",
+    )?;
+    Ok(())
+}
+
+fn label_teto_overlay_selinux(img_path: &Path, img_root: &Path) -> QemuResult<()> {
+    let Ok(debugfs) = which::which("debugfs") else {
+        return Ok(());
+    };
+    let mut cmds = String::from("ea_set / security.selinux u:object_r:system_file:s0\\000\n");
+    fn walk_labels(base: &Path, cur: &Path, cmds: &mut String) -> QemuResult<()> {
+        for entry in fs::read_dir(cur).map_err(|err| QemuError::io_path(cur, err))? {
+            let entry = entry.map_err(|err| QemuError::io_path(cur, err))?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| QemuError::InitrdPatch("failed to strip teto img root".to_string()))?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.contains('"') || rel_str.contains('\n') {
+                continue;
+            }
+            let is_lib_so = (rel_str.starts_with("system/lib/") || rel_str.starts_with("system/lib64/"))
+                && rel_str.ends_with(".so")
+                && path.is_file();
+            let ctx = if is_lib_so {
+                "u:object_r:system_lib_file:s0\\000"
+            } else {
+                "u:object_r:system_file:s0\\000"
+            };
+            cmds.push_str(&format!("ea_set \"/{rel_str}\" security.selinux {ctx}\n"));
+            if path.is_dir() {
+                walk_labels(base, &path, cmds)?;
+            }
+        }
+        Ok(())
+    }
+    walk_labels(img_root, img_root, &mut cmds)?;
+
+    let work = tempdir().map_err(QemuError::io)?;
+    let cmd_file = work.path().join("selinux.debugfs");
+    fs::write(&cmd_file, cmds).map_err(|err| QemuError::io_path(&cmd_file, err))?;
+    run_checked(
+        Command::new(&debugfs)
+            .arg("-w")
+            .arg("-f")
+            .arg(&cmd_file)
+            .arg(img_path),
+        "debugfs-selinux",
+    )?;
+    Ok(())
+}
+
+fn set_teto_permissions(dir: &Path) -> QemuResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in fs::read_dir(dir).map_err(|err| QemuError::io_path(dir, err))? {
+        let entry = entry.map_err(|err| QemuError::io_path(dir, err))?;
+        let path = entry.path();
+        if path.is_dir() {
+            set_teto_permissions(&path)?;
+            let mut perms = fs::metadata(&path)
+                .map_err(|err| QemuError::io_path(&path, err))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).map_err(|err| QemuError::io_path(&path, err))?;
+        } else if path.is_file() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let mode = if name.ends_with(".so") || name == "linker64" || name == "app_process64" {
+                0o755
+            } else {
+                0o644
+            };
+            let mut perms = fs::metadata(&path)
+                .map_err(|err| QemuError::io_path(&path, err))?
+                .permissions();
+            perms.set_mode(mode);
+            fs::set_permissions(&path, perms).map_err(|err| QemuError::io_path(&path, err))?;
+        }
+    }
+    Ok(())
+}
+
+fn mkfs_ext4_userdata_args(target: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "-F".into(),
+        "-O".into(),
+        "project,quota".into(),
+        "-L".into(),
+        "QP_DATA".into(),
+        target.as_os_str().to_os_string(),
+    ]
+}
+
+/// Creates a sparse ext4 userdata image (`mkfs.ext4 -F -O project,quota -L QP_DATA`).
+pub fn create_sparse_userdata(path: &Path, size_gb: u64) -> QemuResult<()> {
+    let truncate = require_tool("truncate")?;
+    let mkfs = require_tool("mkfs.ext4")?;
+    let size_gb = size_gb.max(1);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| QemuError::io_path(parent, err))?;
+
+    let tmp_path = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("userdata.ext4")
+    ));
+    let res = (|| -> QemuResult<()> {
+        run_checked(
+            Command::new(&truncate)
+                .arg("-s")
+                .arg(format!("{size_gb}G"))
+                .arg(&tmp_path),
+            "truncate",
+        )?;
+        run_checked(
+            Command::new(&mkfs).args(mkfs_ext4_userdata_args(&tmp_path)),
+            "mkfs.ext4",
+        )?;
+        fs::rename(&tmp_path, path).map_err(|err| QemuError::io_path(path, err))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+/// Ensures an existing `userdata.ext4` enables ext4 `project` and `quota` features required by
+/// `vold` `fixupAppDir` and Unity 6000 scoped storage. Returns `Ok(true)` if modified.
+pub fn ensure_userdata_project_quota(path: &Path) -> QemuResult<bool> {
+    let tune2fs = require_tool("tune2fs")?;
+    let out = Command::new(&tune2fs)
+        .arg("-l")
+        .arg(path)
+        .output()
+        .map_err(QemuError::io)?;
+    if !out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "tune2fs".to_string(),
+            code: out.status.code(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let superblock = String::from_utf8_lossy(&out.stdout);
+    let features = superblock
+        .lines()
+        .find_map(|line| line.strip_prefix("Filesystem features:"))
+        .unwrap_or("");
+    let has_project = features.split_whitespace().any(|f| f == "project");
+    let has_quota = features.split_whitespace().any(|f| f == "quota");
+    if has_project && has_quota {
+        return Ok(false);
+    }
+    run_checked(
+        Command::new(&tune2fs)
+            .arg("-O")
+            .arg("project,quota")
+            .arg(path),
+        "tune2fs",
+    )?;
+    tracing::info!(path = %path.display(), "enabled ext4 project,quota on userdata image");
+    Ok(true)
+}
+
+/// Rebuilds `initrd-gki61.img` atomically if its schema marker is outdated and cached inputs exist.
+/// Returns `Ok(true)` if rebuilt, `Ok(false)` if already current or inputs are absent.
+pub fn ensure_initrd_current(paths: &AppPaths, patch: &InitrdPatchConfig) -> QemuResult<bool> {
+    let runtime_dir = paths.runtime_cache_dir();
+    let initrd_gki61 = runtime_dir.join("initrd-gki61.img");
+    if !initrd_needs_rebuild(&initrd_gki61) {
+        return Ok(false);
+    }
+    let base_initrd = runtime_dir.join("initrd.img");
+    let kernel_initramfs = paths.kernels_dir().join(GKI61_INITRAMFS.filename);
+    if base_initrd.is_file() && kernel_initramfs.is_file() {
+        build_gki61_initrd(&base_initrd, &kernel_initramfs, &initrd_gki61, patch)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Returns `true` if `path` is missing, unreadable, or lacks `INITRD_SCHEMA_MARKER_REL`.
+pub fn initrd_needs_rebuild(path: &Path) -> bool {
+    if !path.is_file() {
+        return true;
+    }
+    let Ok(gzip) = require_tool("gzip") else {
+        return true;
+    };
+    let Ok(cpio) = require_tool("cpio") else {
+        return true;
+    };
+    let mut gzip_child = match Command::new(&gzip)
+        .args(["-dc"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(?err, path = %path.display(), "failed to inspect existing initrd");
+            return true;
+        }
+    };
+    let Some(gzip_stdout) = gzip_child.stdout.take() else {
+        let _ = gzip_child.wait();
+        return true;
+    };
+    let cpio_out = match Command::new(&cpio)
+        .args(["-t", "--quiet"])
+        .stdin(gzip_stdout)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::warn!(?err, path = %path.display(), "failed to list existing initrd entries");
+            let _ = gzip_child.wait();
+            return true;
+        }
+    };
+    let gzip_status = match gzip_child.wait() {
+        Ok(status) => status,
+        Err(_) => return true,
+    };
+    if !gzip_status.success() || !cpio_out.status.success() {
+        tracing::warn!(
+            path = %path.display(),
+            gzip_ok = gzip_status.success(),
+            cpio_ok = cpio_out.status.success(),
+            "existing initrd archive unreadable; scheduling rebuild"
+        );
+        return true;
+    }
+    let listing = String::from_utf8_lossy(&cpio_out.stdout);
+    let has_marker = listing
+        .lines()
+        .any(|line| line.trim_start_matches("./") == INITRD_SCHEMA_MARKER_REL);
+    if !has_marker {
+        tracing::info!(
+            path = %path.display(),
+            version = INITRD_SCHEMA_VERSION,
+            "existing initrd predates schema marker; rebuilding"
+        );
+    }
+    !has_marker
+}
+
+/// Clones a stopped instance's disk using sparse-preserving reflink copy when supported.
+pub fn clone_instance_disk(src: &Path, dst: &Path) -> QemuResult<()> {
+    let cp = require_tool("cp")?;
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| QemuError::io_path(parent, err))?;
+    let tmp = parent.join(format!(
+        ".{}.clone",
+        dst.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("userdata.ext4")
+    ));
+    let res = run_checked(
+        Command::new(&cp)
+            .arg("--sparse=always")
+            .arg("--reflink=auto")
+            .arg(src)
+            .arg(&tmp),
+        "cp",
+    )
+    .and_then(|()| fs::rename(&tmp, dst).map_err(|err| QemuError::io_path(dst, err)));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Punches zeroed holes in a sparse disk image via `fallocate --dig-holes` and returns bytes freed.
+pub fn compact_sparse_disk(path: &Path) -> QemuResult<u64> {
+    let fallocate = require_tool("fallocate")?;
+    let before = fs::metadata(path)
+        .map_err(|err| QemuError::io_path(path, err))?
+        .blocks()
+        * 512;
+    run_checked(
+        Command::new(&fallocate).arg("--dig-holes").arg(path),
+        "fallocate",
+    )?;
+    let after = fs::metadata(path)
+        .map_err(|err| QemuError::io_path(path, err))?
+        .blocks()
+        * 512;
+    Ok(before.saturating_sub(after))
+}
+
+/// Archives an instance data directory to a sparse-aware `.tar.zst` backup atomically.
+pub fn backup_userdata_tar_zst(instance_data_dir: &Path, archive_path: &Path) -> QemuResult<()> {
+    let tar = require_tool("tar")?;
+    let zstd = require_tool("zstd")?;
+    let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| QemuError::io_path(parent, err))?;
+
+    let tmp_out = parent.join(format!(
+        ".{}.tmp",
+        archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.tar.zst")
+    ));
+
+    let res = (|| -> QemuResult<()> {
+        let mut tar_child = Command::new(&tar)
+            .arg("--sparse")
+            .arg("-C")
+            .arg(instance_data_dir)
+            .arg("-cf")
+            .arg("-")
+            .arg(".")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+        let tar_stdout = tar_child
+            .stdout
+            .take()
+            .ok_or_else(|| QemuError::ExternalCommand {
+                program: "tar".to_string(),
+                code: None,
+                detail: "missing tar stdout pipe".to_string(),
+            })?;
+
+        let out_file = File::create(&tmp_out).map_err(|err| QemuError::io_path(&tmp_out, err))?;
+        let zstd_child = Command::new(&zstd)
+            .arg("-T0")
+            .arg("-3")
+            .arg("-q")
+            .arg("-f")
+            .stdin(tar_stdout)
+            .stdout(out_file)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+        let zstd_out = zstd_child.wait_with_output().map_err(QemuError::io)?;
+        let tar_out = tar_child.wait_with_output().map_err(QemuError::io)?;
+
+        if !tar_out.status.success() {
+            return Err(QemuError::ExternalCommand {
+                program: "tar".to_string(),
+                code: tar_out.status.code(),
+                detail: String::from_utf8_lossy(&tar_out.stderr).trim().to_string(),
+            });
+        }
+        if !zstd_out.status.success() {
+            return Err(QemuError::ExternalCommand {
+                program: "zstd".to_string(),
+                code: zstd_out.status.code(),
+                detail: String::from_utf8_lossy(&zstd_out.stderr).trim().to_string(),
+            });
+        }
+        fs::rename(&tmp_out, archive_path).map_err(|err| QemuError::io_path(archive_path, err))?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_out);
+    }
+    res
+}
+
+/// Restores a `.tar.zst` backup into `instance_data_dir` with path-traversal validation and
+/// atomic rollback if extraction or swap fails.
+pub fn restore_userdata_tar_zst(archive_path: &Path, instance_data_dir: &Path) -> QemuResult<()> {
+    let tar = require_tool("tar")?;
+    let zstd = require_tool("zstd")?;
+    validate_tar_zst_entries(&tar, &zstd, archive_path)?;
+
+    let parent = instance_data_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| QemuError::io_path(parent, err))?;
+    let staging = tempdir_in(parent).map_err(|err| QemuError::io_path(parent, err))?;
+
+    let mut zstd_child = Command::new(&zstd)
+        .arg("-dc")
+        .arg(archive_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+    let zstd_stdout = zstd_child
+        .stdout
+        .take()
+        .ok_or_else(|| QemuError::ExternalCommand {
+            program: "zstd".to_string(),
+            code: None,
+            detail: "missing zstd stdout pipe".to_string(),
+        })?;
+
+    let tar_out = Command::new(&tar)
+        .arg("--sparse")
+        .arg("--no-same-owner")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(staging.path())
+        .stdin(zstd_stdout)
+        .output()
+        .map_err(QemuError::io)?;
+    let zstd_out = zstd_child.wait_with_output().map_err(QemuError::io)?;
+
+    if !zstd_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "zstd".to_string(),
+            code: zstd_out.status.code(),
+            detail: String::from_utf8_lossy(&zstd_out.stderr).trim().to_string(),
+        });
+    }
+    if !tar_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "tar".to_string(),
+            code: tar_out.status.code(),
+            detail: String::from_utf8_lossy(&tar_out.stderr).trim().to_string(),
+        });
+    }
+
+    let backup_old = parent.join(format!(
+        ".{}.restore-bak",
+        instance_data_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("instance")
+    ));
+    if backup_old.exists() {
+        let _ = fs::remove_dir_all(&backup_old);
+    }
+
+    let had_existing = instance_data_dir.exists();
+    if had_existing {
+        fs::rename(instance_data_dir, &backup_old)
+            .map_err(|err| QemuError::io_path(instance_data_dir, err))?;
+    }
+
+    let staging_path = staging.keep();
+    if let Err(err) = fs::rename(&staging_path, instance_data_dir) {
+        if had_existing {
+            if let Err(rb_err) = fs::rename(&backup_old, instance_data_dir) {
+                tracing::error!(?rb_err, "failed to roll back instance data directory");
+            }
+        }
+        let _ = fs::remove_dir_all(&staging_path);
+        return Err(QemuError::io_path(instance_data_dir, err));
+    }
+
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_old);
+    }
+    Ok(())
+}
+
+fn validate_tar_zst_entries(tar: &Path, zstd: &Path, archive_path: &Path) -> QemuResult<()> {
+    let mut zstd_child = Command::new(zstd)
+        .arg("-dc")
+        .arg(archive_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+    let zstd_stdout = zstd_child
+        .stdout
+        .take()
+        .ok_or_else(|| QemuError::ExternalCommand {
+            program: "zstd".to_string(),
+            code: None,
+            detail: "missing zstd stdout pipe".to_string(),
+        })?;
+
+    let list_out = Command::new(tar)
+        .arg("-tf")
+        .arg("-")
+        .stdin(zstd_stdout)
+        .output()
+        .map_err(QemuError::io)?;
+    let zstd_out = zstd_child.wait_with_output().map_err(QemuError::io)?;
+
+    if !zstd_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "zstd".to_string(),
+            code: zstd_out.status.code(),
+            detail: String::from_utf8_lossy(&zstd_out.stderr).trim().to_string(),
+        });
+    }
+    if !list_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "tar".to_string(),
+            code: list_out.status.code(),
+            detail: String::from_utf8_lossy(&list_out.stderr).trim().to_string(),
+        });
+    }
+
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for entry in listing.lines() {
+        if !is_safe_archive_entry(entry) {
+            return Err(QemuError::PathTraversal {
+                entry: entry.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_archive_entry(entry: &str) -> bool {
+    let path = Path::new(entry);
+    if path.is_absolute() {
+        return false;
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_prop_line(key: &str, value: &str) -> QemuResult<()> {
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(QemuError::InitrdPatch(format!("invalid property key '{key}'")));
+    }
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return Err(QemuError::InitrdPatch(format!(
+            "property value for '{key}' contains illegal control character"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_ko_files(dir: &Path, out: &mut HashMap<String, PathBuf>) -> QemuResult<()> {
+    for entry in fs::read_dir(dir).map_err(|err| QemuError::io_path(dir, err))? {
+        let entry = entry.map_err(|err| QemuError::io_path(dir, err))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ko_files(&path, out)?;
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".ko") {
+                out.entry(name.to_string()).or_insert(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pipe_decompress_to_cpio(
+    decomp: &Path,
+    decomp_args: &[&str],
+    archive: &Path,
+    cpio: &Path,
+    cpio_args: &[&str],
+    dest_dir: &Path,
+) -> QemuResult<()> {
+    let mut dec_child = Command::new(decomp)
+        .args(decomp_args)
+        .arg(archive)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+    let dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| QemuError::ExternalCommand {
+            program: decomp.display().to_string(),
+            code: None,
+            detail: "missing decompressor stdout pipe".to_string(),
+        })?;
+
+    let cpio_out = Command::new(cpio)
+        .args(cpio_args)
+        .current_dir(dest_dir)
+        .stdin(dec_stdout)
+        .output()
+        .map_err(QemuError::io)?;
+    let dec_out = dec_child.wait_with_output().map_err(QemuError::io)?;
+
+    if !dec_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: decomp.display().to_string(),
+            code: dec_out.status.code(),
+            detail: String::from_utf8_lossy(&dec_out.stderr).trim().to_string(),
+        });
+    }
+    if !cpio_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: cpio.display().to_string(),
+            code: cpio_out.status.code(),
+            detail: String::from_utf8_lossy(&cpio_out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn pack_dir_to_cpio_gzip(dir: &Path, cpio: &Path, gzip: &Path, out_path: &Path) -> QemuResult<()> {
+    let mut file_list = Vec::new();
+    collect_relative_paths(dir, Path::new("."), &mut file_list)?;
+    file_list.sort();
+
+    let mut cpio_child = Command::new(cpio)
+        .args(["-H", "newc", "-o", "--quiet"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+    let mut cpio_stdin = cpio_child
+        .stdin
+        .take()
+        .ok_or_else(|| QemuError::ExternalCommand {
+            program: "cpio".to_string(),
+            code: None,
+            detail: "missing cpio stdin pipe".to_string(),
+        })?;
+    let cpio_stdout = cpio_child
+        .stdout
+        .take()
+        .ok_or_else(|| QemuError::ExternalCommand {
+            program: "cpio".to_string(),
+            code: None,
+            detail: "missing cpio stdout pipe".to_string(),
+        })?;
+
+    let out_file = File::create(out_path).map_err(|err| QemuError::io_path(out_path, err))?;
+    let gzip_child = Command::new(gzip)
+        .arg("-1")
+        .stdin(cpio_stdout)
+        .stdout(out_file)
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| QemuError::SpawnFailed(err.to_string()))?;
+
+    let mut write_err = None;
+    for rel in &file_list {
+        if let Err(err) = writeln!(cpio_stdin, "{}", rel.display()) {
+            write_err = Some(err);
+            break;
+        }
+    }
+    drop(cpio_stdin);
+
+    let gzip_out = gzip_child.wait_with_output().map_err(QemuError::io)?;
+    let cpio_out = cpio_child.wait_with_output().map_err(QemuError::io)?;
+
+    if let Some(err) = write_err {
+        return Err(QemuError::io(err));
+    }
+    if !cpio_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "cpio".to_string(),
+            code: cpio_out.status.code(),
+            detail: String::from_utf8_lossy(&cpio_out.stderr).trim().to_string(),
+        });
+    }
+    if !gzip_out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: "gzip".to_string(),
+            code: gzip_out.status.code(),
+            detail: String::from_utf8_lossy(&gzip_out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_relative_paths(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> QemuResult<()> {
+    let full = if rel == Path::new(".") {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    out.push(rel.to_path_buf());
+    let meta = fs::symlink_metadata(&full).map_err(|err| QemuError::io_path(&full, err))?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&full).map_err(|err| QemuError::io_path(&full, err))? {
+        let entry = entry.map_err(|err| QemuError::io_path(&full, err))?;
+        let child_rel = if rel == Path::new(".") {
+            PathBuf::from(entry.file_name())
+        } else {
+            rel.join(entry.file_name())
+        };
+        let child_meta =
+            fs::symlink_metadata(entry.path()).map_err(|err| QemuError::io_path(entry.path(), err))?;
+        if child_meta.is_dir() {
+            collect_relative_paths(root, &child_rel, out)?;
+        } else {
+            out.push(child_rel);
+        }
+    }
+    Ok(())
+}
+
+fn require_tool(name: &'static str) -> QemuResult<PathBuf> {
+    which::which(name).map_err(|_| QemuError::MissingHostTool { tool: name })
+}
+
+fn run_checked(cmd: &mut Command, program: &str) -> QemuResult<()> {
+    let out = cmd.output().map_err(QemuError::io)?;
+    if !out.status.success() {
+        return Err(QemuError::ExternalCommand {
+            program: program.to_string(),
+            code: out.status.code(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_verification_matches_and_rejects_mismatch() {
+        let tmp = tempdir().expect("tempdir");
+        let file = tmp.path().join("sample.bin");
+        fs::write(&file, b"qemuplay").expect("write");
+
+        let digest = sha256_file(&file).expect("digest");
+        assert!(verify_sha256(&file, &digest).expect("verify ok"));
+        assert!(!verify_sha256(&file, "0000").expect("verify mismatch"));
+    }
+
+    #[test]
+    fn gki61_module_list_has_14_unique_virtio_modules() {
+        assert_eq!(REQUIRED_GKI61_MODULES.len(), 14);
+        let mut sorted = REQUIRED_GKI61_MODULES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 14);
+        assert!(REQUIRED_GKI61_MODULES.contains(&"virtio_snd.ko"));
+        assert!(REQUIRED_GKI61_MODULES.contains(&"virtio-rng.ko"));
+        assert!(REQUIRED_GKI61_MODULES.contains(&"virtio_input.ko"));
+    }
+
+    #[test]
+    fn init_patch_injects_modules_hardening_nop_guards_and_excludes_vendor_build_prop() {
+        let fake_init = "\
+device_information()\n{\n\techo orig\n}\n\
+cd /\nwhile :; do\n\tcheck_root /dev/sda\n\techo -n .\ndone\n\
+bliss_feature\ndevice_information\n\
+exec ${SWITCH:-switch_root} /android /init\n";
+        let patch = InitrdPatchConfig {
+            extra_device_props: vec![("ro.custom.flag".to_string(), "1".to_string())],
+            idc_files: vec![(
+                "Vendor_0627_Product_0003.idc".to_string(),
+                "touch.deviceType = touchScreen\n".to_string(),
+            )],
+        };
+        let once = patch_bliss16_init_script(fake_init, &patch).expect("patch once");
+
+        // Function definition must remain untouched; only the call site is replaced.
+        assert!(once.contains("device_information()\n{\n\techo orig\n}"));
+        assert!(once.contains(INIT_PATCH_MARKER));
+        assert!(once.contains("if [ ! -d /sys/bus/virtio/drivers/virtio_blk ]; then"));
+        assert!(once.contains("insmod /gki-mods/virtio_snd.ko"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("tcp_congestion_control"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("sched_min_granularity_ns"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/sys/block/vd*/queue"));
+        assert!(once.contains("mount -t erofs -o ro /dev/vdb /sfs"));
+
+        // Dynamic Android 13 profile script, Vulkan proxy setup, and foreground watcher.
+        assert!(once.contains("/gki-mods/qp_profile_apply.sh"));
+        assert!(once.contains("vulkan.adreno64.so"));
+        assert!(once.contains("vulkan.adreno32.so"));
+        assert!(once.contains("mounted Adreno Vulkan proxy"));
+        assert!(once.contains("ro.custom.flag=1"));
+        assert!(once.contains("if ! grep -q \"QP_DEV_ADB=1\" /proc/cmdline; then"));
+        assert!(once.contains("echo \"ro.adb.secure=1\" >> /tmp/device.prop"));
+        assert!(once.contains("echo \"persist.sys.usb.config=none\" >> /tmp/device.prop"));
+        assert!(once.contains("/gki-idc/*.idc"));
+
+        // Guarded 6-byte NOP patch targets and chmod 0644.
+        for (src, dst, off, expected) in GUARDED_NOP6_PATCHES {
+            assert!(once.contains(&format!(
+                "qp_patch_so_nop6 \"{src}\" \"{dst}\" {off} \"{expected}\""
+            )));
+        }
+        assert!(once.contains("busybox od -An -tx1 -j \"$off\" -N 6 \"$src\""));
+        assert!(once.contains("busybox printf '\\220\\220\\220\\220\\220\\220'"));
+        assert!(once.contains("busybox chmod 0644 \"$dst\""));
+        assert!(once.contains("909090909090"));
+
+        // Android init property trigger notifying QemuPlay over serial without ADB.
+        assert!(once.contains("on property:sys.boot_completed=1"));
+        assert!(once.contains("QP_BOOT_COMPLETED sys.boot_completed=1"));
+        assert!(once.contains("service qp_proc_spoof /system/bin/sh /data/local/tmp/qp_proc_spoof.sh"));
+        assert!(once.contains("exec_start qp_proc_spoof"));
+        assert!(once.contains("service qp_fg_watch /system/bin/sh /data/local/tmp/qp_fg_watch.sh"));
+        assert!(once.contains("start qp_fg_watch"));
+        assert!(once.contains("qp_bootanimation.zip"));
+        assert!(once.contains("/android/system/media/bootanimation.zip"));
+        assert!(once.contains("QemuPlayLauncherOverlay.apk"));
+        assert!(once.contains("QemuPlaySettingsOverlay.apk"));
+        assert!(once.contains("QemuPlayFrameworkOverlay.apk"));
+        assert!(once.contains("/android/system/product/overlay"));
+        assert!(once.contains("mounted QemuPlay RRO overlays"));
+        assert!(once.contains("qp_wallpaper.png"));
+        assert!(once.contains("qp_wallpaper_gen"));
+        assert!(once.contains("qp_emblem.png"));
+        assert!(once.contains(".qp_wallpaper_state"));
+        assert!(once.contains("QP_BRIDGE=teto"));
+        assert!(once.contains("ro.dalvik.vm.native.bridge=libqp_bridge.so"));
+        assert!(once.contains("ro.dalvik.vm.isa.arm=x86"));
+        assert!(once.contains("ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi"));
+        assert!(once.contains("ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi"));
+        assert!(once.contains("ro.berberis.flags=android-mmap-noreserve"));
+        assert!(once.contains("log.tag.berberis=W"));
+        assert!(once.contains("persist.log.tag.berberis=W"));
+        assert!(once.contains("log.tag.android.hardware.thermal@2.0-service.intel=S"));
+        assert!(once.contains("libndk_translation_iso.so"));
+        assert!(once.contains("ndk64/linker64"));
+        assert!(once.contains("ld.config.ndk64.txt"));
+        assert!(once.contains("QP_BRIDGE_RULES="));
+        assert!(once.contains("qp_proc_spoof.sh"));
+        assert!(once.contains("qp_post_boot.sh"));
+        assert!(once.contains("qp_fg_watch.sh"));
+        assert!(once.contains("qp_poweroff.sh"));
+        assert!(once.contains("start qp_poweroff"));
+        assert!(QP_POWEROFF_SCRIPT.contains("QP_ACPI_POWEROFF"));
+        assert!(QP_POWEROFF_SCRIPT.contains("sys.powerctl shutdown,userrequested"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("/dev/.qp_realproc"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("/proc/meminfo"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("/proc/cpuinfo"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("/linkerconfig/*/ld.config.txt"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("0xd46"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("0xd05"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("locksettings set-disabled true"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("MIN_RR="));
+        assert!(QP_POST_BOOT_SCRIPT.contains("wm dismiss-keyguard"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("dumpsys battery set level 100"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("dumpsys battery set ac 1"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("dumpsys battery set status 5"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("dumpsys battery set health 2"));
+        let lvl_pos = QP_POST_BOOT_SCRIPT.find("dumpsys battery set level 100").expect("battery level");
+        let ac_pos = QP_POST_BOOT_SCRIPT.find("dumpsys battery set ac 1").expect("battery ac");
+        let pres_pos = QP_POST_BOOT_SCRIPT.find("dumpsys battery set present 1").expect("battery present");
+        assert!(ac_pos < pres_pos && lvl_pos < pres_pos, "must set ac/level before present=1");
+        assert!(QP_POST_BOOT_SCRIPT.contains("bat=${BAT_LVL}"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/dev/.qp_realproc/cmdline"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/proc/cmdline"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/proc/modules"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/proc/bus/input/devices"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("window_animation_scale 0"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("org.blissroms.aboutbliss"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("org.lineageos.updater"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("org.blisslabs.blissos.backgrounds"));
+        assert!(QP_POST_BOOT_SCRIPT.contains(".qp_grid_v1"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("com.android.launcher3.grid_control/default_grid"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("name:s:6_by_5"));
+        assert!(QP_POST_BOOT_SCRIPT.contains(".qp_notif_defaults_v1"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("heads_up_notifications_enabled 0"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("notification_bubbles 0"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("settings delete system notification_sound"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("notification_sound_set 1"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("cmd media_session volume --stream 5 --set 0"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("hu=${HU_VAL}"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_FG_APP="));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_APP_ICON_BEGIN="));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_APP_STOPPED="));
+        assert!(QP_FG_WATCH_SCRIPT.contains("--serial-rx /dev/ttyS0"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_CMD:STOP:"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_IME="));
+        assert!(QP_FG_WATCH_SCRIPT.contains("/dev/.qp_mask/.meminfo.tmp"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("qp_apk_label"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("FallbackHome"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("VID_W_ALIGNED"));
+        assert!(once.contains("qp_apk_label"));
+        assert!(once.contains("stop adbd"));
+        let ov_pos = once
+            .find("mounted teto overlayfs on /android/system")
+            .expect("teto overlay mount");
+        let save_pos = once
+            .find("saved stock arm64 libs")
+            .expect("stock arm64 bind before overlayfs");
+        assert!(save_pos < ov_pos, "must save stock arm64 libs before overlayfs");
+        let bliss_pos = once.find("\nbliss_feature\n").expect("bliss_feature call");
+        assert!(
+            ov_pos < bliss_pos,
+            "teto overlayfs must mount before bliss_feature so fakeboot.xml stays visible"
+        );
+        let vk_pos = once
+            .find("mounted Adreno Vulkan proxy")
+            .expect("vulkan proxy mount");
+        let prof_pos = once
+            .find(". /gki-mods/qp_profile_apply.sh")
+            .expect("profile apply call");
+        assert!(vk_pos < prof_pos, "vulkan proxy must mount before profile apply picks VK_HAL");
+        assert!(once.contains("    setprop persist.sys.usb.config none"));
+        assert!(once.contains("    class late_start"));
+        assert!(once.contains("    write /dev/ttyS0 \"QP_BOOT_COMPLETED sys.boot_completed=1\\n\""));
+        let nb_section = once
+            .split("for nb_bp in system/build.prop system/vendor/build.prop; do")
+            .nth(1)
+            .expect("nb_bp section");
+        let nb_end = nb_section.find("done\n").expect("nb_bp end");
+        assert!(!nb_section[..nb_end].contains("ro\\.product\\.[a-z0-9_.]*brand"));
+        assert!(!nb_section[..nb_end].contains("ro\\.product\\.[a-z0-9_.]*manufacturer"));
+        assert!(!nb_section[..nb_end].contains("ro\\.product\\.[a-z0-9_.]*model"));
+
+        let twice = patch_bliss16_init_script(&once, &patch).expect("patch idempotent");
+        assert_eq!(once, twice);
+
+        // Older v1/v2-patched scripts must be rejected explicitly rather than silently skipped.
+        let v1_script = format!("{INIT_PATCH_MARKER_V1}\n{fake_init}");
+        assert!(patch_bliss16_init_script(&v1_script, &patch).is_err());
+        let v2_script = format!("{INIT_PATCH_MARKER_V1} v2\n{fake_init}");
+        assert!(patch_bliss16_init_script(&v2_script, &patch).is_err());
+    }
+
+    #[test]
+    fn mkfs_ext4_args_enable_project_and_quota() {
+        let args: Vec<String> = mkfs_ext4_userdata_args(Path::new("/tmp/userdata.ext4"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let o_pos = args.iter().position(|a| a == "-O").expect("-O flag");
+        assert_eq!(args.get(o_pos + 1).map(String::as_str), Some("project,quota"));
+        let l_pos = args.iter().position(|a| a == "-L").expect("-L flag");
+        assert_eq!(args.get(l_pos + 1).map(String::as_str), Some("QP_DATA"));
+    }
+
+    #[test]
+    fn ensure_userdata_project_quota_upgrades_legacy_ext4_idempotently() {
+        let tmp = tempdir().expect("tempdir");
+        let img = tmp.path().join("legacy.ext4");
+        let truncate = require_tool("truncate").expect("truncate");
+        let mkfs = require_tool("mkfs.ext4").expect("mkfs.ext4");
+        let tune2fs = require_tool("tune2fs").expect("tune2fs");
+
+        run_checked(
+            Command::new(&truncate).args(["-s", "64M"]).arg(&img),
+            "truncate",
+        )
+        .expect("truncate");
+        run_checked(
+            Command::new(&mkfs).args(["-q", "-F", "-L", "QP_DATA"]).arg(&img),
+            "mkfs.ext4",
+        )
+        .expect("mkfs legacy");
+
+        assert!(ensure_userdata_project_quota(&img).expect("upgrade"));
+        assert!(!ensure_userdata_project_quota(&img).expect("idempotent"));
+
+        let out = Command::new(&tune2fs)
+            .arg("-l")
+            .arg(&img)
+            .output()
+            .expect("tune2fs -l");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let features = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Filesystem features:"))
+            .expect("features line");
+        assert!(features.split_whitespace().any(|f| f == "project"));
+        assert!(features.split_whitespace().any(|f| f == "quota"));
+    }
+
+    #[test]
+    fn guarded_nop6_shell_helper_patches_matching_bytes_and_skips_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().expect("tempdir");
+        let src = tmp.path().join("input.so");
+        let dst_ok = tmp.path().join("patched.so");
+        let dst_skip = tmp.path().join("skipped.so");
+        let mut payload = vec![0x41u8; 64];
+        let orig_bytes = [0x0f, 0x85, 0x9b, 0xfc, 0xff, 0xff];
+        payload[16..22].copy_from_slice(&orig_bytes);
+        fs::write(&src, &payload).expect("write src");
+
+        // Strip `busybox ` when running on a host without busybox installed; stub `mount` so the
+        // test verifies file bytes and mode without root privileges.
+        let helper = if which::which("busybox").is_ok() {
+            QP_PATCH_SO_FN.to_string()
+        } else {
+            QP_PATCH_SO_FN.replace("busybox ", "")
+        };
+        let script = format!(
+            "mount() {{ return 0; }}\n{helper}\n\
+             qp_patch_so_nop6 \"$1\" \"$2\" 16 \"0f859bfcffff\"\n\
+             qp_patch_so_nop6 \"$1\" \"$3\" 16 \"deadbeef0000\"\n"
+        );
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("qp-test")
+            .arg(&src)
+            .arg(&dst_ok)
+            .arg(&dst_skip)
+            .status()
+            .expect("run sh");
+        assert!(status.success());
+
+        // Source file must remain untouched; matching dst gets 6x 0x90 and mode 0644.
+        assert_eq!(fs::read(&src).expect("read src"), payload);
+        let patched = fs::read(&dst_ok).expect("read dst_ok");
+        assert_eq!(&patched[..16], &payload[..16]);
+        assert_eq!(&patched[16..22], &[0x90; 6]);
+        assert_eq!(&patched[22..], &payload[22..]);
+        assert_eq!(
+            fs::metadata(&dst_ok).expect("meta").permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(!dst_skip.exists());
+    }
+
+    #[test]
+    fn initrd_schema_marker_triggers_rebuild_when_missing() {
+        let tmp = tempdir().expect("tempdir");
+        let missing = tmp.path().join("missing.img");
+        assert!(initrd_needs_rebuild(&missing));
+
+        let cpio = require_tool("cpio").expect("cpio");
+        let gzip = require_tool("gzip").expect("gzip");
+
+        let old_dir = tmp.path().join("old");
+        fs::create_dir_all(old_dir.join("gki-mods")).expect("mkdir old");
+        let old_img = tmp.path().join("old.img");
+        pack_dir_to_cpio_gzip(&old_dir, &cpio, &gzip, &old_img).expect("pack old");
+        assert!(initrd_needs_rebuild(&old_img));
+
+        let new_dir = tmp.path().join("new");
+        fs::create_dir_all(new_dir.join("gki-mods")).expect("mkdir new");
+        fs::write(
+            new_dir.join(INITRD_SCHEMA_MARKER_REL),
+            format!("{INITRD_SCHEMA_VERSION}\n"),
+        )
+        .expect("write marker");
+        let new_img = tmp.path().join("new.img");
+        pack_dir_to_cpio_gzip(&new_dir, &cpio, &gzip, &new_img).expect("pack new");
+        assert!(!initrd_needs_rebuild(&new_img));
+    }
+
+    #[test]
+    fn profile_apply_and_shell_scripts_are_valid_posix_sh() {
+        let profile_script = generate_profile_apply_script();
+        for preset in DeviceProfileCatalog::PRESETS {
+            assert!(profile_script.contains(preset.id));
+            assert!(profile_script.contains(preset.fingerprint));
+            assert!(profile_script.contains(preset.gl_renderer));
+            assert!(profile_script.contains(preset.soc_model));
+            assert!(profile_script.contains(preset.security_patch));
+        }
+        assert!(profile_script.contains("T-Mobile"));
+        assert!(profile_script.contains("310260"));
+        assert!(profile_script.contains("America/New_York"));
+        assert!(profile_script.contains("ro.kernel.qemu=0"));
+        assert!(profile_script.contains("ro.boot.qemu=0"));
+        assert!(profile_script.contains("ro.surface_flinger.vsync_event_phase_offset_ns=500000"));
+        assert!(profile_script.contains("ro.surface_flinger.vsync_sf_event_phase_offset_ns=500000"));
+        assert!(profile_script.contains("debug.sf.use_phase_offsets_as_durations=0"));
+        assert!(profile_script.contains("debug.sf.high_fps_early_phase_offset_ns=500000"));
+        assert!(profile_script.contains("debug.sf.high_fps_late_app_phase_offset_ns=500000"));
+        assert!(profile_script.contains("debug.sf.high_fps_late_sf_phase_offset_ns=500000"));
+        assert!(profile_script.contains("debug.sf.latch_unsignaled=1"));
+        assert!(profile_script.contains("debug.sf.enable_gl_backpressure=0"));
+        assert!(profile_script.contains("debug.sf.auto_latch_unsignaled=true"));
+        assert!(profile_script.contains("debug.sf.predict_hwc_composition_strategy=0"));
+        assert!(profile_script.contains("ro.input.resampling=0"));
+        assert!(profile_script.contains("dalvik.vm.heapsize=512m"));
+        assert!(profile_script.contains("ro.csc.country_code=$P_REGION"));
+        assert!(profile_script.contains("RAM_KB=$P_RAM_KB"));
+        assert!(profile_script.contains("CPU_CORES=$P_CPU_CORES"));
+        assert!(profile_script.contains("system/etc/cpuinfo.arm64.txt"));
+        let sys_bp_sec = profile_script
+            .split("tmpnb=\"/tmp/bp_system_build.prop\"")
+            .nth(1)
+            .expect("system/build.prop section");
+        let sys_bp_end = sys_bp_sec.find("system/vendor/build.prop").expect("end of system/build.prop");
+        assert!(!sys_bp_sec[..sys_bp_end].contains("ro\\.product\\.[a-z0-9_.]*brand"));
+        assert!(!sys_bp_sec[..sys_bp_end].contains("ro\\.build\\.type"));
+        assert!(!sys_bp_sec[..sys_bp_end].contains("ro\\.debuggable"));
+
+        // Wildcard fallback must appear after all specific preset/carrier branches.
+        let s23_pos = profile_script.find("    galaxy_s23_ultra_a13)").expect("s23 arm");
+        let op9_pos = profile_script.find("    oneplus_9_pro_a13)").expect("op9 arm");
+        let def_pos = profile_script.find("    rog_phone_5_a13|*)").expect("default preset arm");
+        assert!(s23_pos < def_pos && op9_pos < def_pos);
+        let c_def_pos = profile_script.find("    310260|*)").expect("default carrier arm");
+        for c in DeviceProfileCatalog::CARRIERS.iter().skip(1) {
+            let pos = profile_script
+                .find(&format!("    {})", c.code))
+                .expect("non-default carrier arm");
+            assert!(pos < c_def_pos, "carrier {} must precede default wildcard", c.code);
+        }
+
+        // Execute the generated preset case dispatch in POSIX sh for every preset + fallback.
+        let case_start = profile_script
+            .find("case \"$QP_PROFILE\" in\n")
+            .expect("case start");
+        let case_end = profile_script[case_start..]
+            .find("esac\n")
+            .expect("case end")
+            + case_start
+            + "esac\n".len();
+        let case_block = &profile_script[case_start..case_end];
+        for (input_id, expected_model) in [
+            ("rog_phone_5_a13", "ASUS_I005DA"),
+            ("galaxy_s23_ultra_a13", "SM-S918B"),
+            ("oneplus_9_pro_a13", "LE2123"),
+            ("unknown_profile", "ASUS_I005DA"),
+        ] {
+            let snippet = format!("QP_PROFILE=\"{input_id}\"\n{case_block}\necho \"$P_MODEL\"\n");
+            let out = Command::new("sh")
+                .args(["-c", &snippet])
+                .output()
+                .expect("run case block");
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                expected_model,
+                "preset {input_id} resolved wrong model"
+            );
+        }
+
+        for target in HARDENED_BUILD_PROP_TARGETS {
+            assert!(profile_script.contains(target));
+        }
+
+        let tmp = tempdir().expect("tempdir");
+        for (name, body) in [
+            ("qp_profile_apply.sh", profile_script.as_str()),
+            ("qp_proc_spoof.sh", QP_PROC_SPOOF_SCRIPT),
+            ("qp_post_boot.sh", QP_POST_BOOT_SCRIPT),
+            ("qp_fg_watch.sh", QP_FG_WATCH_SCRIPT),
+        ] {
+            let p = tmp.path().join(name);
+            fs::write(&p, body).expect("write script");
+            let out = Command::new("sh")
+                .args(["-n"])
+                .arg(&p)
+                .output()
+                .expect("sh -n");
+            assert!(
+                out.status.success(),
+                "{name} syntax error: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn compile_qp_vk_shim_produces_valid_64_and_32_bit_sos() {
+        if which::which("clang").is_err() || which::which("ld.lld").is_err() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        for (triple, name) in [
+            ("x86_64-linux-android33", "vulkan.adreno64.so"),
+            ("i686-linux-android33", "vulkan.adreno32.so"),
+        ] {
+            let out = tmp.path().join(name);
+            compile_qp_vk_shim(triple, &out).unwrap_or_else(|e| panic!("compile {name}: {e}"));
+            assert!(out.is_file());
+            let nm = Command::new("readelf")
+                .args(["-Ws"])
+                .arg(&out)
+                .output()
+                .expect("readelf");
+            let txt = String::from_utf8_lossy(&nm.stdout);
+            assert!(txt.contains("HMI"), "{name} missing HMI");
+            assert!(
+                txt.contains("vk_icdGetInstanceProcAddr"),
+                "{name} missing vk_icdGetInstanceProcAddr"
+            );
+            assert!(
+                txt.contains("vk_icdNegotiateLoaderICDInterfaceVersion"),
+                "{name} missing vk_icdNegotiateLoaderICDInterfaceVersion"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_qp_bridge_produces_valid_so() {
+        if which::which("clang").is_err() || which::which("ld.lld").is_err() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let out = tmp.path().join("libqp_bridge.so");
+        compile_qp_bridge(&out).expect("compile qp_bridge.c");
+        assert!(out.is_file());
+        let nm = Command::new("readelf")
+            .args(["-Ws"])
+            .arg(&out)
+            .output()
+            .expect("readelf");
+        let txt = String::from_utf8_lossy(&nm.stdout);
+        assert!(txt.contains("NativeBridgeItf"), "missing NativeBridgeItf export");
+        assert!(txt.contains(" 168 "), "NativeBridgeItf must be 168 bytes");
+    }
+
+    #[test]
+    fn compile_qp_apk_label_extracts_compressed_apk_label() {
+        if which::which("gcc").is_err() && which::which("cc").is_err() && which::which("clang").is_err() {
+            return;
+        }
+        let Ok(py) = which::which("python3") else {
+            return;
+        };
+        let tmp = tempdir().expect("tempdir");
+        let bin = tmp.path().join("qp_apk_label");
+        compile_qp_apk_label(&bin).expect("compile qp_apk_label.c");
+
+        // Build minimal AXML with direct UTF-8 android:label="Standoff 2".
+        let strings = ["label", "application", "Standoff 2"];
+        let mut offsets = Vec::new();
+        let mut payload = Vec::new();
+        for s in strings {
+            offsets.push(payload.len() as u32);
+            payload.push(s.encode_utf16().count() as u8);
+            payload.push(s.len() as u8);
+            payload.extend_from_slice(s.as_bytes());
+            payload.push(0);
+        }
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        let str_start = 28 + offsets.len() * 4;
+        let pool_size = str_start + payload.len();
+        let mut pool = Vec::new();
+        pool.extend_from_slice(&0x0001u16.to_le_bytes());
+        pool.extend_from_slice(&28u16.to_le_bytes());
+        pool.extend_from_slice(&(pool_size as u32).to_le_bytes());
+        pool.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        pool.extend_from_slice(&(1u32 << 8).to_le_bytes());
+        pool.extend_from_slice(&(str_start as u32).to_le_bytes());
+        pool.extend_from_slice(&0u32.to_le_bytes());
+        for off in offsets {
+            pool.extend_from_slice(&off.to_le_bytes());
+        }
+        pool.extend_from_slice(&payload);
+
+        let mut rmap = Vec::new();
+        rmap.extend_from_slice(&0x0180u16.to_le_bytes());
+        rmap.extend_from_slice(&8u16.to_le_bytes());
+        rmap.extend_from_slice(&12u32.to_le_bytes());
+        rmap.extend_from_slice(&0x0101_0001u32.to_le_bytes());
+
+        let mut elem = Vec::new();
+        elem.extend_from_slice(&0x0102u16.to_le_bytes());
+        elem.extend_from_slice(&16u16.to_le_bytes());
+        elem.extend_from_slice(&56u32.to_le_bytes());
+        elem.extend_from_slice(&1u32.to_le_bytes());
+        elem.extend_from_slice(&u32::MAX.to_le_bytes());
+        elem.extend_from_slice(&u32::MAX.to_le_bytes());
+        elem.extend_from_slice(&1u32.to_le_bytes()); // "application"
+        elem.extend_from_slice(&20u16.to_le_bytes());
+        elem.extend_from_slice(&20u16.to_le_bytes());
+        elem.extend_from_slice(&1u16.to_le_bytes());
+        elem.extend_from_slice(&[0u8; 6]);
+        elem.extend_from_slice(&u32::MAX.to_le_bytes());
+        elem.extend_from_slice(&0u32.to_le_bytes()); // "label"
+        elem.extend_from_slice(&u32::MAX.to_le_bytes());
+        elem.extend_from_slice(&8u16.to_le_bytes());
+        elem.push(0);
+        elem.push(0x03); // TYPE_STRING
+        elem.extend_from_slice(&2u32.to_le_bytes()); // "Standoff 2"
+
+        let total = 8 + pool.len() + rmap.len() + elem.len();
+        let mut axml = Vec::new();
+        axml.extend_from_slice(&0x0003u16.to_le_bytes());
+        axml.extend_from_slice(&8u16.to_le_bytes());
+        axml.extend_from_slice(&(total as u32).to_le_bytes());
+        axml.extend_from_slice(&pool);
+        axml.extend_from_slice(&rmap);
+        axml.extend_from_slice(&elem);
+
+        let xml_path = tmp.path().join("AndroidManifest.xml");
+        let apk = tmp.path().join("sample.apk");
+        fs::write(&xml_path, &axml).expect("write axml");
+        let status = Command::new(&py)
+            .args([
+                "-c",
+                "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); z.write(sys.argv[2],'AndroidManifest.xml'); z.close()",
+            ])
+            .arg(&apk)
+            .arg(&xml_path)
+            .status()
+            .expect("pack apk");
+        assert!(status.success());
+
+        let out = Command::new(&bin)
+            .arg(&apk)
+            .arg("ru")
+            .output()
+            .expect("run qp_apk_label");
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Standoff 2");
+
+        // Verify --icon mode extracts a valid PNG icon encoded as base64 lines.
+        let icon_apk = tmp.path().join("with_icon.apk");
+        let icon_status = Command::new(&py)
+            .args([
+                "-c",
+                r#"
+import struct, sys, zipfile
+def sp_utf8(strs):
+    offs, pay = [], bytearray()
+    for s in strs:
+        b = s.encode('utf-8')
+        offs.append(len(pay))
+        pay += bytes([len(s), len(b)]) + b + b'\x00'
+    while len(pay) % 4: pay += b'\x00'
+    sstart = 28 + len(offs)*4
+    size = sstart + len(pay)
+    return struct.pack('<HHIIIIII', 1, 28, size, len(strs), 0, 1<<8, sstart, 0) + b''.join(struct.pack('<I', o) for o in offs) + bytes(pay)
+pool = sp_utf8(['icon', 'application', 'res/mipmap-xhdpi-v4/ic_launcher.png'])
+rmap = struct.pack('<HHII', 0x0180, 8, 12, 0x01010002)
+elem = struct.pack('<HHI I I I I HHH HHH I I I H BB I',
+    0x0102, 16, 56, 1, 0xffffffff, 0xffffffff, 1, 20, 20, 1, 0, 0, 0,
+    0xffffffff, 0, 0xffffffff, 8, 0, 0x01, 0x7f010000)
+axml = struct.pack('<HHI', 0x0003, 8, 8+len(pool)+len(rmap)+len(elem)) + pool + rmap + elem
+gpool = sp_utf8(['res/mipmap-xhdpi-v4/ic_launcher.png'])
+t_hdr = 84
+cfg = bytearray(64)
+struct.pack_into('<I', cfg, 0, 64)
+struct.pack_into('<H', cfg, 14, 320)
+entry = struct.pack('<HH', 8, 0) + struct.pack('<I', 0) + struct.pack('<HBB I', 8, 0, 0x03, 0)
+t_body = struct.pack('<I', 0) + entry
+ttype = struct.pack('<HHIBBHI I', 0x0201, t_hdr, t_hdr+len(t_body), 1, 0, 0, 1, t_hdr+4) + bytes(cfg) + t_body
+pkg_name = 'com.test'.encode('utf-16le').ljust(256, b'\x00')
+pkg_hdr = 288
+pkg = struct.pack('<HHI I', 0x0200, pkg_hdr, pkg_hdr+len(ttype), 0x7f) + pkg_name + struct.pack('<IIIII', 0,0,0,0,0) + ttype
+arsc = struct.pack('<HHI I', 0x0002, 12, 12+len(gpool)+len(pkg), 1) + gpool + pkg
+png = b'\x89PNG\r\n\x1a\n' + b'\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4'
+with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('AndroidManifest.xml', axml)
+    z.writestr('resources.arsc', arsc)
+    z.writestr('res/mipmap-xhdpi-v4/ic_launcher.png', png)
+"#,
+            ])
+            .arg(&icon_apk)
+            .status()
+            .expect("pack icon apk");
+        assert!(icon_status.success());
+
+        let icon_out = Command::new(&bin)
+            .args(["--icon"])
+            .arg(&icon_apk)
+            .output()
+            .expect("run qp_apk_label --icon");
+        assert!(
+            icon_out.status.success(),
+            "icon stderr={}",
+            String::from_utf8_lossy(&icon_out.stderr)
+        );
+        let b64 = String::from_utf8_lossy(&icon_out.stdout).trim().to_string();
+        assert!(b64.starts_with("iVBORw0KGgo"), "unexpected b64={b64}");
+    }
+
+    #[test]
+    fn compile_qp_wallpaper_gen_renders_valid_adaptive_pngs() {
+        if which::which("gcc").is_err() && which::which("cc").is_err() && which::which("clang").is_err() {
+            return;
+        }
+        let Ok(py) = which::which("python3") else {
+            return;
+        };
+        let tmp = tempdir().expect("tempdir");
+        let bin = tmp.path().join("qp_wallpaper_gen");
+        compile_qp_wallpaper_gen(&bin).expect("compile qp_wallpaper_gen.c");
+
+        let emblem = tmp.path().join("emblem.png");
+        fs::write(&emblem, QP_EMBLEM_PNG).expect("write emblem");
+
+        for (w, h) in [(1440u32, 1080u32), (900u32, 1600u32), (2560u32, 1440u32)] {
+            let out_png = tmp.path().join(format!("wall_{w}x{h}.png"));
+            let out = Command::new(&bin)
+                .arg(&emblem)
+                .arg(&out_png)
+                .arg(w.to_string())
+                .arg(h.to_string())
+                .output()
+                .expect("run qp_wallpaper_gen");
+            assert!(
+                out.status.success(),
+                "{w}x{h} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let meta = fs::metadata(&out_png).expect("stat generated png");
+            assert!(meta.len() > 20_000, "{w}x{h} png unexpectedly tiny: {}", meta.len());
+
+            let check = Command::new(&py)
+                .args([
+                    "-c",
+                    r#"
+import sys
+from PIL import Image
+p, ew, eh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+im = Image.open(p).convert("RGB")
+assert im.size == (ew, eh), f"bad size {im.size}"
+cx, cy = ew // 2, int(eh * 0.47)
+# Check bright emblem pixels exist centered near (cx, cy)
+box = im.crop((cx - ew // 6, cy - eh // 8, cx + ew // 6, cy + eh // 8))
+bright = sum(1 for r, g, b in box.getdata() if max(r, g, b) > 150)
+assert bright > 500, f"missing centered emblem pixels ({bright})"
+# Check corner navy background is dark
+cr, cg, cb = im.getpixel((4, 4))
+assert max(cr, cg, cb) < 40, f"corner too bright: {(cr, cg, cb)}"
+# Check mint top-left dash and violet bottom-right dash
+tl = im.crop((0, 0, ew // 6, eh // 6))
+mint = sum(1 for r, g, b in tl.getdata() if g > 200 and b > 160 and r < 140)
+br = im.crop((ew - ew // 6, eh - eh // 6, ew, eh))
+violet = sum(1 for r, g, b in br.getdata() if b > 210 and r > 110 and g < 140)
+assert mint >= 60, f"missing mint dash ({mint})"
+assert violet >= 60, f"missing violet dash ({violet})"
+print(f"OK {ew}x{eh} bright={bright} mint={mint} violet={violet}")
+"#,
+                ])
+                .arg(&out_png)
+                .arg(w.to_string())
+                .arg(h.to_string())
+                .output()
+                .expect("verify generated png with PIL");
+            assert!(
+                check.status.success(),
+                "{w}x{h} PIL check failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&check.stdout),
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn archive_entry_safety_rejects_traversal() {
+        assert!(is_safe_archive_entry("./userdata.ext4"));
+        assert!(is_safe_archive_entry("shared/photo.png"));
+        assert!(!is_safe_archive_entry("../escape"));
+        assert!(!is_safe_archive_entry("/etc/passwd"));
+    }
+
+    #[test]
+    fn backup_and_restore_roundtrip_tar_zst() {
+        let tmp = tempdir().expect("tempdir");
+        let src = tmp.path().join("src_data");
+        let archive = tmp.path().join("backup.tar.zst");
+        let dst = tmp.path().join("dst_data");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("userdata.txt"), b"hello-android").expect("write");
+
+        backup_userdata_tar_zst(&src, &archive).expect("backup");
+        assert!(archive.is_file());
+        restore_userdata_tar_zst(&archive, &dst).expect("restore");
+        assert_eq!(
+            fs::read(dst.join("userdata.txt")).expect("read"),
+            b"hello-android"
+        );
+    }
+
+    #[test]
+    fn resolve_kernel_bzimage_prefers_custom_and_falls_back() {
+        let tmp = tempdir().expect("tempdir");
+        let paths = AppPaths::with_base(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+        let kdir = paths.kernels_dir();
+        fs::create_dir_all(&kdir).expect("mkdir kernels");
+        let stock = kdir.join(GKI61_BZIMAGE.filename);
+        let custom = kdir.join(QEMUPLAY_KERNEL_FILENAME);
+        fs::write(&stock, b"stock").expect("write stock");
+        assert_eq!(resolve_kernel_bzimage(&paths), stock);
+        fs::write(&custom, b"custom").expect("write custom");
+        assert_eq!(resolve_kernel_bzimage(&paths), custom);
+    }
+
+    #[test]
+    fn resolve_qemu_binary_and_lib_dir_prefer_custom_and_fall_back() {
+        let tmp = tempdir().expect("tempdir");
+        let paths = AppPaths::with_base(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+        assert_eq!(
+            resolve_qemu_binary(&paths),
+            (PathBuf::from("qemu-system-x86_64"), false)
+        );
+        assert_eq!(resolve_custom_qemu_lib_dir(&paths), None);
+
+        let custom_bin = paths.cache_dir.join(QEMUPLAY_QEMU_REL);
+        fs::create_dir_all(custom_bin.parent().expect("bin parent")).expect("mkdir bin");
+        fs::write(&custom_bin, b"qemu").expect("write bin");
+        assert_eq!(resolve_qemu_binary(&paths), (custom_bin, true));
+
+        let custom_lib = paths.cache_dir.join(QEMUPLAY_LIB_REL);
+        fs::create_dir_all(&custom_lib).expect("mkdir lib");
+        assert_eq!(resolve_custom_qemu_lib_dir(&paths), None);
+        fs::write(custom_lib.join("libvirglrenderer.so.1"), b"so").expect("write so");
+        assert_eq!(resolve_custom_qemu_lib_dir(&paths), Some(custom_lib));
+    }
+
+    #[test]
+    fn compile_qp_libvk2_exports_vk14_and_versioned_camera2ndk_stubs() {
+        if which::which("clang").is_err() || which::which("ld.lld").is_err() {
+            return;
+        }
+        let tmp = tempdir().expect("tempdir");
+        let out = tmp.path().join("libvk2.so");
+        compile_qp_libvk2(&out).expect("compile libvk2.so");
+        assert!(out.is_file());
+
+        let dyn_out = Command::new("readelf")
+            .args(["-d"])
+            .arg(&out)
+            .output()
+            .expect("readelf -d");
+        assert!(dyn_out.status.success());
+        let dyn_text = String::from_utf8_lossy(&dyn_out.stdout);
+        assert!(dyn_text.contains("libvk2.so"));
+        assert!(!dyn_text.contains("(NEEDED)"));
+
+        let syms_out = Command::new("readelf")
+            .args(["-Ws", "--wide"])
+            .arg(&out)
+            .output()
+            .expect("readelf -Ws");
+        assert!(syms_out.status.success());
+        let syms_text = String::from_utf8_lossy(&syms_out.stdout);
+        for sym in [
+            "vkCmdBindDescriptorSets2",
+            "vkCmdPushConstants2",
+            "vkCmdPushDescriptorSet",
+            "vkCmdPushDescriptorSet2",
+            "vkCmdPushDescriptorSetWithTemplate2",
+            "vkCmdSetRenderingAttachmentLocations",
+            "vkCmdSetRenderingInputAttachmentIndices",
+            "vkCopyImageToImage",
+            "vkCopyImageToMemory",
+            "vkCopyMemoryToImage",
+            "vkGetDeviceImageSubresourceLayout",
+            "vkGetImageSubresourceLayout2",
+            "vkGetRenderingAreaGranularity",
+            "vkMapMemory2",
+            "vkTransitionImageLayout",
+            "vkUnmapMemory2",
+            "ACameraManager_openSharedCamera@@LIBCAMERA2NDK",
+        ] {
+            assert!(syms_text.contains(sym), "missing symbol {sym} in libvk2.so");
+        }
+    }
+
+    #[test]
+    fn sphal_linkerconfig_fix_moves_system_lib_before_arm_idempotently() {
+        let tmp = tempdir().expect("tempdir");
+        let lc_dir = tmp.path().join("com.android.media.swcodec");
+        fs::create_dir_all(&lc_dir).expect("mkdir");
+        let lc = lc_dir.join("ld.config.txt");
+        let input = "\
+namespace.sphal.search.paths = /odm/${LIB}
+namespace.sphal.search.paths += /vendor/${LIB}/hw
+namespace.sphal.search.paths += /system/${LIB}/arm
+namespace.sphal.search.paths += /system/${LIB}/arm64
+namespace.sphal.search.paths += /system/${LIB}
+namespace.sphal.asan.search.paths = /vendor/${LIB}
+namespace.sphal.asan.search.paths += /data/asan/system/${LIB}/arm
+namespace.sphal.asan.search.paths += /system/${LIB}/arm
+namespace.sphal.asan.search.paths += /data/asan/system/${LIB}
+namespace.sphal.asan.search.paths += /system/${LIB}
+";
+        fs::write(&lc, input).expect("write ld.config.txt");
+
+        let start = QP_PROC_SPOOF_SCRIPT
+            .find("for _lc in /linkerconfig/ld.config.txt /linkerconfig/*/ld.config.txt; do")
+            .expect("linkerconfig loop start");
+        let end = QP_PROC_SPOOF_SCRIPT[start..]
+            .find("\ndone\n")
+            .expect("linkerconfig loop end")
+            + start
+            + "\ndone\n".len();
+        let mask_dir = tmp.path().join("mask");
+        fs::create_dir_all(&mask_dir).expect("mkdir mask");
+        let snippet = QP_PROC_SPOOF_SCRIPT[start..end]
+            .replace("/linkerconfig", &tmp.path().display().to_string())
+            .replace("/dev/.qp_mask", &mask_dir.display().to_string());
+
+        let run_once = || {
+            let st = Command::new("sh")
+                .args(["-c", &snippet])
+                .status()
+                .expect("run awk snippet");
+            assert!(st.success());
+            fs::read_to_string(&lc).expect("read rewritten ld.config.txt")
+        };
+
+        let first = run_once();
+        let expected = "\
+namespace.sphal.search.paths = /odm/${LIB}
+namespace.sphal.search.paths += /vendor/${LIB}/hw
+namespace.sphal.search.paths += /system/${LIB}
+namespace.sphal.search.paths += /system/${LIB}/arm
+namespace.sphal.search.paths += /system/${LIB}/arm64
+namespace.sphal.asan.search.paths = /vendor/${LIB}
+namespace.sphal.asan.search.paths += /data/asan/system/${LIB}
+namespace.sphal.asan.search.paths += /system/${LIB}
+namespace.sphal.asan.search.paths += /data/asan/system/${LIB}/arm
+namespace.sphal.asan.search.paths += /system/${LIB}/arm
+";
+        assert_eq!(first, expected);
+        assert_eq!(run_once(), expected);
+    }
+}

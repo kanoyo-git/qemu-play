@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "package_id": "preset.fps_shooter",
+  "unmapped_key_policy": "suppress",
+  "active_scheme_id": "fps_standard",
+  "schemes": [
+    {
+      "id": "fps_standard",
+      "name": "FPS / Tactical Shooter",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "move_dpad",
+          "type": "dpad",
+          "category": "movement",
+          "label": { "en_us": "Move", "ru_ru": "Движение" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "center": { "x": 14.0, "y": 74.0 },
+          "radius": 8.5,
+          "speed": 300.0,
+          "activation_delay_ms": 0,
+          "activation_speed": 0.0,
+          "deadzone_radius": 0.0,
+          "expiry_time_ms": null,
+          "keys": {
+            "up": ["W", "gamepad:dpad_up"],
+            "left": ["A", "gamepad:dpad_left"],
+            "down": ["S", "gamepad:dpad_down"],
+            "right": ["D", "gamepad:dpad_right"]
+          },
+          "gamepad_stick": "left_stick",
+          "speed_modifiers": [],
+          "moba_dpad_enabled": false
+        },
+        {
+          "id": "aim_pan",
+          "type": "aim_pan_shoot",
+          "category": "combat",
+          "label": { "en_us": "Aim & Fire", "ru_ru": "Прицел и огонь" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 65.0, "y": 46.0 },
+          "toggle_keys": ["F1"],
+          "suspend_keys": ["AltLeft"],
+          "sensitivity_x": 0.55,
+          "sensitivity_ratio_y": 1.0,
+          "mouse_acceleration": false,
+          "recenter": { "edge_margin_pct": 5.0, "delay_ms": 20 },
+          "fire": {
+            "enabled": true,
+            "anchor": { "x": 85.0, "y": 68.0 },
+            "keys": ["mouse:left", "gamepad:rt"]
+          },
+          "free_look": null,
+          "ads_modifier": null,
+          "gamepad_stick": "right_stick",
+          "gamepad_sensitivity": 1.1,
+          "auto_disable": false
+        },
+        {
+          "id": "jump",
+          "type": "tap",
+          "category": "movement",
+          "label": { "en_us": "Jump", "ru_ru": "Прыжок" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 93.0, "y": 72.0 },
+          "keys": ["Space", "gamepad:a"]
+        },
+        {
+          "id": "crouch",
+          "type": "tap",
+          "category": "movement",
+          "label": { "en_us": "Crouch", "ru_ru": "Присесть" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 93.0, "y": 87.0 },
+          "keys": ["C", "gamepad:b"]
+        },
+        {
+          "id": "reload",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Reload", "ru_ru": "Перезарядка" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 78.0, "y": 86.0 },
+          "keys": ["R", "gamepad:x"]
+        },
+        {
+          "id": "sprint",
+          "type": "tap",
+          "category": "movement",
+          "label": { "en_us": "Sprint", "ru_ru": "Спринт" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 14.0, "y": 54.0 },
+          "keys": ["ShiftLeft"]
+        },
+        {
+          "id": "weapon_1",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Weapon 1", "ru_ru": "Оружие 1" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 40.0, "y": 89.0 },
+          "keys": ["Digit1"]
+        },
+        {
+          "id": "weapon_2",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Weapon 2", "ru_ru": "Оружие 2" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 48.0, "y": 89.0 },
+          "keys": ["Digit2"]
+        },
+        {
+          "id": "weapon_3",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Weapon 3", "ru_ru": "Оружие 3" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 56.0, "y": 89.0 },
+          "keys": ["Digit3"]
+        },
+        {
+          "id": "weapon_4",
+          "type": "tap",
+          "category": "items",
+          "label": { "en_us": "Weapon 4", "ru_ru": "Оружие 4" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 64.0, "y": 89.0 },
+          "keys": ["Digit4"]
+        },
+        {
+          "id": "grenade",
+          "type": "tap",
+          "category": "combat",
+          "label": { "en_us": "Grenade", "ru_ru": "Граната" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 76.0, "y": 72.0 },
+          "keys": ["G"]
+        },
+        {
+          "id": "interact",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Interact", "ru_ru": "Действие" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 69.0, "y": 64.0 },
+          "keys": ["E", "gamepad:y"]
+        },
+        {
+          "id": "map",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Map", "ru_ru": "Карта" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 10.0, "y": 14.0 },
+          "keys": ["M", "Tab"]
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}

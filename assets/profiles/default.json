@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "package_id": "default",
+  "unmapped_key_policy": "forward",
+  "active_scheme_id": "default",
+  "schemes": [
+    {
+      "id": "default",
+      "name": "Default",
+      "origin": "builtin",
+      "bookmarked": true,
+      "keyboard_layout": "en-US",
+      "overlay_opacity": 0.65,
+      "controls": [
+        {
+          "id": "confirm_tap",
+          "type": "tap",
+          "category": "general",
+          "label": { "en_us": "Action / Confirm", "ru_ru": "Действие / Подтвердить" },
+          "overlay": { "visible": true, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 50.0, "y": 50.0 },
+          "keys": ["Space", "Enter", "gamepad:a"]
+        },
+        {
+          "id": "swipe_up",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Swipe up", "ru_ru": "Свайп вверх" },
+          "overlay": { "visible": false, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 50.0, "y": 68.0 },
+          "end": { "x": 50.0, "y": 28.0 },
+          "speed": 220.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["W", "ArrowUp", "gamepad:dpad_up"]
+        },
+        {
+          "id": "swipe_down",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Swipe down", "ru_ru": "Свайп вниз" },
+          "overlay": { "visible": false, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 50.0, "y": 32.0 },
+          "end": { "x": 50.0, "y": 72.0 },
+          "speed": 220.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["S", "ArrowDown", "gamepad:dpad_down"]
+        },
+        {
+          "id": "swipe_left",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Swipe left", "ru_ru": "Свайп влево" },
+          "overlay": { "visible": false, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 68.0, "y": 50.0 },
+          "end": { "x": 28.0, "y": 50.0 },
+          "speed": 220.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["A", "ArrowLeft", "gamepad:dpad_left"]
+        },
+        {
+          "id": "swipe_right",
+          "type": "swipe",
+          "category": "movement",
+          "label": { "en_us": "Swipe right", "ru_ru": "Свайп вправо" },
+          "overlay": { "visible": false, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "start": { "x": 32.0, "y": 50.0 },
+          "end": { "x": 72.0, "y": 50.0 },
+          "speed": 220.0,
+          "hold": false,
+          "cancel_on_release": false,
+          "keys": ["D", "ArrowRight", "gamepad:dpad_right"]
+        },
+        {
+          "id": "scroll_list",
+          "type": "scroll",
+          "category": "general",
+          "label": { "en_us": "Scroll", "ru_ru": "Прокрутка" },
+          "overlay": { "visible": false, "offset_x": 0.0, "offset_y": 0.0 },
+          "exclusive": { "enabled": false, "delay_ms": 200 },
+          "anchor": { "x": 50.0, "y": 50.0 },
+          "speed": 140.0,
+          "amplitude": 18.0,
+          "consume_wheel": true
+        }
+      ]
+    }
+  ],
+  "gamepad_settings": {
+    "detection_enabled": true,
+    "mode": "mapped",
+    "inner_deadzone": 0.15,
+    "outer_deadzone": 0.95,
+    "response_curve_gamma": 1.0
+  }
+}
