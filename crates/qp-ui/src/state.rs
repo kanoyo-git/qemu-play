@@ -44,7 +44,7 @@ use qp_input::sync::SyncRegistry;
 use qp_input::worker::{InputHandle, InputRuntime, InputRuntimeConfig};
 use qp_qemu::command::{AudioDeviceKind, VmLaunchSpec};
 use qp_qemu::gpu::{probe_host_capabilities, select_gpu, HostCapabilities};
-use qp_qemu::lifecycle::{AdbBootProbe, InstanceRunner, LifecycleEvent};
+use qp_qemu::lifecycle::{AdbBootProbe, GuestCommandSender, InstanceRunner, LifecycleEvent};
 use qp_qemu::provision::{
     create_sparse_userdata, ensure_initrd_current, ensure_teto_overlay, resolve_kernel_bzimage,
     ensure_a17_runtime, resolve_qemu_binary, InitrdPatchConfig, ProvisionStage, DEFAULT_USERDATA_SIZE_GB, TETO_OVERLAY_FILENAME,
@@ -66,6 +66,11 @@ struct AudioCommand {
     qemu_pid: Option<u32>,
     hint: String,
     all_instances: Vec<(InstanceId, Option<u32>)>,
+    guest_tx: Option<GuestCommandSender>,
+}
+
+fn android_volume_cmd(volume: u8) -> String {
+    format!("QP_CMD:VOL:{}", volume.min(100))
 }
 
 type MuteAllRequest = (bool, Vec<(InstanceId, Option<u32>)>);
@@ -83,11 +88,13 @@ pub struct AudioWorkerHandle {
 
 impl AudioWorkerHandle {
     fn spawn() -> Option<Self> {
+        // Android STREAM_MUSIC volume works over ctrl.sock without host audio tools, so keep
+        // the worker running even when wpctl/pactl is unavailable on the host.
         let mut ctrl = match AudioController::discover() {
-            Ok(ctrl) => ctrl,
+            Ok(ctrl) => Some(ctrl),
             Err(e) => {
-                warn!("audio controller unavailable: {e}");
-                return None;
+                debug!("host audio controller unavailable ({e}); using guest volume control only");
+                None
             }
         };
         let state = Arc::new((
@@ -102,6 +109,9 @@ impl AudioWorkerHandle {
         if let Err(err) = thread::Builder::new()
             .name("qp-audio-ctl".to_string())
             .spawn(move || {
+                let mut last_guest_vol: HashMap<InstanceId, (Option<u32>, u8)> = HashMap::new();
+                let mut host_unity_pid: HashMap<InstanceId, Option<u32>> = HashMap::new();
+                let mut last_mute_all: Option<(bool, Vec<(InstanceId, Option<u32>)>)> = None;
                 loop {
                     let (cmds, mute_all_req) = {
                         let (lock, cv) = &*worker_state;
@@ -123,35 +133,63 @@ impl AudioWorkerHandle {
                         (cmds, mute_all_req)
                     };
                     for cmd in cmds {
-                        if let Err(err) =
-                            ctrl.set_volume(&cmd.instance_id, cmd.volume, cmd.qemu_pid, Some(&cmd.hint))
-                        {
-                            debug!(?err, "failed to apply stream volume");
+                        if let Some(ref tx) = cmd.guest_tx {
+                            let vol_key = (cmd.qemu_pid, cmd.volume.min(100));
+                            if last_guest_vol.get(&cmd.instance_id) != Some(&vol_key) {
+                                match tx.send_command(&android_volume_cmd(cmd.volume)) {
+                                    Ok(()) => {
+                                        last_guest_vol.insert(cmd.instance_id.clone(), vol_key);
+                                    }
+                                    Err(err) => {
+                                        debug!(?err, instance = %cmd.instance_id, "failed to apply Android stream volume");
+                                    }
+                                }
+                            }
                         }
-                        if let Err(err) = ctrl.set_instance_muted(
-                            &cmd.instance_id,
-                            cmd.muted,
-                            cmd.qemu_pid,
-                            Some(&cmd.hint),
-                        ) {
-                            debug!(?err, "failed to apply stream mute");
-                        }
-                        let refs: Vec<(InstanceId, Option<u32>, Option<&str>)> = cmd
-                            .all_instances
-                            .iter()
-                            .map(|(rid, pid)| (rid.clone(), *pid, None))
-                            .collect();
-                        if let Err(err) = ctrl.set_mute_all(cmd.mute_all, &refs) {
-                            debug!(?err, "failed to apply mute_all");
+                        if let Some(ref mut ctrl) = ctrl {
+                            // Keep the host PipeWire stream at unity gain so loudness is controlled
+                            // inside Android rather than double-attenuated on the host.
+                            if host_unity_pid.get(&cmd.instance_id) != Some(&cmd.qemu_pid) {
+                                match ctrl.set_volume_checked(
+                                    &cmd.instance_id,
+                                    100,
+                                    cmd.qemu_pid,
+                                    Some(&cmd.hint),
+                                ) {
+                                    Ok(true) => {
+                                        host_unity_pid.insert(cmd.instance_id.clone(), cmd.qemu_pid);
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        debug!(?err, "failed to set host stream unity gain");
+                                    }
+                                }
+                            }
+                            if let Err(err) = ctrl.set_instance_muted(
+                                &cmd.instance_id,
+                                cmd.muted,
+                                cmd.qemu_pid,
+                                Some(&cmd.hint),
+                            ) {
+                                debug!(?err, "failed to apply stream mute");
+                            }
                         }
                     }
                     if let Some((mute_all, all_instances)) = mute_all_req {
-                        let refs: Vec<(InstanceId, Option<u32>, Option<&str>)> = all_instances
-                            .iter()
-                            .map(|(rid, pid)| (rid.clone(), *pid, None))
-                            .collect();
-                        if let Err(err) = ctrl.set_mute_all(mute_all, &refs) {
-                            debug!(?err, "failed to apply coalesced mute_all");
+                        if let Some(ref mut ctrl) = ctrl {
+                            if last_mute_all.as_ref()
+                                != Some(&(mute_all, all_instances.clone()))
+                            {
+                                let refs: Vec<(InstanceId, Option<u32>, Option<&str>)> = all_instances
+                                    .iter()
+                                    .map(|(rid, pid)| (rid.clone(), *pid, None))
+                                    .collect();
+                                if let Err(err) = ctrl.set_mute_all(mute_all, &refs) {
+                                    debug!(?err, "failed to apply coalesced mute_all");
+                                } else {
+                                    last_mute_all = Some((mute_all, all_instances));
+                                }
+                            }
                         }
                     }
                 }
@@ -825,6 +863,7 @@ impl AppStateInner {
                     qemu_pid: Some(run.runner.pid()),
                     hint: format!("QemuPlay-{rid}"),
                     all_instances: all_instances.clone(),
+                    guest_tx: Some(run.runner.guest_cmd_sender()),
                 });
             }
         }
@@ -1263,6 +1302,8 @@ impl AppStateInner {
                 let scheme_store_ev = scheme_store;
                 let ui_tx_ev = ui_tx.clone();
 
+                let state_bg_boot = Arc::clone(&state_bg);
+                let audio_worker_boot = state_bg.lock().audio_worker.clone();
                 let lifecycle_thread = thread::Builder::new()
                     .name(format!("qp-ui-lifecycle-{id_thr}"))
                     .spawn(move || {
@@ -1326,6 +1367,65 @@ impl AppStateInner {
                                                     });
                                             }
                                         }
+                                        // Cover slider moves made before qp_fg_watch opened ctrl.sock
+                                        // (guest serial RX can drop early commands during boot).
+                                        let st_ref = Arc::clone(&state_bg_boot);
+                                        let id_vol = inst_id_ev.clone();
+                                        let tx_vol = cmd_tx_ev.clone();
+                                        let worker_opt = audio_worker_boot.clone();
+                                        let _ = thread::Builder::new()
+                                            .name(format!("qp-vol-sync-{inst_id_ev}"))
+                                            .spawn(move || {
+                                                thread::sleep(Duration::from_secs(2));
+                                                let prepared = {
+                                                    let st = st_ref.lock();
+                                                    st.running.get(&id_vol).and_then(|run| {
+                                                        st.instances.get(&id_vol).map(|inst| {
+                                                            let muted = st
+                                                                .eco_controller
+                                                                .effective_caps(&id_vol)
+                                                                .map(|c| c.muted)
+                                                                .unwrap_or(inst.audio.muted);
+                                                            let all = st
+                                                                .running
+                                                                .iter()
+                                                                .map(|(rid, r)| {
+                                                                    (rid.clone(), Some(r.runner.pid()))
+                                                                })
+                                                                .collect();
+                                                            (
+                                                                inst.audio.volume,
+                                                                muted,
+                                                                st.mute_all,
+                                                                run.runner.pid(),
+                                                                all,
+                                                                run.runner.guest_cmd_sender(),
+                                                            )
+                                                        })
+                                                    })
+                                                };
+                                                let Some((vol, muted, mute_all, pid, all_instances, guest_tx)) = prepared else {
+                                                    return;
+                                                };
+                                                if let Err(err) =
+                                                    tx_vol.send_command(&android_volume_cmd(vol))
+                                                {
+                                                    debug!(?err, "failed to sync post-boot Android volume");
+                                                }
+                                                if let Some(worker) = worker_opt {
+                                                    let hint = format!("QemuPlay-{id_vol}");
+                                                    worker.enqueue(AudioCommand {
+                                                        instance_id: id_vol,
+                                                        volume: vol,
+                                                        muted,
+                                                        mute_all,
+                                                        qemu_pid: Some(pid),
+                                                        hint,
+                                                        all_instances,
+                                                        guest_tx: Some(guest_tx),
+                                                    });
+                                                }
+                                            });
                                     }
                                 }
                                 LifecycleEvent::Crashed {
@@ -2080,6 +2180,8 @@ impl AppStateInner {
         }
     }
 
+    /// Sets Android `STREAM_MUSIC` volume (`0..=100`) on the active instance and persists it.
+    /// Mute / mute-all stay applied to the host PipeWire sink input.
     pub fn apply_volume(&mut self, vol: u8, muted: bool, mute_all: bool) {
         self.apply_volume_inner(vol, muted, mute_all, true);
         if self.dirty_instance_persist || self.dirty_global_persist {
@@ -2138,6 +2240,7 @@ impl AppStateInner {
             .map(|c| c.muted)
             .unwrap_or(muted);
 
+        let guest_tx = self.running.get(&id).map(|r| r.runner.guest_cmd_sender());
         if let Some(ref worker) = self.audio_worker {
             let all_instances: Vec<(InstanceId, Option<u32>)> = self
                 .running
@@ -2152,7 +2255,15 @@ impl AppStateInner {
                 qemu_pid,
                 hint,
                 all_instances,
+                guest_tx,
             });
+        } else if let Some(tx) = guest_tx {
+            // Fallback when the coalescing worker could not start.
+            let _ = thread::Builder::new()
+                .name("qp-vol-fallback".to_string())
+                .spawn(move || {
+                    let _ = tx.send_command(&android_volume_cmd(clamped));
+                });
         }
 
         self.emit(UiEvent::VolumeChanged {
@@ -3019,6 +3130,14 @@ mod tests {
         assert_eq!(next.gapps_image, Some(paths.a17_gapps()));
         assert!(next.iso_fallback.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn android_volume_command_formats_and_clamps_percent() {
+        assert_eq!(android_volume_cmd(0), "QP_CMD:VOL:0");
+        assert_eq!(android_volume_cmd(34), "QP_CMD:VOL:34");
+        assert_eq!(android_volume_cmd(100), "QP_CMD:VOL:100");
+        assert_eq!(android_volume_cmd(255), "QP_CMD:VOL:100");
     }
 
     #[test]

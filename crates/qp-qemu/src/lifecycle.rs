@@ -76,7 +76,7 @@ pub enum LifecycleEvent {
 
 /// Cloneable handle for sending single-line `QP_CMD:*` control commands over `ctrl.sock`
 /// (with fallback to `serial.sock` when virtio-serial is unavailable).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct GuestCommandSender {
     ctrl_sock: PathBuf,
     ctrl_stream: Arc<Mutex<Option<UnixStream>>>,

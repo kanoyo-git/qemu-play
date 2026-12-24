@@ -564,6 +564,7 @@ pub struct EvdevMouseGrab {
     alive: Arc<AtomicBool>,
     wakeup: Arc<WakeupEventFd>,
     thread: Option<JoinHandle<()>>,
+    drained: crossbeam_channel::Receiver<()>,
     grabbed_devices: Vec<String>,
 }
 
@@ -630,6 +631,7 @@ impl EvdevMouseGrab {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let (drain_tx, drained) = crossbeam_channel::bounded(1);
         let thr_stop = Arc::clone(&stop_flag);
         let thr_alive = Arc::clone(&alive);
         let thr_wakeup = Arc::clone(&wakeup);
@@ -648,6 +650,7 @@ impl EvdevMouseGrab {
                     thr_alive,
                     thr_wakeup,
                     coalesce_interval,
+                    drain_tx,
                 );
             }) {
             Ok(handle) => handle,
@@ -662,6 +665,7 @@ impl EvdevMouseGrab {
             alive,
             wakeup,
             thread: Some(thread),
+            drained,
             grabbed_devices,
         })
     }
@@ -676,9 +680,22 @@ impl EvdevMouseGrab {
         &self.grabbed_devices
     }
 
+    /// Stop forwarding input and queue all held button releases before returning.
+    /// Keep this handle until teardown finishes so GTK need not wait for EVIOCGRAB.
+    pub fn stop_input(&mut self) {
+        if !self.stop_flag.swap(true, Ordering::AcqRel) {
+            self.wakeup.signal();
+            // Disconnection also unblocks us if the reader panics.
+            let _ = self.drained.recv();
+        }
+    }
+
+    pub fn teardown_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     fn release_sync(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        self.wakeup.signal();
+        self.stop_input();
         if let Some(join) = self.thread.take() {
             if let Err(err) = join.join() {
                 warn!(?err, "qp-evdev-mouse thread panicked during release");
@@ -749,6 +766,7 @@ fn run_evdev_loop(
     alive: Arc<AtomicBool>,
     wakeup: Arc<WakeupEventFd>,
     coalesce_interval: Duration,
+    drain_tx: crossbeam_channel::Sender<()>,
 ) {
     let mut coalescer = EvdevMotionCoalescer::new(coalesce_interval);
     let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(devices.len() + 1);
@@ -916,14 +934,43 @@ fn run_evdev_loop(
             });
         }
     }
+    alive.store(false, Ordering::Release);
+    let _ = drain_tx.send(());
     // Dropping `devices` invokes `GrabbedEvdevFd::drop` -> EVIOCGRAB(0) + close.
     drop(devices);
-    alive.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_input_drains_buttons_before_slow_teardown() {
+        let (tx, drained) = crossbeam_channel::bounded(1);
+        let (finish, wait) = crossbeam_channel::bounded(1);
+        let wakeup = Arc::new(WakeupEventFd::new().unwrap());
+        let reader = Arc::clone(&wakeup);
+        let thread = thread::spawn(move || {
+            let mut fd = libc::pollfd { fd: reader.raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: fd refers to the live eventfd held by reader.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+            tx.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let mut grab = EvdevMouseGrab {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            wakeup,
+            thread: Some(thread),
+            drained,
+            grabbed_devices: Vec::new(),
+        };
+        grab.stop_input();
+        assert!(!grab.teardown_finished());
+        finish.send(()).unwrap();
+        grab.release_sync();
+        assert!(grab.teardown_finished());
+    }
 
     #[test]
     fn sysfs_bitmap_decodes_msb_first_words_and_classifies_real_devices() {

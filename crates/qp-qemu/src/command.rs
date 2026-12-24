@@ -295,9 +295,17 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         ",x-oem-id={oem_id},x-oem-table-id={oem_table_id},memory-backend=qp_ram"
     ));
     let prealloc_threads = vcpus.clamp(1, 8);
-    let mem_backend_arg = if has_enough_2m_hugepages(ram_mb) {
+    // Keep reserved huge pages and A17 on their existing allocation policy.
+    let hugepages = has_enough_2m_hugepages(ram_mb);
+    let lazy_ram = spec.settings.android_api_level == 33 && !hugepages;
+    let allocation = if lazy_ram {
+        "prealloc=off".to_string()
+    } else {
+        format!("prealloc=on,prealloc-threads={prealloc_threads}")
+    };
+    let mem_backend_arg = if hugepages {
         format!(
-            "memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,hugetlb=on,hugetlbsize=2M,dump=off,prealloc=on,prealloc-threads={prealloc_threads}"
+            "memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,hugetlb=on,hugetlbsize=2M,dump=off,{allocation}"
         )
     } else if is_custom_qemu
         || matches!(
@@ -308,11 +316,11 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         // Custom QEMU applies QEMU_MADV_HUGEPAGE to memfd so 2 MiB ShmemHugePages work with
         // shmem_enabled=advise alongside zero-copy udmabuf/Venus/Rutabaga mappings.
         format!(
-            "memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,dump=off,prealloc=on,prealloc-threads={prealloc_threads}"
+            "memory-backend-memfd,id=qp_ram,size={ram_mb}M,share=on,dump=off,{allocation}"
         )
     } else {
         format!(
-            "memory-backend-ram,id=qp_ram,size={ram_mb}M,merge=off,dump=off,prealloc=on,prealloc-threads={prealloc_threads}"
+            "memory-backend-ram,id=qp_ram,size={ram_mb}M,merge=off,dump=off,{allocation}"
         )
     };
 
@@ -521,6 +529,14 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         resolve_audiodev_arg(),
     ]);
 
+    if lazy_ram {
+        // Report free guest pages without changing the configured balloon target.
+        args.extend([
+            "-device".to_string(),
+            "virtio-balloon-pci,free-page-reporting=on".to_string(),
+        ]);
+    }
+
     match spec.audio_device {
         AudioDeviceKind::VirtioSound => {
             let sound_dev = if spec.settings.audio.input_device == "disabled" {
@@ -676,11 +692,12 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         }
         let rules_arg = rules.join(",");
         let carrier = DeviceProfileCatalog::resolve_carrier(&spec.settings.device_profile.carrier_code);
+        let audio_volume = spec.settings.audio.volume.min(100);
         let mut cmdline = format!(
             "root=/dev/ram0 8250.nr_uarts=1 console=ttyS0,115200n8 loglevel=3 mitigations=off audit=0 skew_tick=1 \
 nowatchdog nmi_watchdog=0 kfence.sample_interval=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc SRC= DATA=vda \
 HWC=drm_minigbm GRALLOC=minigbm_gbm_mesa GRALLOC4_MINIGBM=1 FFMPEG_HWACCEL_DISABLE=1 SETUPWIZARD=0 \
-DPI={dpi} video=Virtual-1:{width}x{height}MR@{fps} QP_TARGET_FPS={fps} QP_BRIDGE={bridge_flag} \
+DPI={dpi} video=Virtual-1:{width}x{height}MR@{fps} QP_TARGET_FPS={fps} QP_AUDIO_VOLUME={audio_volume} QP_BRIDGE={bridge_flag} \
 QP_BRIDGE_RULES={rules_arg} QP_PROFILE={} QP_CARRIER={} QP_SERIAL={serial}",
             preset.id, carrier.code
         );
@@ -766,7 +783,11 @@ fn resolve_audiodev_arg_from_env(
     if pw_runtime_dir.is_some_and(|d| d.join("pipewire-0").exists())
         || xdg_runtime_dir.is_some_and(|d| d.join("pipewire-0").exists())
     {
-        return "pipewire,id=qp_audio,out.mixing-engine=off,out.fixed-settings=off,out.latency=10667,out.buffer-length=10667".to_string();
+        // Keep QEMU's mixeng enabled: with mixing-engine=off, pwaudio's highwater_mark caps
+        // the PipeWire ring below graph quantum (e.g. 512 vs 1024 frames), so playback_on_process
+        // repeatedly emits partial buffers followed by immediate silence (audible crackles).
+        // 40 ms ring target + 5 ms refill timer leaves ample slack under CPU load.
+        return "pipewire,id=qp_audio,timer-period=5000,out.mixing-engine=on,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.latency=40000,out.buffer-length=40000".to_string();
     }
     if pulse_server.is_some_and(|s| !s.trim().is_empty())
         || xdg_runtime_dir.is_some_and(|d| d.join("pulse/native").exists())
@@ -850,6 +871,8 @@ mod tests {
             .filter(|s| s.starts_with("virtio-blk-pci"))
             .collect();
         assert_eq!(drives.len(), 4);
+        assert!(cmd.args.join(" ").contains("prealloc=on,prealloc-threads=6"));
+        assert!(!cmd.args.iter().any(|arg| arg.starts_with("virtio-balloon")));
         for (drive, name) in drives
             .iter()
             .zip(["qp_data", "qp_sys", "qp_ov", "qp_gapps"])
@@ -893,7 +916,13 @@ mod tests {
         assert!(joined.contains("-global kvm-pit.lost_tick_policy=discard"));
         assert!(!joined.contains("-overcommit cpu-pm=on"));
         assert!(joined.contains("memory-backend-memfd,id=qp_ram,size=6144M,share=on,"));
-        assert!(joined.contains("dump=off,prealloc=on,prealloc-threads=6"));
+        if joined.contains("hugetlb=on") {
+            assert!(joined.contains("dump=off,prealloc=on,prealloc-threads=6"));
+        } else {
+            assert!(joined.contains("dump=off,prealloc=off"));
+            assert!(!joined.contains("prealloc-threads"));
+            assert!(joined.contains("-device virtio-balloon-pci,free-page-reporting=on"));
+        }
         assert!(joined.contains("virtio-gpu-gl-pci,packed=on,disable-legacy=on,edid=off,xres=1600,yres=900,blob=on,ioeventfd=on,venus=on,hostmem=2G,max_hostmem=2G"));
         assert!(joined.contains("dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD129"));
         assert!(joined.contains("virtio-multitouch-pci,serial=FTS3528A01"));
@@ -925,6 +954,7 @@ mod tests {
         assert!(joined.contains("QP_BRIDGE=teto"));
         assert!(joined.contains("QP_BRIDGE_RULES=default64:teto,com.axlebolt.standoff2:ndk"));
         assert!(joined.contains("QP_TARGET_FPS=240"));
+        assert!(joined.contains("QP_AUDIO_VOLUME=80"));
         assert!(joined.contains("video=Virtual-1:1600x900MR@240"));
         assert!(joined.contains("-device virtio-serial-pci,id=qp_vserial"));
         assert!(joined.contains("-chardev socket,id=qp_ctrl,path=/tmp/run/test1/ctrl.sock,server=on,wait=off"));
@@ -940,7 +970,7 @@ mod tests {
         ndk_spec.enable_cpu_pm = true;
         let ndk_joined = build_qemu_command(&ndk_spec).expect("ndk").args.join(" ");
         if !has_enough_2m_hugepages(6144) {
-            assert!(ndk_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,dump=off,prealloc=on,prealloc-threads=6"));
+            assert!(ndk_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,dump=off,prealloc=off"));
         }
         assert!(ndk_joined.contains("-overcommit cpu-pm=on"));
         assert!(ndk_joined.contains("+kvm-hint-dedicated"));
@@ -1009,7 +1039,7 @@ mod tests {
         let sw = build_qemu_command(&sw_spec).expect("software");
         let sw_joined = sw.args.join(" ");
         if !has_enough_2m_hugepages(6144) {
-            assert!(sw_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,dump=off,prealloc=on,prealloc-threads=6"));
+            assert!(sw_joined.contains("memory-backend-ram,id=qp_ram,size=6144M,merge=off,dump=off,prealloc=off"));
         }
         assert!(!sw_joined.contains(",sata=off"));
         assert!(!sw_joined.contains("iothread,id=io_ro"));
@@ -1177,13 +1207,14 @@ mod tests {
         std::fs::write(pw_dir.join("pipewire-0"), b"").expect("touch pw");
         std::fs::write(pa_dir.join("pulse/native"), b"").expect("touch pa");
 
+        let expected_pw = "pipewire,id=qp_audio,timer-period=5000,out.mixing-engine=on,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.latency=40000,out.buffer-length=40000";
         assert_eq!(
             resolve_audiodev_arg_from_env(Some(&pw_dir), Some(&empty), None),
-            "pipewire,id=qp_audio,out.mixing-engine=off,out.fixed-settings=off,out.latency=10667,out.buffer-length=10667"
+            expected_pw
         );
         assert_eq!(
             resolve_audiodev_arg_from_env(None, Some(&pw_dir), None),
-            "pipewire,id=qp_audio,out.mixing-engine=off,out.fixed-settings=off,out.latency=10667,out.buffer-length=10667"
+            expected_pw
         );
         assert_eq!(
             resolve_audiodev_arg_from_env(None, Some(&pa_dir), None),

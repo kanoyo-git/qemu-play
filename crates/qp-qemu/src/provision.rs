@@ -217,11 +217,11 @@ pub fn resolve_custom_qemu_lib_dir(paths: &AppPaths) -> Option<PathBuf> {
 }
 
 /// Schema revision embedded inside repacked `initrd-gki61.img` archives so older images rebuild.
-pub const INITRD_SCHEMA_VERSION: u32 = 35;
-pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v35";
+pub const INITRD_SCHEMA_VERSION: u32 = 37;
+pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v37";
 
 const INIT_PATCH_MARKER_V1: &str = "# QemuPlay GKI initrd hook";
-const INIT_PATCH_MARKER: &str = "# QemuPlay GKI initrd hook v27";
+const INIT_PATCH_MARKER: &str = "# QemuPlay GKI initrd hook v28";
 
 const QP_BOOT_RC: &str = include_str!("../assets/qp_boot.rc");
 const QP_WALLPAPER_SCRIPT: &str = include_str!("../assets/qp_wallpaper.sh");
@@ -773,6 +773,88 @@ ICON_SENT_SET="|"
 touch "$LABEL_CACHE" 2>/dev/null || true
 : > "$LAST_PKG_FILE" 2>/dev/null || true
 
+# Android STREAM_MUSIC volume bridge: host slider 0..100 -> AudioService index range.
+# A single sequential loop reads the latest tmpfs target so rapid slider drags never queue
+# stale indices, and without --show AudioService changes volume without a UI popup.
+# QP_VOLUME_FUNC_BEGIN
+qp_set_music_range_from_info() {
+    case "$1" in
+        *"in range ["*".."*"]"*)
+            _qp_r="${1#*in range [}"
+            _qp_r="${_qp_r%%]*}"
+            _qp_mn="${_qp_r%%..*}"
+            _qp_mx="${_qp_r#*..}"
+            case "$_qp_mn:$_qp_mx" in
+                *[!0-9:]*|:*) return 1 ;;
+            esac
+            if [ "$_qp_mx" -gt "$_qp_mn" ] 2>/dev/null; then
+                QP_VOL_MIN="$_qp_mn"
+                QP_VOL_MAX="$_qp_mx"
+                return 0
+            fi
+            ;;
+    esac
+    return 1
+}
+
+qp_write_volume_target() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -gt 100 ] 2>/dev/null && return 1
+    printf '%s\n' "$1" > "$QP_VOL_TARGET" 2>/dev/null || return 1
+    return 0
+}
+
+qp_music_index_for_pct() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -gt 100 ] 2>/dev/null && return 1
+    QP_VOL_INDEX=$((QP_VOL_MIN + ($1 * (QP_VOL_MAX - QP_VOL_MIN) + 50) / 100))
+    return 0
+}
+# QP_VOLUME_FUNC_END
+
+QP_VOL_TARGET="/dev/.qp_music_vol_target"
+_vol_cmdline="/dev/.qp_realproc/cmdline"
+[ -r "$_vol_cmdline" ] || _vol_cmdline="/proc/cmdline"
+QP_VOL_INITIAL="80"
+for _qp_vtok in $(cat "$_vol_cmdline" 2>/dev/null); do
+    case "$_qp_vtok" in
+        QP_AUDIO_VOLUME=*) QP_VOL_INITIAL="${_qp_vtok#QP_AUDIO_VOLUME=}" ;;
+    esac
+done
+case "$QP_VOL_INITIAL" in ''|*[!0-9]*) QP_VOL_INITIAL=80 ;; esac
+if [ "$QP_VOL_INITIAL" -le 100 ] 2>/dev/null; then
+    printf '%s\n' "$QP_VOL_INITIAL" > "$QP_VOL_TARGET" 2>/dev/null || true
+else
+    printf '80\n' > "$QP_VOL_TARGET" 2>/dev/null || true
+fi
+
+(
+    QP_VOL_MIN=""
+    QP_VOL_MAX=""
+    _last_idx=""
+    while true; do
+        _target=""
+        if [ -r "$QP_VOL_TARGET" ]; then
+            IFS= read -r _target < "$QP_VOL_TARGET" 2>/dev/null || true
+        fi
+        if qp_music_index_for_pct "$_target" 2>/dev/null; then
+            if [ -z "$QP_VOL_MIN" ] || [ -z "$QP_VOL_MAX" ]; then
+                _info=$(cmd media_session volume --stream 3 --get 2>/dev/null || true)
+                qp_set_music_range_from_info "$_info" || {
+                    QP_VOL_MIN=0
+                    QP_VOL_MAX=25
+                }
+            fi
+            if qp_music_index_for_pct "$_target" 2>/dev/null && [ "$QP_VOL_INDEX" != "$_last_idx" ]; then
+                if cmd media_session volume --stream 3 --set "$QP_VOL_INDEX" >/dev/null 2>&1; then
+                    _last_idx="$QP_VOL_INDEX"
+                fi
+            fi
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+) &
+
 is_protected_pkg() {
     case "$1" in
         android|com.android.systemui|com.android.launcher3|com.google.android.apps.nexuslauncher|com.android.launcher|org.blissos.launcher)
@@ -920,6 +1002,9 @@ if [ -x /data/local/tmp/qp_apk_label ]; then
                                 input text "$_text"
                                 ;;
                         esac
+                        ;;
+                    QP_CMD:VOL:*)
+                        qp_write_volume_target "${_cmd#QP_CMD:VOL:}" || true
                         ;;
                     QP_CMD:STOP:*)
                         _pkg="${_cmd#QP_CMD:STOP:}"
@@ -1989,7 +2074,9 @@ mkdir -p /sfs\n\
 [ -b /dev/loop0 ] || mknod -m 660 /dev/loop0 b 7 0\n\
 QP_EROFS_MOUNTED=0\n\
 if [ -b /dev/vdb ] && mount -t erofs -o ro /dev/vdb /sfs 2>/dev/null; then\n\
-\tif [ -f /sfs/system.img ]; then\n\
+\tif [ -f /sfs/system/build.prop ] && [ -x /sfs/init ] && mount --move /sfs /android; then\n\
+\t\tQP_EROFS_MOUNTED=1\n\
+\telif [ -f /sfs/system.img ]; then\n\
 \t\tif (losetup --direct-io=on /dev/loop0 /sfs/system.img 2>/dev/null && mount -o ro /dev/loop0 /android 2>/dev/null); then\n\
 \t\t\tQP_EROFS_MOUNTED=1\n\
 \t\telif mount -o loop,ro /sfs/system.img /android 2>/dev/null; then\n\
@@ -2833,6 +2920,7 @@ fn compile_bridge_for(out_path: &Path, target: &str) -> QemuResult<()> {
             "libc.so",
             "int open(const char *p, int f, ...) { return -1; }\n\
              long read(int fd, void *b, unsigned long c) { return -1; }\n\
+             int setenv(const char *k, const char *v, int o) { return 0; }\n\
              int close(int fd) { return 0; }\n\
              int *__errno(void) { static int e = 0; return &e; }\n\
              void *memcpy(void *d, const void *s, unsigned long n) { return d; }\n\
@@ -3892,6 +3980,8 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(QP_POST_BOOT_SCRIPT.contains("cpu.uclamp.min"));
         assert!(QP_POST_BOOT_SCRIPT.contains("/sys/block/vd*/queue"));
         assert!(once.contains("mount -t erofs -o ro /dev/vdb /sfs"));
+        assert!(once.contains("[ -x /sfs/init ] && mount --move /sfs /android; then"));
+        assert!(once.contains("elif [ -f /sfs/system.img ]; then"));
 
         // Dynamic Android 13 profile script, Vulkan proxy setup, and foreground watcher.
         assert!(once.contains("/gki-mods/qp_profile_apply.sh"));
@@ -3993,6 +4083,7 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(QP_FG_WATCH_SCRIPT.contains("--serial-rx \"$QP_CTRL_DEV\""));
         assert!(QP_FG_WATCH_SCRIPT.contains("QP_CTRL_FIFO=\"/dev/.qp_ctrl_tx\""));
         assert!(QP_FG_WATCH_SCRIPT.contains("QP_CMD:STOP:"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_CMD:VOL:*)"));
         assert!(QP_FG_WATCH_SCRIPT.contains("QP_IME="));
         assert!(!QP_FG_WATCH_SCRIPT.contains("dumpsys input_method"));
         assert!(QP_FG_WATCH_SCRIPT.contains("qemuplay.ctrl"));
@@ -4016,8 +4107,8 @@ exec ${SWITCH:-switch_root} /android /init\n";
             "initial dumpsys snapshot must run after background subshells and immediately before logcat"
         );
         assert!(QP_FG_WATCH_SCRIPT.contains("LAST_PKG_FILE=\"/dev/.qp_fg_last\""));
-        assert_eq!(INITRD_SCHEMA_VERSION, 35);
-        assert_eq!(INITRD_SCHEMA_MARKER_REL, "gki-mods/.qp_initrd_v35");
+        assert_eq!(INITRD_SCHEMA_VERSION, 37);
+        assert_eq!(INITRD_SCHEMA_MARKER_REL, "gki-mods/.qp_initrd_v37");
         assert!(once.contains("if [ \"$_qp_sf_fps\" -gt 240 ]; then"));
         assert!(once.contains("qp_patch_exec_bytes11 \"/android/system/bin/surfaceflinger\""));
         assert!(QP_POST_BOOT_SCRIPT.contains("USER_PREF_MATCHES=1"));
@@ -4204,6 +4295,54 @@ exec ${SWITCH:-switch_root} /android /init\n";
             0o755
         );
         assert!(!dst_skip.exists());
+    }
+
+    #[test]
+    fn guest_volume_bridge_maps_percent_to_stream_range() {
+        let funcs = QP_FG_WATCH_SCRIPT
+            .split("# QP_VOLUME_FUNC_BEGIN\n")
+            .nth(1)
+            .and_then(|s| s.split("# QP_VOLUME_FUNC_END").next())
+            .expect("volume helper block");
+        let tmp = tempdir().expect("tempdir");
+        let target = tmp.path().join("target");
+        let script = format!(
+            r#"
+QP_VOL_TARGET="{}"
+{funcs}
+qp_set_music_range_from_info '[V] volume is 5 in range [0..25]' || exit 1
+qp_music_index_for_pct 0 || exit 2
+[ "$QP_VOL_INDEX" = "0" ] || exit 3
+qp_music_index_for_pct 20 || exit 4
+[ "$QP_VOL_INDEX" = "5" ] || exit 5
+qp_music_index_for_pct 50 || exit 6
+[ "$QP_VOL_INDEX" = "13" ] || exit 7
+qp_music_index_for_pct 100 || exit 8
+[ "$QP_VOL_INDEX" = "25" ] || exit 9
+qp_write_volume_target 73 || exit 10
+qp_write_volume_target 101 && exit 11
+qp_write_volume_target abc && exit 12
+qp_write_volume_target '' && exit 13
+[ "$(cat "$QP_VOL_TARGET")" = "73" ] || exit 14
+qp_set_music_range_from_info '[V] volume is 5 in range [1..15]' || exit 15
+qp_music_index_for_pct 0 && [ "$QP_VOL_INDEX" = "1" ] || exit 16
+qp_music_index_for_pct 100 && [ "$QP_VOL_INDEX" = "15" ] || exit 17
+qp_set_music_range_from_info 'garbage' && exit 18
+[ "$QP_VOL_MIN" = "1" ] && [ "$QP_VOL_MAX" = "15" ] || exit 19
+"#,
+            target.display()
+        );
+        let out = Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run volume helper test");
+        assert!(
+            out.status.success(),
+            "volume helper failed: status={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap().trim(), "73");
     }
 
     #[test]

@@ -490,7 +490,7 @@ impl AudioController {
     }
 
     pub fn saved_level(&self, instance_id: &InstanceId) -> u8 {
-        self.saved_levels.get(instance_id).copied().unwrap_or(80)
+        self.saved_levels.get(instance_id).copied().unwrap_or(100)
     }
 
     pub fn is_instance_muted(&self, instance_id: &InstanceId) -> bool {
@@ -500,7 +500,8 @@ impl AudioController {
             .unwrap_or(false)
     }
 
-    /// Sets volume `0..=100` for the QEMU sink input matching `pid` or `app_name_hint`.
+    /// Sets host stream volume `0..=100` for the QEMU sink input matching `pid` or `app_name_hint`.
+    /// The player UI keeps this at `100` (unity gain) and controls loudness via Android stream volume.
     pub fn set_volume(
         &mut self,
         instance_id: &InstanceId,
@@ -508,15 +509,28 @@ impl AudioController {
         qemu_pid: Option<u32>,
         app_name_hint: Option<&str>,
     ) -> GuestResult<u8> {
+        self.set_volume_checked(instance_id, volume, qemu_pid, app_name_hint)
+            .map(|_| volume.min(100))
+    }
+
+    /// Like `set_volume`, but reports whether a live sink input was found and updated.
+    pub fn set_volume_checked(
+        &mut self,
+        instance_id: &InstanceId,
+        volume: u8,
+        qemu_pid: Option<u32>,
+        app_name_hint: Option<&str>,
+    ) -> GuestResult<bool> {
         let clamped = volume.min(100);
         self.saved_levels.insert(instance_id.clone(), clamped);
         if self.mute_all || self.is_instance_muted(instance_id) {
-            return Ok(clamped);
+            return Ok(false);
         }
         if let Some(sink_id) = self.find_sink_input_id(qemu_pid, app_name_hint)? {
             self.apply_volume(&sink_id, clamped)?;
+            return Ok(true);
         }
-        Ok(clamped)
+        Ok(false)
     }
 
     /// Steps volume up/down (default `VOLUME_STEP = 7`), clamped to `0..=100`.

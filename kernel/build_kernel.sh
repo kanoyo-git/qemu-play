@@ -191,7 +191,8 @@ required = [
     "CONFIG_FAILOVER=y",
     "CONFIG_NET_FAILOVER=y",
     "CONFIG_VIRTIO_NET=y",
-    "# CONFIG_VIRTIO_BALLOON is not set",
+    "CONFIG_VIRTIO_BALLOON=y",
+    "CONFIG_PAGE_REPORTING=y",
     "CONFIG_HW_RANDOM_VIRTIO=y",
     "CONFIG_VIRTIO_INPUT=y",
     "CONFIG_SND_VIRTIO=y",
@@ -227,6 +228,7 @@ required = [
     "CONFIG_CRYPTO_SHA1_SSSE3=y",
     "CONFIG_DEBUG_INFO_BTF=y",
     "CONFIG_EROFS_FS=y",
+    "CONFIG_EROFS_FS_ZIP_LZMA=y",
     "CONFIG_OVERLAY_FS=y",
     "CONFIG_ANDROID_BINDER_IPC=y",
     "CONFIG_ANDROID_BINDERFS=y",
@@ -240,7 +242,6 @@ required = [
 missing = [r for r in required if r not in lines]
 forbidden = [
     "CONFIG_TRACE_GPU_MEM=y",
-    "CONFIG_PAGE_REPORTING=y",
     "CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y",
     "CONFIG_ANDROID_VENDOR_HOOKS=y",
 ]

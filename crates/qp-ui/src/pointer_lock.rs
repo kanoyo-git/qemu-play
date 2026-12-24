@@ -39,6 +39,23 @@ struct DispatchState {
     accum_dy: f64,
     input_handle: Option<InputHandle>,
     evdev_grab: Option<EvdevMouseGrab>,
+    releasing: Option<EvdevMouseGrab>,
+}
+
+impl DispatchState {
+    fn stop_evdev(&mut self) {
+        if let Some(mut grab) = self.evdev_grab.take() {
+            grab.stop_input();
+            self.releasing = Some(grab);
+        }
+    }
+
+    fn can_grab_evdev(&mut self) -> bool {
+        if self.releasing.as_ref().is_some_and(EvdevMouseGrab::teardown_finished) {
+            self.releasing = None;
+        }
+        self.releasing.is_none()
+    }
 }
 
 impl Dispatch<WlRegistry, ()> for DispatchState {
@@ -132,9 +149,7 @@ impl Dispatch<ZwpLockedPointerV1, ()> for DispatchState {
                 debug!("Wayland pointer lock activated by compositor");
             }
             zwp_locked_pointer_v1::Event::Unlocked => {
-                if state.evdev_grab.take().is_some() {
-                    debug!("released direct evdev mouse grab after compositor unlock");
-                }
+                state.stop_evdev();
                 state.compositor_locked = false;
                 state.lock_pending = false;
                 state.received_rel_motion = false;
@@ -209,6 +224,7 @@ impl WaylandPointerLockInner {
                 accum_dy: 0.0,
                 input_handle: None,
                 evdev_grab: None,
+                releasing: None,
             },
             wl_pointer: None,
             locked_pointer: None,
@@ -276,8 +292,7 @@ impl WaylandPointerLockInner {
     }
 
     fn release_active_lock(&mut self) {
-        // Release exclusive evdev grab first so host cursor control returns immediately.
-        self.state.evdev_grab.take();
+        self.state.stop_evdev();
         if let Some(source) = self.poll_source.take() {
             source.remove();
         }
@@ -319,7 +334,7 @@ impl WaylandPointerLockInner {
     fn check_evdev_liveness(&mut self) {
         let detached = self.state.evdev_grab.as_ref().is_some_and(|g| !g.is_alive());
         if detached {
-            self.state.evdev_grab = None;
+            self.state.stop_evdev();
         }
         let needs_wayland_rel_fallback = detached
             || (self.state.compositor_locked && self.state.evdev_grab.is_none());
@@ -589,7 +604,9 @@ impl WaylandPointerLock {
 
         // Try direct Linux evdev grab first when foreground-active so high-polling mice
         // (1000-8000 Hz) bypass kwin_wayland and GTK4 main-loop wakeups during aim-lock.
-        let evdev_grab = if allow_evdev {
+        // A rapid re-lock uses Wayland until the next lock cycle. Never grab a
+        // partially released set of receiver interfaces or join a live reader here.
+        let evdev_grab = if allow_evdev && self.inner.borrow_mut().state.can_grab_evdev() {
             EvdevMouseGrab::try_acquire(input_handle.clone(), on_evdev_thread_start)
         } else {
             None
