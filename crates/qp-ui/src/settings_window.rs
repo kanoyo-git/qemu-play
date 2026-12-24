@@ -1,6 +1,6 @@
 //! 10-pane Settings window matching `02-settings-and-profiles.md`:
 //! Performance, Display, Graphics, Audio, Gamepad, Preferences (live en_us/ru_ru + theme,
-//! isolated ADB off by default, zero root toggle), Device Profile (Android 13 presets + custom + carrier),
+//! isolated ADB off by default, zero root toggle), Device Profile (versioned presets + custom + carrier),
 //! Shortcuts (all 25 actions across 5 categories, click-to-capture, conflict highlighting),
 //! User Data (.tar.zst backup/restore, `fallocate --dig-holes` cleanup, factory reset),
 //! and About & Diagnostics (redacted `.tar.gz` bundle export).
@@ -20,17 +20,17 @@ use gtk4::{
     Separator, SpinButton, Stack, StringList, Switch, Window,
 };
 use qp_core::config::{
-    diff_restart_required, validate_global_settings, validate_instance_settings,
+    diff_restart_required, max_fps_for_mode, validate_global_settings, validate_instance_settings,
     validate_resolution, DeviceProfileCatalog, DeviceProfileMode, GlobalSettings, HostLimits,
     InstanceSettings, ShortcutAction, ShortcutCategory, ShortcutConfig, DEFAULT_COUNTRY_CODE,
-    DEFAULT_LOCALE_TAG, DEFAULT_TIMEZONE, MAX_DPI, MAX_HIGH_FPS, MAX_STANDARD_FPS, MIN_DPI,
+    DEFAULT_LOCALE_TAG, DEFAULT_TIMEZONE, MAX_DPI, MAX_HIGH_FPS, MAX_ULTRA_HIGH_FPS, MIN_DPI,
     MIN_FPS, MIN_RAM_MB, MIN_RESOLUTION,
 };
 use qp_core::i18n::{tr, tr_fmt, Locale};
 use qp_core::keymap::GamepadMode;
 use qp_core::models::{
-    AbiMode, AstcMode, CpuPreset, ExitBehavior, InstanceId, NativeBridgeMode, NativeGamepadMode,
-    OrientationMode, RamPreset, RendererMode, ThemeKind,
+    AbiMode, AstcMode, AudioProfile, CpuPreset, ExitBehavior, InstanceId, NativeBridgeMode,
+    NativeGamepadMode, OrientationMode, RamPreset, RendererMode, ThemeKind,
 };
 use qp_guest::hardware::{build_host_summary, set_pointer_location, set_show_taps};
 use qp_input::eco::{MAX_ECO_FPS, MIN_ECO_FPS};
@@ -47,7 +47,7 @@ use crate::dialogs::{
     detect_host_limits, format_bytes, is_dir_writable, make_modal_window, show_confirm_dialog,
     spawn_export_diagnostics, with_guard,
 };
-use crate::state::{AppState, UiEvent};
+use crate::state::{AppState, AppStateInner, UiEvent};
 
 const LANDSCAPE_PRESETS: [(u32, u32); 8] = [
     (960, 540),
@@ -158,6 +158,7 @@ pub fn show_for_instance(
     let guard = Rc::new(Cell::new(false));
     let allow_close = Rc::new(Cell::new(false));
     let res_valid = Rc::new(Cell::new(true));
+    let spin_inputs: Rc<RefCell<Vec<SpinButton>>> = Rc::new(RefCell::new(Vec::new()));
 
     let win = make_modal_window(parent, tr(locale, "settings.title"), 820, 660, true);
     let outer = GtkBox::new(Orientation::Vertical, 0);
@@ -263,6 +264,7 @@ pub fn show_for_instance(
         &limits,
         Rc::clone(&draft_ref),
         Rc::clone(&guard),
+        Rc::clone(&spin_inputs),
         Rc::clone(&mark_dirty),
     );
     stack.add_named(&p_perf, Some("perf"));
@@ -286,7 +288,6 @@ pub fn show_for_instance(
         &gfx_box,
         locale,
         &host_caps.gpus,
-        selected_gpu.as_ref(),
         Rc::clone(&draft_ref),
         Rc::clone(&mark_dirty),
     );
@@ -294,7 +295,14 @@ pub fn show_for_instance(
 
     // --- TAB 4: Audio ---
     let (p_aud, aud_box) = make_page();
-    build_audio_tab(&aud_box, locale, Rc::clone(&draft_ref), Rc::clone(&mark_dirty));
+    build_audio_tab(
+        &aud_box,
+        locale,
+        Rc::clone(&draft_ref),
+        Rc::clone(&guard),
+        Rc::clone(&spin_inputs),
+        Rc::clone(&mark_dirty),
+    );
     stack.add_named(&p_aud, Some("audio"));
 
     // --- TAB 5: Gamepad ---
@@ -325,7 +333,7 @@ pub fn show_for_instance(
     );
     stack.add_named(&p_pref, Some("prefs"));
 
-    // --- TAB 7: Device Profile (Android 13 presets + custom + carrier) ---
+    // --- TAB 7: Device Profile (versioned presets + custom + carrier) ---
     let (p_dev, dev_box) = make_page();
     build_device_profile_tab(
         &dev_box,
@@ -400,7 +408,12 @@ pub fn show_for_instance(
         let target_id = target_id.clone();
         let win_s = win.clone();
         let mark_dirty = Rc::clone(&mark_dirty);
+        let spin_inputs = Rc::clone(&spin_inputs);
         Rc::new(move |close_after: bool, allow_close_flag: Rc<Cell<bool>>| {
+            // Commit manually typed values in SpinButtons even when Save is clicked before blur/Enter.
+            for sp in spin_inputs.borrow().iter() {
+                sp.update();
+            }
             let draft = draft_ref.borrow().clone();
             if let Err(errs) = validate_instance_settings(&draft.inst, &limits) {
                 state.lock().toast(errs[0].to_string(), true);
@@ -429,6 +442,8 @@ pub fn show_for_instance(
                     st.persist_shortcuts();
                     st.instances.insert(target_id.clone(), draft_in.inst.clone());
                     st.persist_instance(&draft_in.inst);
+                    st.reselect_gpu();
+                    st.apply_audio_profile(&target_id, draft_in.inst.audio.profile);
 
                     st.eco_controller
                         .set_global_target_fps(draft_in.global.eco_mode.target_fps);
@@ -473,22 +488,23 @@ pub fn show_for_instance(
                                     "printf '%s' '{}' > /data/local/tmp/qp_bridge_rules.conf && chmod 644 /data/local/tmp/qp_bridge_rules.conf",
                                     rules_conf.replace('\'', "'\\''")
                                 );
-                                if let Err(err) = adb.shell(&[&cmd]) {
+                                if let Err(err) = adb.shell(&["sh", "-c", &cmd]) {
                                     debug!(?err, "live qp_bridge_rules.conf sync skipped");
                                 }
                             });
                         }
                     }
 
-                    if restart_now {
-                        st.stop_instance(&target_id);
-                        if let Err(err) = st.start_instance(&target_id) {
-                            st.toast(err, true);
-                        }
-                    }
                     st.emit(UiEvent::RefreshInstances);
                     st.toast(tr(locale, "toast.settings_saved"), false);
                     drop(st);
+
+                    if restart_now {
+                        AppStateInner::restart_instance_async(
+                            Arc::clone(&state),
+                            target_id.clone(),
+                        );
+                    }
 
                     *orig_ref.borrow_mut() = draft_in;
                     mark_dirty();
@@ -679,12 +695,25 @@ fn build_performance_tab(
     limits: &HostLimits,
     draft: Rc<RefCell<SettingsSnapshot>>,
     guard: Rc<Cell<bool>>,
+    spin_inputs: Rc<RefCell<Vec<SpinButton>>>,
     mark_dirty: Rc<dyn Fn()>,
 ) {
     let max_vcpu = limits.max_vcpu();
     let max_ram = limits.max_ram_mb();
     let min_ram = MIN_RAM_MB.max(1024).min(max_ram);
-    let (cpu_preset, vcpu, ram_preset, ram_mb, fps, high_fps, show_fps, vsync, eco_fps) = {
+    let (
+        cpu_preset,
+        vcpu,
+        ram_preset,
+        ram_mb,
+        fps,
+        high_fps,
+        ultra_high_fps,
+        show_fps,
+        vsync,
+        hide_hv,
+        eco_fps,
+    ) = {
         let d = draft.borrow();
         (
             d.inst.cpu_preset,
@@ -693,8 +722,10 @@ fn build_performance_tab(
             d.inst.ram_mb,
             d.inst.fps_cap,
             d.inst.high_fps_enabled,
+            d.inst.ultra_high_fps_enabled,
             d.inst.show_fps_overlay,
             d.inst.vsync_enabled,
+            d.inst.hide_hypervisor,
             d.global.eco_mode.target_fps,
         )
     };
@@ -722,25 +753,31 @@ fn build_performance_tab(
         CpuPreset::High => 2,
         CpuPreset::Custom => 3,
     });
-    let cpu_scale = Scale::with_range(Orientation::Horizontal, 1.0, max_vcpu as f64, 1.0);
+    let cpu_scale = Scale::with_range(Orientation::Horizontal, 1.0, max_vcpu.max(2) as f64, 1.0);
     cpu_scale.set_value(vcpu.clamp(1, max_vcpu) as f64);
     cpu_scale.set_draw_value(false);
     cpu_scale.set_hexpand(true);
-    let cpu_val_lbl = Label::new(Some(&vcpu.clamp(1, max_vcpu).to_string()));
-    cpu_val_lbl.add_css_class("qp-tabular");
-    cpu_val_lbl.set_width_chars(3);
-    cpu_val_lbl.set_halign(Align::End);
+    let cpu_spin = SpinButton::with_range(1.0, max_vcpu.max(1) as f64, 1.0);
+    cpu_spin.set_numeric(true);
+    cpu_spin.set_value(vcpu.clamp(1, max_vcpu) as f64);
+    cpu_spin.set_width_chars(3);
+    cpu_spin.add_css_class("qp-tabular");
+    if max_vcpu <= 1 {
+        cpu_scale.set_sensitive(false);
+        cpu_spin.set_sensitive(false);
+    }
+    spin_inputs.borrow_mut().push(cpu_spin.clone());
     let cpu_row = GtkBox::new(Orientation::Horizontal, 12);
     cpu_row.append(&cpu_dd);
     cpu_row.append(&cpu_scale);
-    cpu_row.append(&cpu_val_lbl);
+    cpu_row.append(&cpu_spin);
     box_.append(&cpu_row);
 
     {
         let d_c = Rc::clone(&draft);
         let g = Rc::clone(&guard);
         let cs = cpu_scale.clone();
-        let cv = cpu_val_lbl.clone();
+        let sp = cpu_spin.clone();
         let md = Rc::clone(&mark_dirty);
         cpu_dd.connect_selected_notify(move |dd| {
             if g.get() {
@@ -753,8 +790,10 @@ fn build_performance_tab(
                 _ => CpuPreset::Custom,
             };
             let cores = preset.resolve_cores(max_vcpu, cs.value().round() as u32);
-            with_guard(&g, || cs.set_value(cores as f64));
-            cv.set_text(&cores.to_string());
+            with_guard(&g, || {
+                cs.set_value(cores as f64);
+                sp.set_value(cores as f64);
+            });
             {
                 let mut d = d_c.borrow_mut();
                 d.inst.cpu_preset = preset;
@@ -767,21 +806,71 @@ fn build_performance_tab(
         let d_c = Rc::clone(&draft);
         let g = Rc::clone(&guard);
         let dd = cpu_dd.clone();
-        let cv = cpu_val_lbl;
+        let sp = cpu_spin.clone();
         let md = Rc::clone(&mark_dirty);
         cpu_scale.connect_value_changed(move |sc| {
             if g.get() {
                 return;
             }
-            let cores = sc.value().round() as u32;
-            cv.set_text(&cores.to_string());
-            with_guard(&g, || dd.set_selected(3));
+            let cores = (sc.value().round() as u32).clamp(1, max_vcpu);
+            with_guard(&g, || {
+                sp.set_value(cores as f64);
+                dd.set_selected(3);
+            });
             {
                 let mut d = d_c.borrow_mut();
                 d.inst.cpu_preset = CpuPreset::Custom;
                 d.inst.vcpu_count = cores;
             }
             md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let dd = cpu_dd.clone();
+        let cs = cpu_scale.clone();
+        let md = Rc::clone(&mark_dirty);
+        cpu_spin.connect_value_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            let cores = (sp.value().round() as u32).clamp(1, max_vcpu);
+            with_guard(&g, || {
+                cs.set_value(cores as f64);
+                dd.set_selected(3);
+            });
+            {
+                let mut d = d_c.borrow_mut();
+                d.inst.cpu_preset = CpuPreset::Custom;
+                d.inst.vcpu_count = cores;
+            }
+            md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let dd = cpu_dd;
+        let cs = cpu_scale;
+        let md = Rc::clone(&mark_dirty);
+        cpu_spin.connect_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            if let Ok(val) = sp.text().trim().parse::<u32>() {
+                if (1..=max_vcpu).contains(&val) {
+                    with_guard(&g, || {
+                        cs.set_value(val as f64);
+                        dd.set_selected(3);
+                    });
+                    let mut d = d_c.borrow_mut();
+                    d.inst.cpu_preset = CpuPreset::Custom;
+                    d.inst.vcpu_count = val;
+                    drop(d);
+                    md();
+                }
+            }
         });
     }
 
@@ -809,14 +898,19 @@ fn build_performance_tab(
     ram_scale.set_value(ram_mb.clamp(min_ram, max_ram) as f64);
     ram_scale.set_draw_value(false);
     ram_scale.set_hexpand(true);
-    let ram_val_lbl = Label::new(Some(&format!("{} {mb_unit}", ram_mb.clamp(min_ram, max_ram))));
-    ram_val_lbl.add_css_class("qp-tabular");
-    ram_val_lbl.set_width_chars(8);
-    ram_val_lbl.set_halign(Align::End);
-    let ram_row = GtkBox::new(Orientation::Horizontal, 12);
+    let ram_spin = SpinButton::with_range(min_ram as f64, max_ram.max(min_ram) as f64, 64.0);
+    ram_spin.set_numeric(true);
+    ram_spin.set_value(ram_mb.clamp(min_ram, max_ram) as f64);
+    ram_spin.set_width_chars(5);
+    ram_spin.add_css_class("qp-tabular");
+    spin_inputs.borrow_mut().push(ram_spin.clone());
+    let ram_unit_lbl = Label::new(Some(mb_unit));
+    ram_unit_lbl.add_css_class("qp-muted");
+    let ram_row = GtkBox::new(Orientation::Horizontal, 10);
     ram_row.append(&ram_dd);
     ram_row.append(&ram_scale);
-    ram_row.append(&ram_val_lbl);
+    ram_row.append(&ram_spin);
+    ram_row.append(&ram_unit_lbl);
     box_.append(&ram_row);
     box_.append(&muted_label(&tr_fmt(
         locale,
@@ -828,7 +922,7 @@ fn build_performance_tab(
         let d_c = Rc::clone(&draft);
         let g = Rc::clone(&guard);
         let rs = ram_scale.clone();
-        let rv = ram_val_lbl.clone();
+        let sp = ram_spin.clone();
         let md = Rc::clone(&mark_dirty);
         let total_ram = limits.total_ram_mb;
         let cores = limits.logical_cores;
@@ -843,8 +937,10 @@ fn build_performance_tab(
                 _ => RamPreset::Custom,
             };
             let mb = preset.resolve_ram_mb(total_ram, cores, max_ram, rs.value().round() as u32);
-            with_guard(&g, || rs.set_value(mb as f64));
-            rv.set_text(&format!("{mb} {mb_unit}"));
+            with_guard(&g, || {
+                rs.set_value(mb as f64);
+                sp.set_value(mb as f64);
+            });
             {
                 let mut d = d_c.borrow_mut();
                 d.inst.ram_preset = preset;
@@ -857,15 +953,17 @@ fn build_performance_tab(
         let d_c = Rc::clone(&draft);
         let g = Rc::clone(&guard);
         let dd = ram_dd.clone();
-        let rv = ram_val_lbl;
+        let sp = ram_spin.clone();
         let md = Rc::clone(&mark_dirty);
         ram_scale.connect_value_changed(move |sc| {
             if g.get() {
                 return;
             }
-            let mb = sc.value().round() as u32;
-            rv.set_text(&format!("{mb} {mb_unit}"));
-            with_guard(&g, || dd.set_selected(3));
+            let mb = (sc.value().round() as u32).clamp(min_ram, max_ram);
+            with_guard(&g, || {
+                sp.set_value(mb as f64);
+                dd.set_selected(3);
+            });
             {
                 let mut d = d_c.borrow_mut();
                 d.inst.ram_preset = RamPreset::Custom;
@@ -874,20 +972,70 @@ fn build_performance_tab(
             md();
         });
     }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let dd = ram_dd.clone();
+        let rs = ram_scale.clone();
+        let md = Rc::clone(&mark_dirty);
+        ram_spin.connect_value_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            let mb = (sp.value().round() as u32).clamp(min_ram, max_ram);
+            with_guard(&g, || {
+                rs.set_value(mb as f64);
+                dd.set_selected(3);
+            });
+            {
+                let mut d = d_c.borrow_mut();
+                d.inst.ram_preset = RamPreset::Custom;
+                d.inst.ram_mb = mb;
+            }
+            md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let dd = ram_dd;
+        let rs = ram_scale;
+        let md = Rc::clone(&mark_dirty);
+        ram_spin.connect_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            if let Ok(val) = sp.text().trim().parse::<u32>() {
+                if (min_ram..=max_ram).contains(&val) {
+                    with_guard(&g, || {
+                        rs.set_value(val as f64);
+                        dd.set_selected(3);
+                    });
+                    let mut d = d_c.borrow_mut();
+                    d.inst.ram_preset = RamPreset::Custom;
+                    d.inst.ram_mb = val;
+                    drop(d);
+                    md();
+                }
+            }
+        });
+    }
 
     box_.append(&Separator::new(Orientation::Horizontal));
     box_.append(&section_label(tr(locale, "engine.fps_title")));
 
-    let fps_max = if high_fps { MAX_HIGH_FPS } else { MAX_STANDARD_FPS };
+    let fps_max = max_fps_for_mode(high_fps, ultra_high_fps);
     let fps_clamped = fps.clamp(MIN_FPS, fps_max);
     let fps_scale = Scale::with_range(Orientation::Horizontal, MIN_FPS as f64, fps_max as f64, 1.0);
     fps_scale.set_value(fps_clamped as f64);
     fps_scale.set_draw_value(false);
     fps_scale.set_hexpand(true);
     let fps_spin = SpinButton::with_range(MIN_FPS as f64, fps_max as f64, 1.0);
+    fps_spin.set_numeric(true);
     fps_spin.set_value(fps_clamped as f64);
     fps_spin.set_width_chars(4);
     fps_spin.add_css_class("qp-tabular");
+    spin_inputs.borrow_mut().push(fps_spin.clone());
     let fps_unit_lbl = Label::new(Some("FPS"));
     fps_unit_lbl.add_css_class("qp-muted");
     let fps_row = GtkBox::new(Orientation::Horizontal, 10);
@@ -899,14 +1047,26 @@ fn build_performance_tab(
 
     let high_fps_cb = CheckButton::with_label(tr(locale, "engine.high_fps"));
     high_fps_cb.set_active(high_fps);
+    let ultra_fps_box = GtkBox::new(Orientation::Vertical, 4);
+    ultra_fps_box.set_margin_start(24);
+    ultra_fps_box.set_visible(high_fps);
+    let ultra_fps_cb = CheckButton::with_label(tr(locale, "engine.ultra_high_fps"));
+    ultra_fps_cb.set_active(high_fps && ultra_high_fps);
+    ultra_fps_box.append(&ultra_fps_cb);
+    ultra_fps_box.append(&muted_label(tr(locale, "engine.ultra_high_fps_hint")));
     let show_fps_cb = CheckButton::with_label(tr(locale, "engine.show_fps"));
     show_fps_cb.set_active(show_fps);
     let vsync_cb = CheckButton::with_label(tr(locale, "engine.vsync"));
     vsync_cb.set_active(vsync);
+    let hide_hv_cb = CheckButton::with_label(tr(locale, "settings.hide_hypervisor"));
+    hide_hv_cb.set_active(hide_hv);
     box_.append(&high_fps_cb);
+    box_.append(&ultra_fps_box);
     box_.append(&show_fps_cb);
     box_.append(&vsync_cb);
     box_.append(&muted_label(tr(locale, "engine.vsync_hint")));
+    box_.append(&hide_hv_cb);
+    box_.append(&muted_label(tr(locale, "settings.hide_hypervisor_desc")));
 
     {
         let d_c = Rc::clone(&draft);
@@ -942,11 +1102,43 @@ fn build_performance_tab(
         let d_c = Rc::clone(&draft);
         let g = Rc::clone(&guard);
         let fs = fps_scale.clone();
-        let sp = fps_spin;
+        let md = Rc::clone(&mark_dirty);
+        fps_spin.connect_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            if let Ok(val) = sp.text().trim().parse::<u32>() {
+                let max = {
+                    let d = d_c.borrow();
+                    max_fps_for_mode(d.inst.high_fps_enabled, d.inst.ultra_high_fps_enabled)
+                };
+                if (MIN_FPS..=max).contains(&val) {
+                    with_guard(&g, || fs.set_value(val as f64));
+                    d_c.borrow_mut().inst.fps_cap = val;
+                    md();
+                }
+            }
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let fs = fps_scale.clone();
+        let sp = fps_spin.clone();
+        let u_box = ultra_fps_box;
+        let u_cb = ultra_fps_cb.clone();
         let md = Rc::clone(&mark_dirty);
         high_fps_cb.connect_toggled(move |cb| {
+            if g.get() {
+                return;
+            }
             let on = cb.is_active();
-            let max = if on { MAX_HIGH_FPS } else { MAX_STANDARD_FPS };
+            let ultra = on && u_cb.is_active();
+            if !on {
+                with_guard(&g, || u_cb.set_active(false));
+            }
+            u_box.set_visible(on);
+            let max = max_fps_for_mode(on, ultra);
             let cur = (fs.value().round() as u32).clamp(MIN_FPS, max);
             with_guard(&g, || {
                 fs.set_range(MIN_FPS as f64, max as f64);
@@ -956,6 +1148,33 @@ fn build_performance_tab(
             });
             let mut d = d_c.borrow_mut();
             d.inst.high_fps_enabled = on;
+            d.inst.ultra_high_fps_enabled = ultra;
+            d.inst.fps_cap = cur;
+            drop(d);
+            md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let fs = fps_scale;
+        let sp = fps_spin;
+        let md = Rc::clone(&mark_dirty);
+        ultra_fps_cb.connect_toggled(move |cb| {
+            if g.get() {
+                return;
+            }
+            let ultra = cb.is_active();
+            let max = if ultra { MAX_ULTRA_HIGH_FPS } else { MAX_HIGH_FPS };
+            let cur = (fs.value().round() as u32).clamp(MIN_FPS, max);
+            with_guard(&g, || {
+                fs.set_range(MIN_FPS as f64, max as f64);
+                sp.set_range(MIN_FPS as f64, max as f64);
+                fs.set_value(cur as f64);
+                sp.set_value(cur as f64);
+            });
+            let mut d = d_c.borrow_mut();
+            d.inst.ultra_high_fps_enabled = ultra;
             d.inst.fps_cap = cur;
             drop(d);
             md();
@@ -974,6 +1193,14 @@ fn build_performance_tab(
         let md = Rc::clone(&mark_dirty);
         vsync_cb.connect_toggled(move |cb| {
             d_c.borrow_mut().inst.vsync_enabled = cb.is_active();
+            md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let md = Rc::clone(&mark_dirty);
+        hide_hv_cb.connect_toggled(move |cb| {
+            d_c.borrow_mut().inst.hide_hypervisor = cb.is_active();
             md();
         });
     }
@@ -1372,14 +1599,25 @@ fn build_display_tab(
     }
 }
 
+pub(crate) fn abi_options(locale: Locale, a17: bool) -> StringList {
+    let abi_items = [
+        tr(locale, "graphics.abi_auto64"),
+        tr(locale, "graphics.abi_arm64"),
+        tr(locale, "graphics.abi_auto"),
+        tr(locale, "graphics.abi_arm"),
+        tr(locale, "common.custom"),
+    ];
+    StringList::new(if a17 { &abi_items[..2] } else { &abi_items })
+}
+
 fn build_graphics_tab(
     box_: &GtkBox,
     locale: Locale,
     gpus: &[qp_core::models::GpuInfo],
-    selected_gpu: Option<&qp_core::models::GpuInfo>,
     draft: Rc<RefCell<SettingsSnapshot>>,
     mark_dirty: Rc<dyn Fn()>,
 ) {
+    let a17 = draft.borrow().inst.android_api_level == 37;
     let (renderer, astc, astc_hw, abi, bridge, prefer_dgpu) = {
         let d = draft.borrow();
         (
@@ -1388,7 +1626,7 @@ fn build_graphics_tab(
             d.inst.graphics.astc_hw_supported,
             d.inst.abi_mode,
             d.inst.native_bridge,
-            d.global.prefer_dedicated_gpu,
+            d.inst.graphics.prefer_dedicated_gpu,
         )
     };
 
@@ -1407,6 +1645,9 @@ fn build_graphics_tab(
         RendererMode::Software => 3,
     });
     box_.append(&ren_dd);
+    if a17 {
+        box_.append(&muted_label(tr(locale, "graphics.venus_hint")));
+    }
     {
         let d_c = Rc::clone(&draft);
         let md = Rc::clone(&mark_dirty);
@@ -1427,19 +1668,25 @@ fn build_graphics_tab(
     dgpu_cb.set_active(prefer_dgpu);
     dgpu_cb.set_sensitive(has_discrete);
     box_.append(&dgpu_cb);
-    let gpu_label = selected_gpu
-        .map(|g| format!("{}: {}", tr(locale, "about.gpu_active"), g.name))
-        .unwrap_or_else(|| tr(locale, "graphics.dgpu_unavailable").to_string());
-    box_.append(&muted_label(&gpu_label));
+    let format_gpu_label = |prefer: bool| {
+        qp_qemu::gpu::select_gpu(gpus, prefer)
+            .map(|g| format!("{}: {}", tr(locale, "about.gpu_active"), g.name))
+            .unwrap_or_else(|| tr(locale, "graphics.dgpu_unavailable").to_string())
+    };
+    let gpu_lbl = muted_label(&format_gpu_label(prefer_dgpu));
+    box_.append(&gpu_lbl);
     {
         let d_c = Rc::clone(&draft);
         let md = Rc::clone(&mark_dirty);
+        let gpus_owned = gpus.to_vec();
+        let gpu_lbl_c = gpu_lbl.clone();
         dgpu_cb.connect_toggled(move |cb| {
             let on = cb.is_active();
-            let mut d = d_c.borrow_mut();
-            d.global.prefer_dedicated_gpu = on;
-            d.inst.graphics.prefer_dedicated_gpu = on;
-            drop(d);
+            d_c.borrow_mut().inst.graphics.prefer_dedicated_gpu = on;
+            let text = qp_qemu::gpu::select_gpu(&gpus_owned, on)
+                .map(|g| format!("{}: {}", tr(locale, "about.gpu_active"), g.name))
+                .unwrap_or_else(|| tr(locale, "graphics.dgpu_unavailable").to_string());
+            gpu_lbl_c.set_text(&text);
             md();
         });
     }
@@ -1507,23 +1754,24 @@ fn build_graphics_tab(
 
     box_.append(&Separator::new(Orientation::Horizontal));
     box_.append(&section_label(tr(locale, "graphics.abi_title")));
-    let abi_items = [
-        tr(locale, "graphics.abi_auto64"),
-        tr(locale, "graphics.abi_arm64"),
-        tr(locale, "graphics.abi_auto"),
-        tr(locale, "graphics.abi_arm"),
-        tr(locale, "common.custom"),
-    ];
-    let abi_dd = DropDown::new(Some(StringList::new(&abi_items)), gtk4::Expression::NONE);
+    let abi_dd = DropDown::new(Some(abi_options(locale, a17)), gtk4::Expression::NONE);
     abi_dd.set_selected(match abi {
         AbiMode::Auto64 => 0,
+        _ if a17 && abi != AbiMode::Arm64 => 0,
         AbiMode::Arm64 => 1,
         AbiMode::Auto => 2,
         AbiMode::Arm => 3,
         AbiMode::Custom => 4,
     });
     box_.append(&abi_dd);
-    box_.append(&muted_label(tr(locale, "graphics.abi_warn")));
+    box_.append(&muted_label(tr(
+        locale,
+        if a17 {
+            "android.arm64"
+        } else {
+            "graphics.abi_warn"
+        },
+    )));
     {
         let d_c = Rc::clone(&draft);
         let md = Rc::clone(&mark_dirty);
@@ -1551,7 +1799,14 @@ fn build_graphics_tab(
         NativeBridgeMode::NdkTranslation => 1,
     });
     box_.append(&bridge_dd);
-    box_.append(&muted_label(tr(locale, "graphics.native_bridge_hint")));
+    box_.append(&muted_label(tr(
+        locale,
+        if a17 {
+            "graphics.native_bridge_a17"
+        } else {
+            "graphics.native_bridge_hint"
+        },
+    )));
     {
         let d_c = Rc::clone(&draft);
         let md = Rc::clone(&mark_dirty);
@@ -1721,24 +1976,36 @@ fn build_audio_tab(
     box_: &GtkBox,
     locale: Locale,
     draft: Rc<RefCell<SettingsSnapshot>>,
+    guard: Rc<Cell<bool>>,
+    spin_inputs: Rc<RefCell<Vec<SpinButton>>>,
     mark_dirty: Rc<dyn Fn()>,
 ) {
-    let (vol, muted, mute_all) = {
+    let (vol, muted, mute_all, profile) = {
         let d = draft.borrow();
-        (d.inst.audio.volume, d.inst.audio.muted, d.global.manager.mute_all)
+        (
+            d.inst.audio.volume,
+            d.inst.audio.muted,
+            d.global.manager.mute_all,
+            d.inst.audio.profile,
+        )
     };
     box_.append(&section_label(tr(locale, "audio.title")));
     let vol_scale = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     vol_scale.set_value(vol as f64);
     vol_scale.set_draw_value(false);
     vol_scale.set_hexpand(true);
-    let vol_val_lbl = Label::new(Some(&format!("{vol}%")));
-    vol_val_lbl.add_css_class("qp-tabular");
-    vol_val_lbl.set_width_chars(4);
-    vol_val_lbl.set_halign(Align::End);
-    let vol_row = GtkBox::new(Orientation::Horizontal, 12);
+    let vol_spin = SpinButton::with_range(0.0, 100.0, 1.0);
+    vol_spin.set_numeric(true);
+    vol_spin.set_value(vol as f64);
+    vol_spin.set_width_chars(3);
+    vol_spin.add_css_class("qp-tabular");
+    spin_inputs.borrow_mut().push(vol_spin.clone());
+    let vol_unit_lbl = Label::new(Some("%"));
+    vol_unit_lbl.add_css_class("qp-muted");
+    let vol_row = GtkBox::new(Orientation::Horizontal, 10);
     vol_row.append(&vol_scale);
-    vol_row.append(&vol_val_lbl);
+    vol_row.append(&vol_spin);
+    vol_row.append(&vol_unit_lbl);
     box_.append(&vol_row);
 
     let mute_cb = CheckButton::with_label(tr(locale, "tool.volume_mute"));
@@ -1747,6 +2014,23 @@ fn build_audio_tab(
     mute_all_cb.set_active(mute_all);
     box_.append(&mute_cb);
     box_.append(&mute_all_cb);
+
+    box_.append(&Separator::new(Orientation::Horizontal));
+    box_.append(&section_label(tr(locale, "audio.profile_title")));
+    let profile_labels: Vec<&str> = AudioProfile::ALL
+        .iter()
+        .map(|p| tr(locale, p.label_key()))
+        .collect();
+    let profile_dd = DropDown::new(Some(StringList::new(&profile_labels)), gtk4::Expression::NONE);
+    let initial_idx = AudioProfile::ALL
+        .iter()
+        .position(|p| *p == profile)
+        .unwrap_or(0);
+    profile_dd.set_selected(initial_idx as u32);
+    let profile_desc_lbl = muted_label(tr(locale, profile.desc_key()));
+    box_.append(&profile_dd);
+    box_.append(&profile_desc_lbl);
+    box_.append(&muted_label(tr(locale, "audio.profile_live_hint")));
 
     let backend_card = GtkBox::new(Orientation::Vertical, 4);
     backend_card.add_css_class("qp-card");
@@ -1760,12 +2044,64 @@ fn build_audio_tab(
 
     {
         let d_c = Rc::clone(&draft);
-        let vv = vol_val_lbl;
+        let g = Rc::clone(&guard);
+        let sp = vol_spin.clone();
         let md = Rc::clone(&mark_dirty);
         vol_scale.connect_value_changed(move |sc| {
+            if g.get() {
+                return;
+            }
             let v = sc.value().round() as u8;
-            vv.set_text(&format!("{v}%"));
+            with_guard(&g, || sp.set_value(v as f64));
             d_c.borrow_mut().inst.audio.volume = v;
+            md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let vs = vol_scale.clone();
+        let md = Rc::clone(&mark_dirty);
+        vol_spin.connect_value_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            let v = (sp.value().round() as u32).min(100) as u8;
+            with_guard(&g, || vs.set_value(v as f64));
+            d_c.borrow_mut().inst.audio.volume = v;
+            md();
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let g = Rc::clone(&guard);
+        let vs = vol_scale;
+        let md = Rc::clone(&mark_dirty);
+        vol_spin.connect_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            if let Ok(val) = sp.text().trim().parse::<u8>() {
+                if val <= 100 {
+                    with_guard(&g, || vs.set_value(val as f64));
+                    d_c.borrow_mut().inst.audio.volume = val;
+                    md();
+                }
+            }
+        });
+    }
+    {
+        let d_c = Rc::clone(&draft);
+        let desc = profile_desc_lbl;
+        let md = Rc::clone(&mark_dirty);
+        profile_dd.connect_selected_notify(move |dd| {
+            let idx = dd.selected() as usize;
+            let selected = AudioProfile::ALL
+                .get(idx)
+                .copied()
+                .unwrap_or(AudioProfile::Standard);
+            desc.set_text(tr(locale, selected.desc_key()));
+            d_c.borrow_mut().inst.audio.profile = selected;
             md();
         });
     }
@@ -2213,13 +2549,15 @@ fn build_device_profile_tab(
     }
     box_.append(&r_preset);
 
-    let preset_labels: Vec<&str> = DeviceProfileCatalog::PRESETS
+    let api = draft.borrow().inst.android_api_level;
+    let presets = DeviceProfileCatalog::presets_for(api);
+    let preset_labels: Vec<&str> = presets
         .iter()
         .map(|p| tr(locale, p.label_i18n_key))
         .collect();
     let preset_dd = DropDown::new(Some(StringList::new(&preset_labels)), gtk4::Expression::NONE);
-    let resolved_preset = DeviceProfileCatalog::resolve_preset(&profile.preset_id);
-    let sel_preset = DeviceProfileCatalog::PRESETS
+    let resolved_preset = DeviceProfileCatalog::resolve_for(api, &profile.preset_id);
+    let sel_preset = presets
         .iter()
         .position(|p| p.id == resolved_preset.id)
         .unwrap_or(0) as u32;
@@ -2269,8 +2607,9 @@ fn build_device_profile_tab(
         Rc::new(move |preset: &qp_core::config::DeviceProfilePreset, carrier_code: &str| {
             let carrier = DeviceProfileCatalog::resolve_carrier(carrier_code);
             val_soc.set_text(&format!(
-                "{} ({} · {} cores · {} MB)",
-                preset.soc_marketing_name, preset.soc_model, preset.cpu_cores, preset.ram_mb
+                "{} ({} · {})",
+                preset.soc_marketing_name, preset.soc_model,
+                tr_fmt(locale, "device.soc_detail", &[("cores", &preset.cpu_cores.to_string()), ("ram", &preset.ram_mb.to_string())])
             ));
             val_gpu.set_text(&format!(
                 "{} — {} ({})",
@@ -2285,8 +2624,9 @@ fn build_device_profile_tab(
                 carrier.alpha, carrier.code, carrier.iso_country
             ));
             val_build.set_text(&format!(
-                "{} ({}) · patch {}",
-                preset.display_id, preset.build_id, preset.security_patch
+                "{} ({}) · {}",
+                preset.display_id, preset.build_id,
+                tr_fmt(locale, "device.patch_detail", &[("date", preset.security_patch)])
             ));
             val_fp.set_text(preset.fingerprint);
         })
@@ -2361,7 +2701,7 @@ fn build_device_profile_tab(
             if g.get() {
                 return;
             }
-            if let Some(p) = DeviceProfileCatalog::PRESETS.get(dd.selected() as usize) {
+            if let Some(p) = presets.get(dd.selected() as usize) {
                 {
                     let mut d = d_c.borrow_mut();
                     d.inst.apply_device_profile_preset(p);
@@ -2408,7 +2748,7 @@ fn build_device_profile_tab(
                     d.inst.device_profile.carrier_code = c.code.to_string();
                     d.inst.device_profile.preset_id.clone()
                 };
-                usc(DeviceProfileCatalog::resolve_preset(&pid), c.code);
+                usc(DeviceProfileCatalog::resolve_for(api, &pid), c.code);
                 md();
             }
         });
@@ -2655,6 +2995,64 @@ fn build_shortcuts_tab(
     refresh_rows();
 }
 
+pub(crate) struct CompactionLockGuard(std::path::PathBuf);
+
+impl CompactionLockGuard {
+    pub(crate) fn acquire(path: &std::path::Path) -> Option<Self> {
+        use std::io::Write;
+        let try_create = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|mut f| {
+                    let _ = write!(f, "{}", std::process::id());
+                })
+        };
+        let created = match try_create() {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .is_none_or(|pid| !proc_pid_alive(pid));
+                if !stale {
+                    return None;
+                }
+                let _ = std::fs::remove_file(path);
+                try_create().is_ok()
+            }
+            Err(err) => {
+                warn!(?err, path = %path.display(), "failed to create compaction lock");
+                false
+            }
+        };
+        created.then(|| Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for CompactionLockGuard {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.0) {
+            warn!(?err, path = %self.0.display(), "failed to remove compaction lock");
+        }
+    }
+}
+
+fn proc_pid_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    stat[close + 1..]
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| !matches!(c, 'Z' | 'X'))
+}
+
 fn build_user_data_tab(
     box_: &GtkBox,
     win: &Window,
@@ -2685,26 +3083,34 @@ fn build_user_data_tab(
             dlg.set_initial_name(Some(&format!("qemuplay-{tid}-backup.tar.zst")));
             let st_cb = Arc::clone(&st_b);
             let src = data_dir.clone();
+            let tid_cb = tid.clone();
             dlg.save(Some(&win_b), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res {
                     if let Some(dest) = file.path() {
                         let tx = st_cb.lock().ui_tx.clone();
-                        st_cb.lock().stop_all_running();
-                        thread::spawn(move || match backup_userdata_tar_zst(&src, &dest) {
-                            Ok(()) => {
-                                let _ = tx.send(UiEvent::Toast {
-                                    message: tr(locale, "common.saved").to_string(),
-                                    is_error: false,
-                                });
-                            }
-                            Err(err) => {
-                                warn!(?err, "backup failed");
-                                let _ = tx.send(UiEvent::Toast {
-                                    message: err.to_string(),
-                                    is_error: true,
-                                });
-                            }
-                        });
+                        let src_c = src.clone();
+                        AppStateInner::stop_instance_async(
+                            Arc::clone(&st_cb),
+                            tid_cb.clone(),
+                            Some(Box::new(move || {
+                                qp_qemu::reset_host_thread_affinity();
+                                match backup_userdata_tar_zst(&src_c, &dest) {
+                                    Ok(()) => {
+                                        let _ = tx.send(UiEvent::Toast {
+                                            message: tr(locale, "common.saved").to_string(),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        warn!(?err, "backup failed");
+                                        let _ = tx.send(UiEvent::Toast {
+                                            message: err.to_string(),
+                                            is_error: true,
+                                        });
+                                    }
+                                }
+                            })),
+                        );
                     }
                 }
             });
@@ -2714,6 +3120,7 @@ fn build_user_data_tab(
         let win_r = win.clone();
         let st_r = Arc::clone(&state);
         let data_dir = paths.instance_data_dir(&target_id);
+        let tid_r = target_id.clone();
         restore_btn.connect_clicked(move |_| {
             let dlg = FileDialog::new();
             let filter = FileFilter::new();
@@ -2724,11 +3131,13 @@ fn build_user_data_tab(
             let win_c = win_r.clone();
             let st_cb = Arc::clone(&st_r);
             let dst = data_dir.clone();
+            let tid_c = tid_r.clone();
             dlg.open(Some(&win_r), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res {
                     if let Some(archive) = file.path() {
                         let st_sub = Arc::clone(&st_cb);
                         let dst_sub = dst.clone();
+                        let tid_sub = tid_c.clone();
                         show_confirm_dialog(
                             &win_c,
                             locale,
@@ -2738,26 +3147,30 @@ fn build_user_data_tab(
                             true,
                             move || {
                                 let tx = st_sub.lock().ui_tx.clone();
-                                st_sub.lock().stop_all_running();
                                 let arc_p = archive.clone();
                                 let d_p = dst_sub.clone();
-                                thread::spawn(move || {
-                                    match restore_userdata_tar_zst(&arc_p, &d_p) {
-                                        Ok(()) => {
-                                            let _ = tx.send(UiEvent::Toast {
-                                                message: tr(locale, "common.done").to_string(),
-                                                is_error: false,
-                                            });
+                                AppStateInner::stop_instance_async(
+                                    Arc::clone(&st_sub),
+                                    tid_sub.clone(),
+                                    Some(Box::new(move || {
+                                        qp_qemu::reset_host_thread_affinity();
+                                        match restore_userdata_tar_zst(&arc_p, &d_p) {
+                                            Ok(()) => {
+                                                let _ = tx.send(UiEvent::Toast {
+                                                    message: tr(locale, "common.done").to_string(),
+                                                    is_error: false,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                warn!(?err, "restore failed");
+                                                let _ = tx.send(UiEvent::Toast {
+                                                    message: err.to_string(),
+                                                    is_error: true,
+                                                });
+                                            }
                                         }
-                                        Err(err) => {
-                                            warn!(?err, "restore failed");
-                                            let _ = tx.send(UiEvent::Toast {
-                                                message: err.to_string(),
-                                                is_error: true,
-                                            });
-                                        }
-                                    }
-                                });
+                                    })),
+                                );
                             },
                         );
                     }
@@ -2777,47 +3190,49 @@ fn build_user_data_tab(
         let st_cl = Arc::clone(&state);
         let disk = paths.instance_userdata_file(&target_id);
         let lock_path = paths.compaction_lock();
+        let tid_cl = target_id.clone();
         clean_btn.connect_clicked(move |_| {
             if !disk.is_file() {
                 st_cl.lock().toast(tr(locale, "userdata.disk_cleanup_done"), false);
                 return;
             }
-            if lock_path.exists() {
+            if st_cl.lock().is_instance_busy(&tid_cl) {
                 st_cl.lock().toast(tr(locale, "mim.disk_cleanup_busy"), true);
                 return;
             }
+            let Some(lock_guard) = CompactionLockGuard::acquire(&lock_path) else {
+                st_cl.lock().toast(tr(locale, "mim.disk_cleanup_busy"), true);
+                return;
+            };
             let tx = st_cl.lock().ui_tx.clone();
-            st_cl.lock().stop_all_running();
-            let lp = lock_path.clone();
             let dp = disk.clone();
-            thread::spawn(move || {
-                if let Err(err) = std::fs::write(&lp, b"compacting") {
-                    warn!(?err, "failed to write compaction lock");
-                }
-                let res = compact_sparse_disk(&dp);
-                if let Err(err) = std::fs::remove_file(&lp) {
-                    warn!(?err, "failed to remove compaction lock");
-                }
-                match res {
-                    Ok(freed) => {
-                        let _ = tx.send(UiEvent::Toast {
-                            message: format!(
-                                "{} ({})",
-                                tr(locale, "userdata.disk_cleanup_done"),
-                                format_bytes(freed)
-                            ),
-                            is_error: false,
-                        });
+            AppStateInner::stop_instance_async(
+                Arc::clone(&st_cl),
+                tid_cl.clone(),
+                Some(Box::new(move || {
+                    qp_qemu::reset_host_thread_affinity();
+                    let _guard = lock_guard;
+                    match compact_sparse_disk(&dp) {
+                        Ok(freed) => {
+                            let _ = tx.send(UiEvent::Toast {
+                                message: format!(
+                                    "{} ({})",
+                                    tr(locale, "userdata.disk_cleanup_done"),
+                                    format_bytes(freed)
+                                ),
+                                is_error: false,
+                            });
+                        }
+                        Err(err) => {
+                            warn!(?err, "disk cleanup failed");
+                            let _ = tx.send(UiEvent::Toast {
+                                message: tr(locale, "userdata.disk_cleanup_error").to_string(),
+                                is_error: true,
+                            });
+                        }
                     }
-                    Err(err) => {
-                        warn!(?err, "disk cleanup failed");
-                        let _ = tx.send(UiEvent::Toast {
-                            message: tr(locale, "userdata.disk_cleanup_error").to_string(),
-                            is_error: true,
-                        });
-                    }
-                }
-            });
+                })),
+            );
         });
     }
 
@@ -2846,23 +3261,26 @@ fn build_user_data_tab(
                 true,
                 move || {
                     let tx = st_sub.lock().ui_tx.clone();
-                    st_sub.lock().stop_instance(&tid_sub);
                     let dp = disk_sub.clone();
-                    thread::spawn(move || match create_sparse_userdata(&dp, DEFAULT_USERDATA_SIZE_GB) {
-                        Ok(()) => {
-                            let _ = tx.send(UiEvent::Toast {
-                                message: tr(locale, "common.done").to_string(),
-                                is_error: false,
-                            });
-                        }
-                        Err(err) => {
-                            warn!(?err, "factory reset failed");
-                            let _ = tx.send(UiEvent::Toast {
-                                message: err.to_string(),
-                                is_error: true,
-                            });
-                        }
-                    });
+                    AppStateInner::stop_instance_async(
+                        Arc::clone(&st_sub),
+                        tid_sub.clone(),
+                        Some(Box::new(move || match create_sparse_userdata(&dp, DEFAULT_USERDATA_SIZE_GB) {
+                            Ok(()) => {
+                                let _ = tx.send(UiEvent::Toast {
+                                    message: tr(locale, "common.done").to_string(),
+                                    is_error: false,
+                                });
+                            }
+                            Err(err) => {
+                                warn!(?err, "factory reset failed");
+                                let _ = tx.send(UiEvent::Toast {
+                                    message: err.to_string(),
+                                    is_error: true,
+                                });
+                            }
+                        })),
+                    );
                 },
             );
         });

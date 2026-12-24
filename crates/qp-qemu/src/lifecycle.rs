@@ -1,16 +1,17 @@
 //! Single-instance QEMU process lifecycle: exclusive lock, session isolation (`setsid`),
 //! boot milestone monitoring, crash detection, and scoped graceful shutdown.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,11 +34,12 @@ use crate::{QemuError, QemuResult};
 const QMP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DBUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PRE_BOOT_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
-const POST_BOOT_STOP_TIMEOUT: Duration = Duration::from_secs(4);
+const POST_BOOT_STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const ESCALATION_WAIT: Duration = Duration::from_millis(1500);
 const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const NO_ADB_GRAPHICS_FALLBACK_TIMEOUT: Duration = Duration::from_secs(18);
 const SERIAL_TAIL_LINES: usize = 200;
+const SERIAL_TAIL_MAX_BYTES: u64 = 64 * 1024;
 const THREAD_RETUNE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_NICE_FLOOR: i32 = -5;
 const PREFERRED_NICE_TARGET: i32 = -11;
@@ -72,15 +74,43 @@ pub enum LifecycleEvent {
     Stopped,
 }
 
-/// Cloneable handle for sending single-line `QP_CMD:*` control commands over `serial.sock`.
+/// Cloneable handle for sending single-line `QP_CMD:*` control commands over `ctrl.sock`
+/// (with fallback to `serial.sock` when virtio-serial is unavailable).
 #[derive(Clone)]
 pub struct GuestCommandSender {
-    sock_path: PathBuf,
-    stream: Arc<Mutex<Option<UnixStream>>>,
+    ctrl_sock: PathBuf,
+    ctrl_stream: Arc<Mutex<Option<UnixStream>>>,
+    serial_sock: PathBuf,
+    serial_stream: Arc<Mutex<Option<UnixStream>>>,
+}
+
+fn write_cmd_to_socket(
+    sock_path: &Path,
+    stream_slot: &Arc<Mutex<Option<UnixStream>>>,
+    payload: &[u8],
+) -> QemuResult<()> {
+    let mut guard = stream_slot.lock();
+    if let Some(ref mut stream) = *guard {
+        if stream.write_all(payload).is_ok() && stream.flush().is_ok() {
+            return Ok(());
+        }
+    }
+    let mut stream =
+        UnixStream::connect(sock_path).map_err(|err| QemuError::io_path(sock_path, err))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|err| QemuError::io_path(sock_path, err))?;
+    stream
+        .write_all(payload)
+        .and_then(|()| stream.flush())
+        .map_err(|err| QemuError::io_path(sock_path, err))?;
+    *guard = Some(stream);
+    Ok(())
 }
 
 impl GuestCommandSender {
-    /// Sends a single-line control command (`QP_CMD:...`) to the guest over `serial.sock`.
+    /// Sends a single-line control command (`QP_CMD:...`) to the guest over `ctrl.sock`,
+    /// falling back to `serial.sock` if `ctrl.sock` is unavailable.
     pub fn send_command(&self, cmd: &str) -> QemuResult<()> {
         if cmd.contains('\n') || cmd.contains('\r') || cmd.trim().is_empty() {
             return Err(QemuError::InvalidConfig(
@@ -88,24 +118,10 @@ impl GuestCommandSender {
             ));
         }
         let payload = format!("{cmd}\n");
-        let mut guard = self.stream.lock();
-        if let Some(ref mut stream) = *guard {
-            if stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok() {
-                return Ok(());
-            }
+        if write_cmd_to_socket(&self.ctrl_sock, &self.ctrl_stream, payload.as_bytes()).is_ok() {
+            return Ok(());
         }
-        // Reconnect once if the previous socket handle closed unexpectedly.
-        let mut stream = UnixStream::connect(&self.sock_path)
-            .map_err(|err| QemuError::io_path(&self.sock_path, err))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|err| QemuError::io_path(&self.sock_path, err))?;
-        stream
-            .write_all(payload.as_bytes())
-            .and_then(|()| stream.flush())
-            .map_err(|err| QemuError::io_path(&self.sock_path, err))?;
-        *guard = Some(stream);
-        Ok(())
+        write_cmd_to_socket(&self.serial_sock, &self.serial_stream, payload.as_bytes())
     }
 }
 
@@ -114,10 +130,14 @@ impl GuestCommandSender {
 pub struct InstanceRunner {
     instance_id: InstanceId,
     _instance_lock: File,
+    core_reservation: Option<CoreReservation>,
     child: Arc<Mutex<Option<Child>>>,
     pid: u32,
     display: Option<DbusDisplayClient>,
     qmp_sock: PathBuf,
+    ctrl_sock: PathBuf,
+    ctrl_stream: Arc<Mutex<Option<UnixStream>>>,
+    ctrl_reader_handle: Option<JoinHandle<()>>,
     serial_sock: PathBuf,
     serial_ctrl: Arc<Mutex<Option<UnixStream>>>,
     serial_drain_handle: Option<JoinHandle<()>>,
@@ -170,6 +190,12 @@ impl InstanceRunner {
                 tracing::debug!(?err, path = %qmp_sock.display(), "failed to remove stale QMP socket");
             }
         }
+        let ctrl_sock = spec.paths.ctrl_sock(&id);
+        if ctrl_sock.exists() {
+            if let Err(err) = fs::remove_file(&ctrl_sock) {
+                tracing::debug!(?err, path = %ctrl_sock.display(), "failed to remove stale ctrl socket");
+            }
+        }
         let serial_sock = spec.paths.serial_sock(&id);
         if serial_sock.exists() {
             if let Err(err) = fs::remove_file(&serial_sock) {
@@ -196,6 +222,16 @@ impl InstanceRunner {
             .open(&serial_log)
             .map_err(|err| QemuError::io_path(&serial_log, err))?;
 
+        let audio_profile_path = spec.paths.audio_profile_file(&id);
+        if let Some(parent) = audio_profile_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| QemuError::io_path(parent, err))?;
+        }
+        fs::write(
+            &audio_profile_path,
+            format!("{}\n", spec.settings.audio.profile.as_str()),
+        )
+        .map_err(|err| QemuError::io_path(&audio_profile_path, err))?;
+
         let cmd_spec = build_qemu_command(spec)?;
         let parent_pid = nix::unistd::getpid().as_raw() as u32;
         let child_arc: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -205,6 +241,8 @@ impl InstanceRunner {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_complete = Arc::new(AtomicBool::new(false));
         let vcpu_tids_arc: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let iothread_tids_arc: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let affinity_plan_arc: Arc<Mutex<Option<AffinityPlan>>> = Arc::new(Mutex::new(None));
 
         let (spawn_tx, spawn_rx) = crossbeam_channel::bounded::<QemuResult<u32>>(1);
         let monitor_child = Arc::clone(&child_arc);
@@ -214,11 +252,15 @@ impl InstanceRunner {
         let monitor_stop_done = Arc::clone(&stop_complete);
         let monitor_tx = event_tx.clone();
         let monitor_vcpu_tids = Arc::clone(&vcpu_tids_arc);
+        let monitor_iothread_tids = Arc::clone(&iothread_tids_arc);
+        let monitor_affinity_plan = Arc::clone(&affinity_plan_arc);
         let monitor_stats_probe = MonitorProbes {
             serial_log: serial_log.clone(),
             adb_probe,
             graphics_ready_at: Arc::clone(&graphics_ready_at),
             vcpu_tids: monitor_vcpu_tids,
+            iothread_tids: monitor_iothread_tids,
+            affinity_plan: monitor_affinity_plan,
         };
 
         // Spawn QEMU from the long-lived monitor thread so PR_SET_PDEATHSIG(SIGTERM) stays
@@ -324,7 +366,12 @@ impl InstanceRunner {
             err
         };
 
-        let mut qmp = match QmpClient::connect_with_retry(&qmp_sock, QMP_CONNECT_TIMEOUT) {
+        let qmp_child = Arc::clone(&child_arc);
+        let mut qmp = match QmpClient::connect_with_retry_checked(
+            &qmp_sock,
+            QMP_CONNECT_TIMEOUT,
+            || !child_exited(&qmp_child),
+        ) {
             Ok(client) => client,
             Err(err) => return Err(startup_fail(err, None, monitor_handle)),
         };
@@ -339,9 +386,22 @@ impl InstanceRunner {
             Ok(client) => client,
             Err(err) => return Err(startup_fail(err, Some(qmp), monitor_handle)),
         };
+        let iothread_tids: Vec<u32> = match qmp.query_iothread_tids() {
+            Ok(pairs) => pairs.into_iter().map(|(_, tid)| tid).collect(),
+            Err(err) => {
+                tracing::debug!(?err, "query-iothreads failed; falling back to comm classification");
+                Vec::new()
+            }
+        };
+        *iothread_tids_arc.lock() = iothread_tids.clone();
+
+        let all_cores = discover_ordered_physical_cores();
+        let (core_reservation, reserved_plan) = reserve_instance_cores(&id, vcpu_count, &all_cores);
+        *affinity_plan_arc.lock() = reserved_plan.clone();
+
         match qmp.query_vcpu_tids() {
             Ok(tids) => {
-                pin_qemu_threads(pid, &tids);
+                pin_qemu_threads(pid, &tids, &iothread_tids, reserved_plan.as_ref());
                 *vcpu_tids_arc.lock() = tids;
             }
             Err(err) => {
@@ -350,16 +410,34 @@ impl InstanceRunner {
         }
         drop(qmp);
 
+        let (ctrl_stream, ctrl_reader_handle) = connect_ctrl_socket(
+            &id,
+            &ctrl_sock,
+            Duration::from_secs(2),
+            CtrlReaderContext {
+                state: Arc::clone(&state),
+                boot_completed: Arc::clone(&boot_completed),
+                event_tx: event_tx.clone(),
+                qemu_pid: pid,
+                vcpu_tids: Arc::clone(&vcpu_tids_arc),
+                iothread_tids: Arc::clone(&iothread_tids_arc),
+                affinity_plan: Arc::clone(&affinity_plan_arc),
+            },
+        );
         let (serial_ctrl, serial_drain_handle) =
             connect_serial_control_socket(&id, &serial_sock, Duration::from_secs(2));
 
         Ok(Self {
             instance_id: id,
             _instance_lock: lock_file,
+            core_reservation,
             child: child_arc,
             pid,
             display: Some(display),
             qmp_sock,
+            ctrl_sock,
+            ctrl_stream,
+            ctrl_reader_handle,
             serial_sock,
             serial_ctrl,
             serial_drain_handle,
@@ -396,11 +474,14 @@ impl InstanceRunner {
         &self.serial_log
     }
 
-    /// Returns a cloneable handle for sending `QP_CMD:*` control commands over `serial.sock`.
+    /// Returns a cloneable handle for sending `QP_CMD:*` control commands over `ctrl.sock`
+    /// (falling back to `serial.sock`).
     pub fn guest_cmd_sender(&self) -> GuestCommandSender {
         GuestCommandSender {
-            sock_path: self.serial_sock.clone(),
-            stream: Arc::clone(&self.serial_ctrl),
+            ctrl_sock: self.ctrl_sock.clone(),
+            ctrl_stream: Arc::clone(&self.ctrl_stream),
+            serial_sock: self.serial_sock.clone(),
+            serial_stream: Arc::clone(&self.serial_ctrl),
         }
     }
 
@@ -449,7 +530,7 @@ impl InstanceRunner {
             .send(LifecycleEvent::Milestone(BootMilestone::GraphicsReady));
     }
 
-    /// Gracefully stops the VM (`system_powerdown` -> wait 4 s post-boot / 1.5 s pre-boot ->
+    /// Gracefully stops the VM (`system_powerdown` -> wait 8 s post-boot / 1.5 s pre-boot ->
     /// QMP `quit` -> `SIGTERM` -> `SIGKILL` strictly on this runner's process group).
     pub fn stop(&mut self) {
         if self.stop_requested.swap(true, Ordering::SeqCst) {
@@ -466,17 +547,18 @@ impl InstanceRunner {
             PRE_BOOT_STOP_TIMEOUT
         };
 
-        if let Some(ref mut disp) = self.display {
-            disp.shutdown();
-        }
-        self.display = None;
-        *self.serial_ctrl.lock() = None;
-
+        // Send ACPI powerdown while the display client is still attached so the guest can
+        // complete shutdown cleanly without stalling on a disconnected display backend.
         if let Ok(mut qmp) = QmpClient::connect_with_retry(&self.qmp_sock, Duration::from_millis(500)) {
             if let Err(err) = qmp.system_powerdown() {
                 tracing::debug!(?err, "QMP system_powerdown failed during stop");
             }
         }
+
+        if let Some(ref mut disp) = self.display {
+            disp.shutdown();
+        }
+        self.display = None;
 
         if !wait_for_exit(&self.child, wait_budget) {
             tracing::warn!(pid = self.pid, "graceful powerdown timed out; sending QMP quit");
@@ -498,15 +580,27 @@ impl InstanceRunner {
             }
         }
 
+        if let Some(stream) = self.ctrl_stream.lock().take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        if let Some(stream) = self.serial_ctrl.lock().take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+
         self.stop_complete.store(true, Ordering::SeqCst);
         if let Some(handle) = self.monitor_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.ctrl_reader_handle.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.serial_drain_handle.take() {
             let _ = handle.join();
         }
+        self.core_reservation.take();
 
         let _ = fs::remove_file(&self.qmp_sock);
+        let _ = fs::remove_file(&self.ctrl_sock);
         let _ = fs::remove_file(&self.serial_sock);
         let _ = fs::remove_file(&self.pid_file);
         *self.state.write() = PlayerState::Stopped;
@@ -528,6 +622,8 @@ struct MonitorProbes {
     adb_probe: Option<AdbBootProbe>,
     graphics_ready_at: Arc<Mutex<Option<Instant>>>,
     vcpu_tids: Arc<Mutex<Vec<u32>>>,
+    iothread_tids: Arc<Mutex<Vec<u32>>>,
+    affinity_plan: Arc<Mutex<Option<AffinityPlan>>>,
 }
 
 fn serial_indicates_boot_completed(serial_buf: &str) -> bool {
@@ -570,7 +666,8 @@ fn monitor_loop(
     let mut released_serial_buf = false;
     let mut last_adb_check = Instant::now() - Duration::from_secs(5);
     let mut last_retune_at = Instant::now();
-    let mut seen_tids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut seen_tids: HashSet<u32> = HashSet::new();
+    let mut seen_render_child_pids: HashSet<u32> = HashSet::new();
 
     let adb_client = probes.adb_probe.and_then(|cfg| {
         AdbClient::with_binary(cfg.adb_path, cfg.host_port, true).ok()
@@ -645,7 +742,17 @@ fn monitor_loop(
             }
             if serial_indicates_boot_completed(&serial_buf) {
                 let tids = probes.vcpu_tids.lock().clone();
-                mark_boot_completed(&state, &boot_completed, &event_tx, qemu_pid, &tids);
+                let iothreads = probes.iothread_tids.lock().clone();
+                let plan = probes.affinity_plan.lock().clone();
+                mark_boot_completed(
+                    &state,
+                    &boot_completed,
+                    &event_tx,
+                    qemu_pid,
+                    &tids,
+                    &iothreads,
+                    plan.as_ref(),
+                );
             }
         }
 
@@ -653,12 +760,18 @@ fn monitor_loop(
             last_adb_check = Instant::now();
             if let Some(ref adb) = adb_client {
                 if adb.is_ready() {
-                    if let Ok(val) = adb.get_prop("sys.boot_completed") {
-                        if val.trim() == "1" {
-                            let tids = probes.vcpu_tids.lock().clone();
-                            mark_boot_completed(&state, &boot_completed, &event_tx, qemu_pid, &tids);
-                        }
-                    }
+                    let tids = probes.vcpu_tids.lock().clone();
+                    let iothreads = probes.iothread_tids.lock().clone();
+                    let plan = probes.affinity_plan.lock().clone();
+                    mark_boot_completed(
+                        &state,
+                        &boot_completed,
+                        &event_tx,
+                        qemu_pid,
+                        &tids,
+                        &iothreads,
+                        plan.as_ref(),
+                    );
                 }
             }
         }
@@ -673,19 +786,45 @@ fn monitor_loop(
         {
             tracing::info!("boot completed via graphics-ready fallback (ADB disabled)");
             let tids = probes.vcpu_tids.lock().clone();
-            mark_boot_completed(&state, &boot_completed, &event_tx, qemu_pid, &tids);
+            let iothreads = probes.iothread_tids.lock().clone();
+            let plan = probes.affinity_plan.lock().clone();
+            mark_boot_completed(
+                &state,
+                &boot_completed,
+                &event_tx,
+                qemu_pid,
+                &tids,
+                &iothreads,
+                plan.as_ref(),
+            );
         }
 
         if boot_completed.load(Ordering::Relaxed) && last_retune_at.elapsed() >= THREAD_RETUNE_INTERVAL {
             last_retune_at = Instant::now();
             let current_tids = list_task_tids(qemu_pid);
-            let has_new = current_tids.iter().any(|tid| !seen_tids.contains(tid));
-            if has_new {
+            let has_new_tid = current_tids.iter().any(|tid| !seen_tids.contains(tid));
+            let render_children = find_virgl_render_server_children(qemu_pid);
+            let has_new_child = render_children
+                .iter()
+                .any(|cpid| !seen_render_child_pids.contains(cpid));
+            let target_nice = compute_target_nice();
+            let reboosted_main = boost_thread_priority(qemu_pid, target_nice);
+            if has_new_tid || has_new_child || reboosted_main {
                 let tids = probes.vcpu_tids.lock().clone();
-                let (pinned_new, boosted) = pin_qemu_threads_inner(qemu_pid, &tids, false);
+                let iothreads = probes.iothread_tids.lock().clone();
+                let plan = probes.affinity_plan.lock().clone();
+                let (pinned_new, boosted) =
+                    pin_qemu_threads_inner(qemu_pid, &tids, &iothreads, plan.as_ref(), false);
                 seen_tids = current_tids.into_iter().collect();
-                if pinned_new > 0 || boosted > 0 {
-                    tracing::debug!(qemu_pid, pinned_new, boosted, "tuned late-spawned QEMU threads");
+                seen_render_child_pids = render_children.into_iter().collect();
+                if pinned_new > 0 || boosted > 0 || reboosted_main {
+                    tracing::debug!(
+                        qemu_pid,
+                        pinned_new,
+                        boosted,
+                        reboosted_main,
+                        "tuned QEMU and render server threads"
+                    );
                 }
             }
         }
@@ -711,15 +850,21 @@ fn mark_boot_completed(
     event_tx: &Sender<LifecycleEvent>,
     qemu_pid: u32,
     vcpu_tids: &[u32],
+    iothread_tids: &[u32],
+    plan: Option<&AffinityPlan>,
 ) {
     if !boot_completed.swap(true, Ordering::SeqCst) {
-        // Re-apply after boot so late-spawned worker/audio threads are pinned and any
-        // post-spawn nice demotion (e.g. ananicy-cpp) is countered.
-        pin_qemu_threads(qemu_pid, vcpu_tids);
+        // Re-apply after boot so late-spawned worker/audio/render-server threads are pinned
+        // and any post-spawn nice demotion (e.g. ananicy-cpp) is countered.
+        pin_qemu_threads(qemu_pid, vcpu_tids, iothread_tids, plan);
         *state.write() = PlayerState::Running;
         let _ = event_tx.send(LifecycleEvent::Milestone(BootMilestone::BootCompleted));
         let _ = event_tx.send(LifecycleEvent::StateChanged(PlayerState::Running));
     }
+}
+
+fn child_exited(child_arc: &Mutex<Option<Child>>) -> bool {
+    child_arc.lock().is_none() || try_wait_child(child_arc).is_some()
 }
 
 fn try_wait_child(child_arc: &Mutex<Option<Child>>) -> Option<std::process::ExitStatus> {
@@ -727,6 +872,7 @@ fn try_wait_child(child_arc: &Mutex<Option<Child>>) -> Option<std::process::Exit
     let child = guard.as_mut()?;
     match child.try_wait() {
         Ok(Some(status)) => {
+            tracing::info!(pid = child.id(), %status, "QEMU exited");
             *guard = None;
             Some(status)
         }
@@ -750,8 +896,14 @@ fn wait_for_exit(child_arc: &Mutex<Option<Child>>, timeout: Duration) -> bool {
 }
 
 fn terminate_process_group_arc(pid: u32, child_arc: &Mutex<Option<Child>>) {
+    if child_exited(child_arc) {
+        return;
+    }
     let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
     if wait_for_exit(child_arc, ESCALATION_WAIT) {
+        return;
+    }
+    if child_exited(child_arc) {
         return;
     }
     let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
@@ -788,8 +940,22 @@ fn cmdline_matches_instance_userdata(
     has_name && has_disk
 }
 
+fn proc_stat_is_alive(stat_content: &str) -> bool {
+    let Some(close_paren) = stat_content.rfind(')') else {
+        return false;
+    };
+    let rest = stat_content[close_paren + 1..].trim_start();
+    let Some(state) = rest.chars().next() else {
+        return false;
+    };
+    !matches!(state, 'Z' | 'X')
+}
+
 fn pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    proc_stat_is_alive(&stat)
 }
 
 fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
@@ -1018,6 +1184,91 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+struct CtrlReaderContext {
+    state: Arc<RwLock<PlayerState>>,
+    boot_completed: Arc<AtomicBool>,
+    event_tx: Sender<LifecycleEvent>,
+    qemu_pid: u32,
+    vcpu_tids: Arc<Mutex<Vec<u32>>>,
+    iothread_tids: Arc<Mutex<Vec<u32>>>,
+    affinity_plan: Arc<Mutex<Option<AffinityPlan>>>,
+}
+
+fn connect_ctrl_socket(
+    id: &InstanceId,
+    sock_path: &Path,
+    timeout: Duration,
+    ctx: CtrlReaderContext,
+) -> (Arc<Mutex<Option<UnixStream>>>, Option<JoinHandle<()>>) {
+    let deadline = Instant::now() + timeout;
+    let stream = loop {
+        match UnixStream::connect(sock_path) {
+            Ok(s) => break Some(s),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                tracing::debug!(?err, path = %sock_path.display(), "virtio-serial ctrl socket unavailable");
+                break None;
+            }
+        }
+    };
+    let Some(writer) = stream else {
+        return (Arc::new(Mutex::new(None)), None);
+    };
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
+    let reader = writer.try_clone().ok();
+    let reader_handle = reader.and_then(|mut rx| {
+        std::thread::Builder::new()
+            .name(format!("qp-ctrl-reader-{id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut pending = String::new();
+                let mut icons = IconReassemblyState::default();
+                loop {
+                    match rx.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let delta = String::from_utf8_lossy(&buf[..n]);
+                            if !ctx.boot_completed.load(Ordering::Relaxed) {
+                                // Check across the pending line boundary in case QP_BOOT_COMPLETED
+                                // splits across two socket reads.
+                                let mut combined = String::with_capacity(pending.len() + delta.len());
+                                combined.push_str(&pending);
+                                combined.push_str(&delta);
+                                if serial_indicates_boot_completed(&combined) {
+                                    let tids = ctx.vcpu_tids.lock().clone();
+                                    let iothreads = ctx.iothread_tids.lock().clone();
+                                    let plan = ctx.affinity_plan.lock().clone();
+                                    mark_boot_completed(
+                                        &ctx.state,
+                                        &ctx.boot_completed,
+                                        &ctx.event_tx,
+                                        ctx.qemu_pid,
+                                        &tids,
+                                        &iothreads,
+                                        plan.as_ref(),
+                                    );
+                                }
+                            }
+                            for watch_ev in extract_serial_watch_events(
+                                &delta,
+                                &mut pending,
+                                &mut icons,
+                            ) {
+                                let _ = ctx.event_tx.send(watch_ev);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()
+    });
+    (Arc::new(Mutex::new(Some(writer))), reader_handle)
+}
+
 fn connect_serial_control_socket(
     id: &InstanceId,
     sock_path: &Path,
@@ -1149,12 +1400,35 @@ fn extract_serial_watch_events(
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> String {
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    let lines: Vec<&str> = content.lines().collect();
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return String::new();
+    }
+    let start_offset = len.saturating_sub(SERIAL_TAIL_MAX_BYTES);
+    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return String::new();
+    }
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return String::new();
+    }
+    let content = String::from_utf8_lossy(&raw);
+    let mut lines: Vec<&str> = content.lines().collect();
+    if start_offset > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
+}
+
+/// Host thread class used to select a CPU pool disjoint from guest vCPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostThreadRole {
+    GtkRender,
+    Support,
 }
 
 /// Physical core CPU groups with scheduling metadata for hybrid/CCD-aware pinning.
@@ -1164,14 +1438,124 @@ struct PhysicalCoreInfo {
     capacity: u64,
     max_freq_khz: u64,
     l3_group: usize,
+    device_irq_count: u64,
 }
 
-/// Disjoint CPU affinity plan separating vCPU primary threads, render/main loop, and support I/O.
+/// Disjoint CPU affinity plan separating vCPU primary threads, QEMU render/VirGL,
+/// GTK4 render thread, and support/I/O threads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AffinityPlan {
     vcpu_cpus: Vec<usize>,
-    render_cpus: Vec<usize>,
+    /// Strict 1:1 per-vCPU pinning when host cores are kernel-isolated (`isolcpus`);
+    /// otherwise vCPUs share `vcpu_cpus` as a primary-core pool so a preempted vCPU
+    /// can migrate immediately onto an idle vCPU core without blocking on RT host tasks.
+    pin_vcpus_1to1: bool,
+    render_qemu_cpus: Vec<usize>,
+    render_gtk_cpus: Vec<usize>,
     support_cpus: Vec<usize>,
+}
+
+type ActiveVmCoresMap = BTreeMap<String, (usize, Vec<Vec<usize>>)>;
+
+static ACTIVE_VM_CORES: LazyLock<Mutex<ActiveVmCoresMap>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+struct CoreReservation {
+    instance_id: String,
+}
+
+impl Drop for CoreReservation {
+    fn drop(&mut self) {
+        ACTIVE_VM_CORES.lock().remove(&self.instance_id);
+    }
+}
+
+/// Cached host core ordering so QEMU and `qemuplay` UI threads always compute the exact same plan.
+static ORDERED_PHYSICAL_CORES: LazyLock<Vec<Vec<usize>>> =
+    LazyLock::new(discover_ordered_physical_cores_uncached);
+
+/// Cached boot-time `/sys/devices/system/cpu/isolated` list.
+static ISOLATED_CPUS_RAW: LazyLock<String> =
+    LazyLock::new(|| fs::read_to_string("/sys/devices/system/cpu/isolated").unwrap_or_default());
+
+/// Counts how many unique physical cores have at least one CPU listed in Linux `isolcpus`
+/// (`/sys/devices/system/cpu/isolated`).
+fn isolated_physical_core_count(cores: &[Vec<usize>], isolated_raw: &str) -> usize {
+    let isolated_cpus = parse_cpu_list(isolated_raw);
+    if isolated_cpus.is_empty() {
+        return 0;
+    }
+    cores
+        .iter()
+        .filter(|core| core.iter().all(|cpu| isolated_cpus.contains(cpu)))
+        .count()
+}
+
+fn can_enable_cpu_pm_with(
+    total_phys: usize,
+    active_vcpus: usize,
+    new_vcpu_count: usize,
+    isolated_phys: usize,
+) -> bool {
+    let required_vcpus = active_vcpus.saturating_add(new_vcpu_count);
+    isolated_phys >= required_vcpus && total_phys >= required_vcpus.saturating_add(2)
+}
+
+/// Returns `true` only when the host kernel has dedicated isolated physical cores (`isolcpus`)
+/// covering all active + new vCPUs and at least 2 spare physical cores remain.
+///
+/// On non-isolated desktop hosts, `-overcommit cpu-pm=on` keeps vCPU threads spinning in `MWAIT`
+/// at 100% host load without yielding to Linux, causing heavy preemption spikes against Wayland
+/// compositors, GPU/USB IRQ handlers, and PipeWire RT threads.
+pub fn can_enable_cpu_pm(new_vcpu_count: usize) -> bool {
+    let cores = discover_ordered_physical_cores();
+    let total_phys = if cores.is_empty() {
+        logical_cpu_count() as usize
+    } else {
+        cores.len()
+    };
+    let isolated_phys = isolated_physical_core_count(&cores, &ISOLATED_CPUS_RAW);
+    let active_vcpus: usize = ACTIVE_VM_CORES
+        .lock()
+        .values()
+        .map(|(vcpus, _)| *vcpus)
+        .sum();
+    can_enable_cpu_pm_with(total_phys, active_vcpus, new_vcpu_count, isolated_phys)
+}
+
+fn reserve_instance_cores(
+    id: &InstanceId,
+    vcpu_count: usize,
+    all_cores: &[Vec<usize>],
+) -> (Option<CoreReservation>, Option<AffinityPlan>) {
+    let key = id.to_string();
+    let mut active = ACTIVE_VM_CORES.lock();
+    let reserved_by_others: Vec<Vec<usize>> = active
+        .iter()
+        .filter(|(other_id, _)| *other_id != &key)
+        .flat_map(|(_, (_, cores))| cores.iter().cloned())
+        .collect();
+    let free_cores: Vec<Vec<usize>> = all_cores
+        .iter()
+        .filter(|c| !reserved_by_others.contains(c))
+        .cloned()
+        .collect();
+    let plan = if free_cores.len() >= vcpu_count {
+        plan_affinity_topology_for_host(&free_cores, vcpu_count)
+    } else {
+        plan_affinity_topology_for_host(all_cores, vcpu_count)
+    };
+    let claimed_vcpu_cores: Vec<Vec<usize>> = if let Some(ref p) = plan {
+        all_cores
+            .iter()
+            .filter(|c| p.vcpu_cpus.contains(&c[0]))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    active.insert(key.clone(), (vcpu_count, claimed_vcpu_cores));
+    (Some(CoreReservation { instance_id: key }), plan)
 }
 
 /// Parses Linux `thread_siblings_list` entries into unique physical core CPU groups.
@@ -1208,12 +1592,66 @@ fn parse_cpu_list(raw: &str) -> Vec<usize> {
     cpus
 }
 
+/// Parses numeric device IRQ counts per logical CPU from `/proc/interrupts`, ignoring
+/// synthetic per-CPU rows (`LOC`, `RES`, `CAL`, `TLB`, `NMI`, etc.) so cores carrying heavy
+/// GPU/USB/NVMe IRQ traffic can be placed into host render/support pools instead of vCPUs.
+fn parse_device_irqs_per_cpu(raw: &str) -> HashMap<usize, u64> {
+    let mut totals: HashMap<usize, u64> = HashMap::new();
+    let mut lines = raw.lines();
+    let Some(header) = lines.next() else {
+        return totals;
+    };
+    let cpu_ids: Vec<usize> = header
+        .split_whitespace()
+        .filter_map(|tok| tok.strip_prefix("CPU")?.parse::<usize>().ok())
+        .collect();
+    if cpu_ids.is_empty() {
+        return totals;
+    }
+    for line in lines {
+        let trimmed = line.trim_start();
+        let Some((irq_id, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if irq_id.is_empty() || !irq_id.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        for (&cpu_id, tok) in cpu_ids.iter().zip(rest.split_whitespace()) {
+            if let Ok(cnt) = tok.parse::<u64>() {
+                *totals.entry(cpu_id).or_insert(0) += cnt;
+            }
+        }
+    }
+    totals
+}
+
+fn sort_physical_core_infos(infos: &mut [PhysicalCoreInfo]) {
+    // Prefer higher-capacity cores (P-cores), then a single shared L3 CCD,
+    // then higher max frequency, then quieter cores with fewer device IRQs
+    // (leaving heavy GPU/USB IRQ cores for host render/support pools),
+    // then lower CPU ID for deterministic vCPU placement.
+    infos.sort_by(|a, b| {
+        b.capacity
+            .cmp(&a.capacity)
+            .then_with(|| a.l3_group.cmp(&b.l3_group))
+            .then_with(|| b.max_freq_khz.cmp(&a.max_freq_khz))
+            .then_with(|| a.device_irq_count.cmp(&b.device_irq_count))
+            .then_with(|| a.cpus[0].cmp(&b.cpus[0]))
+    });
+}
+
 fn discover_ordered_physical_cores() -> Vec<Vec<usize>> {
+    ORDERED_PHYSICAL_CORES.clone()
+}
+
+fn discover_ordered_physical_cores_uncached() -> Vec<Vec<usize>> {
     let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
         return Vec::new();
     };
-    let mut l3_groups: HashMap<String, usize> = HashMap::new();
-    let mut infos: Vec<PhysicalCoreInfo> = Vec::new();
+    let irq_counts = fs::read_to_string("/proc/interrupts")
+        .map(|s| parse_device_irqs_per_cpu(&s))
+        .unwrap_or_default();
+    let mut raw_entries: Vec<(Vec<usize>, u64, u64, String)> = Vec::new();
     let mut seen_cores: Vec<Vec<usize>> = Vec::new();
 
     for entry in entries.flatten() {
@@ -1252,75 +1690,157 @@ fn discover_ordered_physical_cores() -> Vec<Vec<usize>> {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let next_l3 = l3_groups.len();
-        let l3_group = *l3_groups.entry(l3_raw).or_insert(next_l3);
 
         seen_cores.push(cpus.clone());
-        infos.push(PhysicalCoreInfo {
-            cpus,
-            capacity,
-            max_freq_khz,
-            l3_group,
-        });
+        raw_entries.push((cpus, capacity, max_freq_khz, l3_raw));
     }
 
-    // Order lower cores first on symmetric CPUs so spare host cores start at CPU 0;
-    // on hybrid/multi-CCD CPUs group higher-capacity/higher-clock/shared-L3 cores together.
-    infos.sort_by(|a, b| {
-        b.capacity
-            .cmp(&a.capacity)
-            .then_with(|| b.max_freq_khz.cmp(&a.max_freq_khz))
-            .then_with(|| a.l3_group.cmp(&b.l3_group))
-            .then_with(|| a.cpus[0].cmp(&b.cpus[0]))
-    });
+    // Assign L3 group IDs deterministically by each shared L3 domain's lowest CPU ID.
+    let mut l3_keys: Vec<(usize, String)> = raw_entries
+        .iter()
+        .map(|(_, _, _, l3)| {
+            let min_cpu = parse_cpu_list(l3).into_iter().next().unwrap_or(usize::MAX);
+            (min_cpu, l3.clone())
+        })
+        .collect();
+    l3_keys.sort();
+    l3_keys.dedup();
+    let l3_groups: HashMap<String, usize> = l3_keys
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (_, key))| (key, idx))
+        .collect();
+
+    let mut infos: Vec<PhysicalCoreInfo> = raw_entries
+        .into_iter()
+        .map(|(cpus, capacity, max_freq_khz, l3_raw)| {
+            let device_irq_count = cpus
+                .iter()
+                .map(|c| irq_counts.get(c).copied().unwrap_or(0))
+                .sum();
+            PhysicalCoreInfo {
+                cpus,
+                capacity,
+                max_freq_khz,
+                l3_group: *l3_groups.get(&l3_raw).unwrap_or(&usize::MAX),
+                device_irq_count,
+            }
+        })
+        .collect();
+    sort_physical_core_infos(&mut infos);
     infos.into_iter().map(|i| i.cpus).collect()
+}
+
+/// Returns the number of online logical host CPUs regardless of the calling thread's affinity mask.
+pub fn logical_cpu_count() -> u32 {
+    // SAFETY: sysconf(_SC_NPROCESSORS_ONLN) takes no pointers and reads host online CPUs,
+    // unlike sched_getaffinity/available_parallelism which reflect the pinned GTK/worker mask.
+    let online = unsafe { nix::libc::sysconf(nix::libc::_SC_NPROCESSORS_ONLN) };
+    if online > 0 {
+        return online.min(u32::MAX as nix::libc::c_long) as u32;
+    }
+    let from_sysfs: usize = discover_ordered_physical_cores()
+        .iter()
+        .map(Vec::len)
+        .sum();
+    if from_sysfs > 0 {
+        return from_sysfs.min(u32::MAX as usize) as u32;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+        .max(1)
 }
 
 /// Returns the number of online physical host CPU cores detected via sysfs.
 pub fn physical_core_count() -> usize {
     let cores = discover_ordered_physical_cores();
     if cores.is_empty() {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
+        logical_cpu_count() as usize
     } else {
         cores.len()
     }
 }
 
-/// Plans exclusive physical cores for vCPUs, render/UI main threads, and support/I/O threads.
-/// Reserves lower cores (starting from CPU 0 on symmetric CPUs) for host/QEMU support threads.
+fn plan_affinity_topology_for_host(cores: &[Vec<usize>], vcpu_count: usize) -> Option<AffinityPlan> {
+    let pin_vcpus_1to1 = isolated_physical_core_count(cores, &ISOLATED_CPUS_RAW) >= vcpu_count;
+    plan_affinity_topology_with_mode(cores, vcpu_count, pin_vcpus_1to1)
+}
+
+/// Plans exclusive physical cores for vCPUs, QEMU render/VirGL, GTK4 render, and support/I/O.
+/// vCPUs receive the top-ranked P-cores / shared-L3 cores (`cores[0..vcpu_count]`); spare cores
+/// absorb QEMU VirGL, GTK4 compositing, and I/O without touching vCPU SMT siblings.
+#[cfg(test)]
 fn plan_affinity_topology(cores: &[Vec<usize>], vcpu_count: usize) -> Option<AffinityPlan> {
+    plan_affinity_topology_with_mode(cores, vcpu_count, false)
+}
+
+fn plan_affinity_topology_with_mode(
+    cores: &[Vec<usize>],
+    vcpu_count: usize,
+    pin_vcpus_1to1: bool,
+) -> Option<AffinityPlan> {
     if vcpu_count == 0 || vcpu_count > cores.len() {
         return None;
     }
     let spare = cores.len() - vcpu_count;
-    if spare >= 2 {
-        let support_cpus = cores[0].clone();
-        let render_cpus: Vec<usize> = cores[1..spare].iter().flat_map(|c| c.iter().copied()).collect();
-        let vcpu_cpus: Vec<usize> = cores[spare..].iter().map(|c| c[0]).collect();
+    let vcpu_cpus: Vec<usize> = cores[..vcpu_count].iter().map(|c| c[0]).collect();
+    if spare >= 3 {
+        let render_qemu_cpus = cores[vcpu_count].clone();
+        let render_gtk_cpus = cores[vcpu_count + 1].clone();
+        let support_cpus: Vec<usize> = cores[vcpu_count + 2..]
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
         Some(AffinityPlan {
             vcpu_cpus,
-            render_cpus,
+            pin_vcpus_1to1,
+            render_qemu_cpus,
+            render_gtk_cpus,
+            support_cpus,
+        })
+    } else if spare == 2 {
+        let render_core = &cores[vcpu_count];
+        let aux_core = &cores[vcpu_count + 1];
+        let render_qemu_cpus = render_core.clone();
+        let render_gtk_cpus = aux_core.clone();
+        // Spread host input, gdbus, audio, and QEMU IOThread work across the SMT siblings of both
+        // spare physical cores so qp-input and gdbus never serialize on a single logical thread.
+        let smt_siblings: Vec<usize> = [render_core, aux_core]
+            .into_iter()
+            .filter_map(|c| c.get(1).copied())
+            .collect();
+        let support_cpus = if smt_siblings.len() >= 2 {
+            smt_siblings
+        } else {
+            aux_core.clone()
+        };
+        Some(AffinityPlan {
+            vcpu_cpus,
+            pin_vcpus_1to1,
+            render_qemu_cpus,
+            render_gtk_cpus,
             support_cpus,
         })
     } else if spare == 1 {
-        let shared = cores[0].clone();
-        let vcpu_cpus: Vec<usize> = cores[1..].iter().map(|c| c[0]).collect();
+        let shared = cores[vcpu_count].clone();
         Some(AffinityPlan {
             vcpu_cpus,
-            render_cpus: shared.clone(),
+            pin_vcpus_1to1,
+            render_qemu_cpus: shared.clone(),
+            render_gtk_cpus: shared.clone(),
             support_cpus: shared,
         })
     } else {
-        let vcpu_cpus: Vec<usize> = cores.iter().map(|c| c[0]).collect();
         let siblings: Vec<usize> = cores
             .iter()
             .flat_map(|c| c.iter().skip(1).copied())
             .collect();
         Some(AffinityPlan {
             vcpu_cpus,
-            render_cpus: siblings.clone(),
+            pin_vcpus_1to1,
+            render_qemu_cpus: siblings.clone(),
+            render_gtk_cpus: siblings.clone(),
             support_cpus: siblings,
         })
     }
@@ -1393,7 +1913,11 @@ fn boost_thread_priority(tid: u32, target_nice: i32) -> bool {
 
 /// Applies host-side nice boost, optional 1 us timer slack, and CPU pinning for the calling thread
 /// (`qp-input`, `qp-dbus-listener`, or GTK4 render/main thread).
-pub fn apply_host_thread_tuning(vcpu_count: usize, is_render_thread: bool, tight_timer_slack: bool) {
+pub fn apply_host_thread_tuning_role(
+    vcpu_count: usize,
+    role: HostThreadRole,
+    tight_timer_slack: bool,
+) {
     // SAFETY: SYS_gettid takes no arguments and always returns the calling Linux TID.
     let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) } as u32;
     let target_nice = compute_target_nice();
@@ -1411,16 +1935,15 @@ pub fn apply_host_thread_tuning(vcpu_count: usize, is_render_thread: bool, tight
         }
     }
     let cores = discover_ordered_physical_cores();
-    if let Some(plan) = plan_affinity_topology(&cores, vcpu_count) {
-        let target_cpus = if is_render_thread {
-            &plan.render_cpus
-        } else {
-            &plan.support_cpus
+    if let Some(plan) = plan_affinity_topology_for_host(&cores, vcpu_count) {
+        let target_cpus = match role {
+            HostThreadRole::GtkRender => &plan.render_gtk_cpus,
+            HostThreadRole::Support => &plan.support_cpus,
         };
         let pinned = apply_cpuset(tid, target_cpus);
         tracing::debug!(
             tid,
-            is_render_thread,
+            ?role,
             target_nice,
             boosted,
             pinned,
@@ -1430,14 +1953,189 @@ pub fn apply_host_thread_tuning(vcpu_count: usize, is_render_thread: bool, tight
     }
 }
 
-/// Best-effort pinning and priority boost: each vCPU gets its own dedicated higher physical core,
-/// QEMU main/VirGL (`tid == pid`) runs on `render_cpus`, and all other non-vCPU QEMU threads
-/// share `support_cpus` so SMT siblings of vCPUs stay idle.
-fn pin_qemu_threads(pid: u32, vcpu_tids: &[u32]) {
-    let _ = pin_qemu_threads_inner(pid, vcpu_tids, true);
+/// Compatibility wrapper mapping `is_render_thread` onto `HostThreadRole`.
+pub fn apply_host_thread_tuning(vcpu_count: usize, is_render_thread: bool, tight_timer_slack: bool) {
+    let role = if is_render_thread {
+        HostThreadRole::GtkRender
+    } else {
+        HostThreadRole::Support
+    };
+    apply_host_thread_tuning_role(vcpu_count, role, tight_timer_slack);
 }
 
-fn pin_qemu_threads_inner(pid: u32, vcpu_tids: &[u32], log_info: bool) -> (usize, usize) {
+/// Applies host-side nice boost and disjoint CPU pinning across all threads of the
+/// current `qemuplay` host process (GTK4 main + GL/Vulkan threads -> `render_gtk_cpus`;
+/// GLib `gdbus`, `gmain`, `qp-dbus-listener`, `qp-input`, and workers -> `support_cpus`)
+/// so unpinned host threads never drift onto guest vCPU cores.
+pub fn apply_host_process_tuning(vcpu_count: usize) {
+    let pid = std::process::id();
+    let target_nice = compute_target_nice();
+    let cores = discover_ordered_physical_cores();
+    let Some(plan) = plan_affinity_topology_for_host(&cores, vcpu_count) else {
+        return;
+    };
+    let mut pinned = 0usize;
+    let mut boosted = 0usize;
+    for tid in list_task_tids(pid) {
+        if boost_thread_priority(tid, target_nice) {
+            boosted += 1;
+        }
+        let target_cpus = if tid == pid {
+            &plan.render_gtk_cpus
+        } else {
+            let comm = read_task_comm(pid, tid);
+            if is_gtk_render_thread_comm(&comm) {
+                &plan.render_gtk_cpus
+            } else {
+                &plan.support_cpus
+            }
+        };
+        if apply_cpuset(tid, target_cpus) {
+            pinned += 1;
+        }
+    }
+    tracing::debug!(
+        pid,
+        vcpu_count,
+        target_nice,
+        pinned,
+        boosted,
+        render_gtk_pool = ?plan.render_gtk_cpus,
+        support_pool = ?plan.support_cpus,
+        "applied host process thread tuning"
+    );
+}
+
+/// Restores CPU affinity across all threads of the current `qemuplay` process once VMs stop.
+pub fn reset_host_process_affinity() {
+    let pid = std::process::id();
+    let all_cpus: Vec<usize> = discover_ordered_physical_cores()
+        .into_iter()
+        .flatten()
+        .collect();
+    if all_cpus.is_empty() {
+        return;
+    }
+    for tid in list_task_tids(pid) {
+        let _ = apply_cpuset(tid, &all_cpus);
+    }
+}
+
+/// Restores the calling thread's CPU affinity to all online host CPUs once VMs stop.
+pub fn reset_host_thread_affinity() {
+    // SAFETY: SYS_gettid takes no arguments and always returns the calling Linux TID.
+    let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) } as u32;
+    let all_cpus: Vec<usize> = discover_ordered_physical_cores()
+        .into_iter()
+        .flatten()
+        .collect();
+    if !all_cpus.is_empty() {
+        let _ = apply_cpuset(tid, &all_cpus);
+    }
+}
+
+fn read_task_comm(pid: u32, tid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_audio_thread_comm(comm: &str) -> bool {
+    comm.contains("pipewire")
+        || comm.contains("pw-")
+        || comm.contains("data-loop")
+        || comm.contains("audio")
+        || comm.contains("pulse")
+}
+
+fn is_render_thread_comm(comm: &str) -> bool {
+    comm.contains("virgl")
+        || comm.contains("vrend")
+        || comm == "gdbus"
+        || comm.contains("egl")
+        || comm.contains("render")
+        || comm.contains("gl")
+        || comm.contains("shader")
+        || comm.contains("nvidia")
+        || comm.contains("radeon")
+        || comm.contains("mesa")
+}
+
+fn is_gtk_render_thread_comm(comm: &str) -> bool {
+    comm.contains("gsk")
+        || comm.contains("egl")
+        || comm.contains("render")
+        || comm.contains("vulkan")
+        || comm.contains("gl")
+        || comm.contains("shader")
+        || comm.contains("nvidia")
+        || comm.contains("radeon")
+        || comm.contains("mesa")
+}
+
+fn find_virgl_render_server_children(qemu_pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    let expected_ppid = qemu_pid.to_string();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if !name_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_s.parse::<u32>() else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let Ok(status) = fs::read_to_string(proc_dir.join("status")) else {
+            continue;
+        };
+        let ppid_matches = status.lines().any(|line| {
+            line.strip_prefix("PPid:")
+                .is_some_and(|val| val.trim() == expected_ppid)
+        });
+        if !ppid_matches {
+            continue;
+        }
+        let is_vrs = fs::read_link(proc_dir.join("exe"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|n| n == "virgl_render_server")
+            || status.lines().any(|line| {
+                line.strip_prefix("Name:")
+                    .is_some_and(|n| n.trim().starts_with("virgl_render"))
+            });
+        if is_vrs {
+            children.push(pid);
+        }
+    }
+    children
+}
+
+/// Best-effort pinning and priority boost: each vCPU gets its own dedicated P-core / L3 core,
+/// QEMU main/VirGL (`tid == pid`, GL workers, and direct `virgl_render_server` child) run on
+/// `render_qemu_cpus`, and IOThreads/audio/other non-vCPU threads share `support_cpus`.
+fn pin_qemu_threads(
+    pid: u32,
+    vcpu_tids: &[u32],
+    iothread_tids: &[u32],
+    plan_override: Option<&AffinityPlan>,
+) {
+    let _ = pin_qemu_threads_inner(pid, vcpu_tids, iothread_tids, plan_override, true);
+}
+
+fn pin_qemu_threads_inner(
+    pid: u32,
+    vcpu_tids: &[u32],
+    iothread_tids: &[u32],
+    plan_override: Option<&AffinityPlan>,
+    log_info: bool,
+) -> (usize, usize) {
     let target_nice = compute_target_nice();
     let mut boosted = 0usize;
     let tids = list_task_tids(pid);
@@ -1450,34 +2148,71 @@ fn pin_qemu_threads_inner(pid: u32, vcpu_tids: &[u32], log_info: bool) -> (usize
     if vcpu_tids.is_empty() {
         return (0, boosted);
     }
-    let cores = discover_ordered_physical_cores();
-    let Some(plan) = plan_affinity_topology(&cores, vcpu_tids.len()) else {
-        tracing::debug!(
-            physical_cores = cores.len(),
-            vcpus = vcpu_tids.len(),
-            boosted,
-            target_nice,
-            "skipping vCPU pinning: topology unavailable or vCPU count exceeds physical cores"
-        );
-        return (0, boosted);
+    let computed_plan;
+    let plan = if let Some(p) = plan_override {
+        p
+    } else {
+        let cores = discover_ordered_physical_cores();
+        let Some(p) = plan_affinity_topology_for_host(&cores, vcpu_tids.len()) else {
+            tracing::debug!(
+                physical_cores = cores.len(),
+                vcpus = vcpu_tids.len(),
+                boosted,
+                target_nice,
+                "skipping vCPU pinning: topology unavailable or vCPU count exceeds physical cores"
+            );
+            return (0, boosted);
+        };
+        computed_plan = p;
+        &computed_plan
     };
 
-    let mut pinned_vcpus = Vec::with_capacity(vcpu_tids.len());
-    for (&tid, target_cpu) in vcpu_tids.iter().zip(plan.vcpu_cpus.iter().copied()) {
-        if apply_cpuset(tid, &[target_cpu]) {
-            pinned_vcpus.push((tid, target_cpu));
+    let mut pinned_vcpu_count = 0usize;
+    if plan.pin_vcpus_1to1 {
+        for (&tid, target_cpu) in vcpu_tids.iter().zip(plan.vcpu_cpus.iter().copied()) {
+            if apply_cpuset(tid, &[target_cpu]) {
+                pinned_vcpu_count += 1;
+            }
+        }
+    } else {
+        for &tid in vcpu_tids {
+            if apply_cpuset(tid, &plan.vcpu_cpus) {
+                pinned_vcpu_count += 1;
+            }
         }
     }
 
     let mut pinned_host = 0usize;
     for &tid in &tids {
-        if !vcpu_tids.contains(&tid) {
-            let target = if tid == pid {
-                &plan.render_cpus
+        if vcpu_tids.contains(&tid) {
+            continue;
+        }
+        let target = if iothread_tids.contains(&tid) {
+            &plan.support_cpus
+        } else if tid == pid {
+            &plan.render_qemu_cpus
+        } else {
+            let comm = read_task_comm(pid, tid);
+            if is_audio_thread_comm(&comm) {
+                &plan.support_cpus
+            } else if is_render_thread_comm(&comm) {
+                &plan.render_qemu_cpus
             } else {
                 &plan.support_cpus
-            };
-            if apply_cpuset(tid, target) {
+            }
+        };
+        if apply_cpuset(tid, target) {
+            pinned_host += 1;
+        }
+    }
+
+    let render_children = find_virgl_render_server_children(pid);
+    for child_pid in &render_children {
+        for ctid in list_task_tids(*child_pid) {
+            if boost_thread_priority(ctid, target_nice) {
+                boosted += 1;
+            }
+            if apply_cpuset(ctid, &plan.render_qemu_cpus) {
                 pinned_host += 1;
             }
         }
@@ -1487,15 +2222,23 @@ fn pin_qemu_threads_inner(pid: u32, vcpu_tids: &[u32], log_info: bool) -> (usize
         tracing::info!(
             pid,
             target_nice,
-            ?pinned_vcpus,
-            render_pool = ?plan.render_cpus,
+            vcpu_pin_mode = if plan.pin_vcpus_1to1 {
+                "1:1-isolated"
+            } else {
+                "shared-primary-pool"
+            },
+            vcpu_pool = ?plan.vcpu_cpus,
+            pinned_vcpu_count,
+            render_qemu_pool = ?plan.render_qemu_cpus,
+            render_gtk_pool = ?plan.render_gtk_cpus,
             support_pool = ?plan.support_cpus,
+            ?render_children,
             pinned_host,
             boosted,
-            "applied QEMU vCPU and host thread CPU affinity"
+            "applied QEMU vCPU, render server, and host thread CPU affinity"
         );
     }
-    (pinned_vcpus.len() + pinned_host, boosted)
+    (pinned_vcpu_count + pinned_host, boosted)
 }
 
 #[cfg(test)]
@@ -1613,32 +2356,127 @@ QP_APP_ICON_END=com.bad.app\n";
         let cores = parse_physical_core_groups(&[
             "0,8", "1,9", "2,10", "3,11", "4,12", "5,13", "6,14", "7,15",
         ]);
-        // 6 vCPUs on 8 cores: CPU 0/8 support, CPU 1/9 render, higher cores 2..7 for vCPUs.
+        // 6 vCPUs on 8 cores: vCPUs share primary-core pool 0..5 (non-isolated desktop),
+        // QEMU render takes 6/14, GTK4 render takes 7/15, and support/input/gdbus spread
+        // across SMT siblings 14/15 of both spare cores.
         let plan6 = plan_affinity_topology(&cores, 6).expect("6/8 plan");
-        assert_eq!(plan6.support_cpus, vec![0, 8]);
-        assert_eq!(plan6.render_cpus, vec![1, 9]);
-        assert_eq!(plan6.vcpu_cpus, vec![2, 3, 4, 5, 6, 7]);
-        for core in &cores[2..] {
+        assert_eq!(plan6.vcpu_cpus, vec![0, 1, 2, 3, 4, 5]);
+        assert!(!plan6.pin_vcpus_1to1);
+        assert_eq!(plan6.render_qemu_cpus, vec![6, 14]);
+        assert_eq!(plan6.render_gtk_cpus, vec![7, 15]);
+        assert_eq!(plan6.support_cpus, vec![14, 15]);
+        for core in &cores[..6] {
             for sibling in core {
                 assert!(!plan6.support_cpus.contains(sibling));
-                assert!(!plan6.render_cpus.contains(sibling));
+                assert!(!plan6.render_qemu_cpus.contains(sibling));
+                assert!(!plan6.render_gtk_cpus.contains(sibling));
             }
         }
 
-        // 7 vCPUs on 8 cores: share core 0/8 between support and render; vCPUs on 1..7.
+        // Explicit isolated mode enables 1:1 pinning while preserving the exact core pools.
+        let plan6_iso = plan_affinity_topology_with_mode(&cores, 6, true).expect("6/8 iso plan");
+        assert!(plan6_iso.pin_vcpus_1to1);
+        assert_eq!(plan6_iso.vcpu_cpus, plan6.vcpu_cpus);
+        assert_eq!(plan6_iso.support_cpus, plan6.support_cpus);
+
+        // 5 vCPUs on 8 cores (spare == 3): dedicated core each for QEMU render, GTK4, support.
+        let plan5 = plan_affinity_topology(&cores, 5).expect("5/8 plan");
+        assert_eq!(plan5.vcpu_cpus, vec![0, 1, 2, 3, 4]);
+        assert_eq!(plan5.render_qemu_cpus, vec![5, 13]);
+        assert_eq!(plan5.render_gtk_cpus, vec![6, 14]);
+        assert_eq!(plan5.support_cpus, vec![7, 15]);
+
+        // 7 vCPUs on 8 cores: share core 7/15 across non-vCPU pools; vCPUs on 0..6.
         let plan7 = plan_affinity_topology(&cores, 7).expect("7/8 plan");
-        assert_eq!(plan7.support_cpus, vec![0, 8]);
-        assert_eq!(plan7.render_cpus, vec![0, 8]);
-        assert_eq!(plan7.vcpu_cpus, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(plan7.vcpu_cpus, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(plan7.render_qemu_cpus, vec![7, 15]);
+        assert_eq!(plan7.render_gtk_cpus, vec![7, 15]);
+        assert_eq!(plan7.support_cpus, vec![7, 15]);
 
         // 8 vCPUs on 8 cores: pin vCPUs 1:1 on primary threads, support/render on SMT siblings.
         let plan8 = plan_affinity_topology(&cores, 8).expect("8/8 plan");
         assert_eq!(plan8.vcpu_cpus, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(plan8.support_cpus, vec![8, 9, 10, 11, 12, 13, 14, 15]);
-        assert_eq!(plan8.render_cpus, plan8.support_cpus);
+        assert_eq!(plan8.render_qemu_cpus, plan8.support_cpus);
+        assert_eq!(plan8.render_gtk_cpus, plan8.support_cpus);
 
         assert!(plan_affinity_topology(&cores, 0).is_none());
         assert!(plan_affinity_topology(&cores, 9).is_none());
+    }
+
+    #[test]
+    fn sort_physical_core_infos_prefers_p_cores_l3_and_low_irq() {
+        let mut infos = vec![
+            PhysicalCoreInfo { cpus: vec![8], capacity: 512, max_freq_khz: 4000, l3_group: 0, device_irq_count: 0 },
+            PhysicalCoreInfo { cpus: vec![4], capacity: 1024, max_freq_khz: 5000, l3_group: 1, device_irq_count: 0 },
+            PhysicalCoreInfo { cpus: vec![1], capacity: 1024, max_freq_khz: 4800, l3_group: 0, device_irq_count: 10 },
+            PhysicalCoreInfo { cpus: vec![2], capacity: 1024, max_freq_khz: 5200, l3_group: 0, device_irq_count: 150_000_000 },
+            PhysicalCoreInfo { cpus: vec![0], capacity: 1024, max_freq_khz: 5200, l3_group: 0, device_irq_count: 5 },
+        ];
+        sort_physical_core_infos(&mut infos);
+        assert_eq!(infos.iter().map(|i| i.cpus[0]).collect::<Vec<_>>(), vec![0, 2, 1, 4, 8]);
+    }
+
+    #[test]
+    fn parse_device_irqs_ignores_timer_and_ipi_rows() {
+        let sample = "\
+            CPU0       CPU1       CPU2       CPU3
+  68:          0        100        500          0  IR-PCI-MSIX xhci_hcd
+ 120:          0          0          0  150000000  IR-PCI-MSIX nvidia
+ LOC:  999999999  999999999  999999999  999999999  Local timer interrupts
+ TLB:   50000000   50000000   50000000   50000000  TLB shootdowns
+";
+        let counts = parse_device_irqs_per_cpu(sample);
+        assert_eq!(counts.get(&0).copied().unwrap_or(0), 0);
+        assert_eq!(counts.get(&1).copied().unwrap_or(0), 100);
+        assert_eq!(counts.get(&2).copied().unwrap_or(0), 500);
+        assert_eq!(counts.get(&3).copied().unwrap_or(0), 150_000_000);
+    }
+
+    #[test]
+    fn cpu_pm_requires_isolated_physical_cores() {
+        let cores = parse_physical_core_groups(&[
+            "0,8", "1,9", "2,10", "3,11", "4,12", "5,13", "6,14", "7,15",
+        ]);
+        assert_eq!(isolated_physical_core_count(&cores, ""), 0);
+        assert_eq!(isolated_physical_core_count(&cores, "0-5"), 0);
+        assert_eq!(isolated_physical_core_count(&cores, "0-5,8-13"), 6);
+        assert!(!can_enable_cpu_pm_with(8, 0, 6, 0));
+        assert!(!can_enable_cpu_pm_with(8, 0, 6, 4));
+        assert!(can_enable_cpu_pm_with(8, 0, 6, 6));
+        assert!(!can_enable_cpu_pm_with(8, 0, 7, 7));
+    }
+
+    #[test]
+    fn render_thread_classifier_includes_vrend_and_qemu_gdbus() {
+        assert!(is_render_thread_comm("vrend-sync"));
+        assert!(is_render_thread_comm("gdbus"));
+        assert!(is_render_thread_comm("virgl-worker"));
+        assert!(!is_render_thread_comm("io_data"));
+        assert!(!is_gtk_render_thread_comm("gdbus"));
+        assert!(is_gtk_render_thread_comm("gsk-gl-worker"));
+    }
+
+    #[test]
+    fn proc_stat_alive_treats_zombie_and_dead_as_exited() {
+        assert!(proc_stat_is_alive("1234 (qemu (main)) S 1 1234 1234"));
+        assert!(proc_stat_is_alive("1234 (qemu) R 1 1234 1234"));
+        assert!(!proc_stat_is_alive("1234 (qemu (main)) Z 1 1234 1234"));
+        assert!(!proc_stat_is_alive("1234 (qemu) X 1 1234 1234"));
+        assert!(!proc_stat_is_alive("malformed"));
+    }
+
+    #[test]
+    fn read_tail_lines_caps_read_to_tail_window() {
+        let tmp = tempfile::NamedTempFile::new().expect("temp");
+        let mut big = String::new();
+        for i in 0..4000 {
+            big.push_str(&format!("line-{i:04}-padding-0123456789abcdef\n"));
+        }
+        fs::write(tmp.path(), &big).expect("write");
+        let tail = read_tail_lines(tmp.path(), 5);
+        assert_eq!(tail.lines().count(), 5);
+        assert!(tail.ends_with("line-3999-padding-0123456789abcdef"));
     }
 
     #[test]
@@ -1675,5 +2513,29 @@ QP_APP_ICON_END=com.bad.app\n";
         let excerpt = read_stderr_excerpt(tmp.path()).expect("excerpt");
         assert!(excerpt.contains("Failed to get \"write\" lock"));
         assert!(excerpt.contains(" | "));
+    }
+
+    #[test]
+    fn logical_cpu_count_ignores_thread_affinity_mask() {
+        let all_cpus: Vec<usize> = discover_ordered_physical_cores()
+            .into_iter()
+            .flatten()
+            .collect();
+        let expected = logical_cpu_count();
+        assert!(expected >= 1);
+        if all_cpus.len() < 2 {
+            return;
+        }
+        let first_cpu = all_cpus[0];
+        let observed = std::thread::spawn(move || {
+            // SAFETY: SYS_gettid takes no arguments and returns the calling thread TID.
+            let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) } as u32;
+            assert!(apply_cpuset(tid, &[first_cpu]), "pinning test thread to 1 CPU");
+            logical_cpu_count()
+        })
+        .join()
+        .expect("worker thread join");
+        assert_eq!(observed, expected);
+        assert!(observed >= all_cpus.len() as u32);
     }
 }

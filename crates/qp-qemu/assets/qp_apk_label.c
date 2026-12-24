@@ -3,15 +3,19 @@
  * Modes:
  *   qp_apk_label <apk> [lang]               — prints app display label
  *   qp_apk_label --icon <base.apk> [splits] — prints launcher icon (PNG/WebP) as base64 lines
- *   qp_apk_label --serial-rx [dev_path]     — forwards QP_CMD:* lines from tty without echo
+ *   qp_apk_label --serial-rx [dev_path [tx_fifo]] — forwards QP_CMD:* lines from tty/virtio-serial
+ *                                                   without echo, optionally multiplexing TX from tx_fifo
  *   qp_apk_label --meminfo-once <target_kb> <src> <dst>
  *   qp_apk_label --meminfo-loop <target_kb> <src> <dst> <interval_sec>
  */
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -1008,8 +1012,50 @@ static int run_icon_mode(int argc, char **argv) {
     return rc;
 }
 
-static int run_serial_rx_mode(const char *dev_path) {
-    int fd = open(dev_path, O_RDONLY | O_NOCTTY);
+static int write_all_fd(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void feed_serial_rx_bytes(
+    const char *raw,
+    ssize_t n,
+    char *line,
+    size_t line_cap,
+    size_t *lpos,
+    int *overflow
+) {
+    for (ssize_t i = 0; i < n; i++) {
+        char ch = raw[i];
+        if (ch == '\r' || ch == '\n') {
+            if (!*overflow && *lpos > 7 && strncmp(line, "QP_CMD:", 7) == 0) {
+                line[*lpos] = '\0';
+                puts(line);
+                fflush(stdout);
+            }
+            *lpos = 0;
+            *overflow = 0;
+        } else if (!*overflow) {
+            if (*lpos + 1 < line_cap) {
+                line[(*lpos)++] = ch;
+            } else {
+                *overflow = 1;
+            }
+        }
+    }
+}
+
+static int run_serial_rx_mode(const char *dev_path, const char *tx_fifo_path) {
+    int fd = open(dev_path, (tx_fifo_path ? O_RDWR : O_RDONLY) | O_NOCTTY);
     if (fd < 0) return 1;
 
     struct termios tio;
@@ -1026,29 +1072,93 @@ static int run_serial_rx_mode(const char *dev_path) {
     size_t lpos = 0;
     int overflow = 0;
 
-    for (;;) {
-        ssize_t n = read(fd, raw, sizeof(raw));
-        if (n <= 0) break;
-        for (ssize_t i = 0; i < n; i++) {
-            char ch = raw[i];
-            if (ch == '\r' || ch == '\n') {
-                if (!overflow && lpos > 7 && strncmp(line, "QP_CMD:", 7) == 0) {
-                    line[lpos] = '\0';
-                    puts(line);
-                    fflush(stdout);
-                }
-                lpos = 0;
-                overflow = 0;
-            } else if (!overflow) {
-                if (lpos + 1 < sizeof(line)) {
-                    line[lpos++] = ch;
+    if (!tx_fifo_path) {
+        for (;;) {
+            ssize_t n = read(fd, raw, sizeof(raw));
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN) continue;
+                break;
+            }
+            if (n == 0) break;
+            feed_serial_rx_bytes(raw, n, line, sizeof(line), &lpos, &overflow);
+            if (ferror(stdout)) break;
+        }
+        close(fd);
+        return 0;
+    }
+
+    char tmp_path[512];
+    int tlen = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tx_fifo_path);
+    if (tlen < 0 || (size_t)tlen >= sizeof(tmp_path)) {
+        close(fd);
+        return 1;
+    }
+    unlink(tmp_path);
+    if (mkfifo(tmp_path, 0600) != 0) {
+        close(fd);
+        return 1;
+    }
+    /* Keep O_RDWR so shell writers never block on open() and EOF never spins poll(). */
+    int fifo_fd = open(tmp_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fifo_fd < 0 || rename(tmp_path, tx_fifo_path) != 0) {
+        if (fifo_fd >= 0) close(fifo_fd);
+        unlink(tmp_path);
+        close(fd);
+        return 1;
+    }
+
+    struct pollfd fds[2];
+    fds[0].fd = fd;
+    fds[0].events = POLLIN;
+    fds[1].fd = fifo_fd;
+    fds[1].events = POLLIN;
+
+    char txbuf[4096];
+    int done = 0;
+    while (!done) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        int rc = poll(fds, 2, -1);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[1].revents & POLLIN) {
+            for (;;) {
+                ssize_t m = read(fifo_fd, txbuf, sizeof(txbuf));
+                if (m > 0) {
+                    if (write_all_fd(fd, txbuf, (size_t)m) != 0) {
+                        done = 1;
+                        break;
+                    }
+                } else if (m < 0 && errno == EINTR) {
+                    continue;
+                } else if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
                 } else {
-                    overflow = 1;
+                    break;
                 }
             }
+            if (done) break;
+        }
+        if (fds[0].revents & POLLIN) {
+            ssize_t n = read(fd, raw, sizeof(raw));
+            if (n < 0) {
+                if (errno != EINTR && errno != EAGAIN) break;
+            } else if (n == 0) {
+                break;
+            } else {
+                feed_serial_rx_bytes(raw, n, line, sizeof(line), &lpos, &overflow);
+                if (ferror(stdout)) break;
+            }
+        }
+        if ((fds[0].revents & (POLLERR | POLLNVAL)) ||
+            ((fds[0].revents & POLLHUP) && !(fds[0].revents & POLLIN))) {
+            break;
         }
     }
 
+    close(fifo_fd);
     close(fd);
     return 0;
 }
@@ -1062,6 +1172,7 @@ static int write_meminfo_once(uint64_t target_kb, const char *src_path, const ch
     size_t in_len = 0;
     while (in_len + 1 < sizeof(g_mem_in)) {
         ssize_t r = read(rfd, g_mem_in + in_len, (sizeof(g_mem_in) - 1) - in_len);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         in_len += (size_t)r;
     }
@@ -1084,11 +1195,13 @@ static int write_meminfo_once(uint64_t target_kb, const char *src_path, const ch
     }
     if (real_total == 0) return 1;
 
+    /* Keep MemAvailable truthful below 1 GiB so lmkd reclaims background apps before kernel OOM. */
     uint64_t avail = real_avail;
-    if (target_kb > real_total && real_avail > 0) {
+    if (target_kb > real_total && real_avail > 1048576ULL) {
         uint64_t delta = target_kb - real_total;
-        uint64_t ramp = (real_avail >= 786432ULL) ? 786432ULL : real_avail;
-        uint64_t scaled = (delta * ramp) / 786432ULL;
+        uint64_t over = real_avail - 1048576ULL;
+        uint64_t ramp = (over >= 1048576ULL) ? 1048576ULL : over;
+        uint64_t scaled = (delta * ramp) / 1048576ULL;
         avail = real_avail + scaled;
         uint64_t used = (real_total > real_avail) ? (real_total - real_avail) : 0;
         uint64_t cap = (target_kb > used) ? (target_kb - used) : real_avail;
@@ -1122,12 +1235,13 @@ static int write_meminfo_once(uint64_t target_kb, const char *src_path, const ch
     }
     if (out_len == 0) return 1;
 
-    /* Overwrite in-place via pwrite before ftruncate so readers never observe a 0-byte file. */
+    /* Keep line widths stable and overwrite in-place via pwrite before ftruncate. */
     int wfd = open(dst_path, O_WRONLY | O_CREAT, 0644);
     if (wfd < 0) return 1;
     size_t off = 0;
     while (off < out_len) {
         ssize_t w = pwrite(wfd, g_mem_out + off, out_len - off, (off_t)off);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) {
             close(wfd);
             return 1;
@@ -1146,7 +1260,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "--serial-rx") == 0) {
         const char *dev = (argc >= 3 && argv[2][0]) ? argv[2] : "/dev/ttyS0";
-        return run_serial_rx_mode(dev);
+        const char *tx_fifo = (argc >= 4 && argv[3][0]) ? argv[3] : NULL;
+        return run_serial_rx_mode(dev, tx_fifo);
     }
     if (strcmp(argv[1], "--meminfo-once") == 0 && argc >= 5) {
         uint64_t target_kb = strtoull(argv[2], NULL, 10);

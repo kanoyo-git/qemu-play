@@ -31,7 +31,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::assets::icon_image;
-use crate::state::{AppState, UiEvent};
+use crate::state::{AppState, AppStateInner, UiEvent};
 
 const CITY_PRESETS: [(&str, f64, f64); 7] = [
     ("New York", 40.7128, -74.0060),
@@ -117,10 +117,7 @@ pub fn make_modal_window(
 
 /// Computes host resource bounds for vCPU, RAM, and display resolution validators.
 pub fn detect_host_limits() -> HostLimits {
-    let logical_cores = thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4)
-        .max(1);
+    let logical_cores = qp_qemu::logical_cpu_count().max(1);
     let total_ram_mb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|txt| {
@@ -1454,11 +1451,7 @@ pub fn show_recovery_dialog(
         let id_r = id.clone();
         let win_r = win.clone();
         b_restart.connect_clicked(move |_| {
-            let mut st = st_r.lock();
-            st.stop_instance(&id_r);
-            if let Err(err) = st.start_instance(&id_r) {
-                st.toast(err, true);
-            }
+            AppStateInner::restart_instance_async(Arc::clone(&st_r), id_r.clone());
             win_r.close();
         });
     }
@@ -1467,19 +1460,18 @@ pub fn show_recovery_dialog(
         let id_g = id.clone();
         let win_g = win.clone();
         b_gfx.connect_clicked(move |_| {
-            let mut st = st_g.lock();
-            st.stop_instance(&id_g);
-            if let Some(inst) = st.instances.get_mut(&id_g) {
-                inst.graphics.renderer_api = match inst.graphics.renderer_api {
-                    RendererMode::MesaVenus | RendererMode::RutabagaVulkan => RendererMode::VirGl,
-                    RendererMode::VirGl | RendererMode::Software => RendererMode::Software,
-                };
-                let clone = inst.clone();
-                st.persist_instance(&clone);
+            {
+                let mut st = st_g.lock();
+                if let Some(inst) = st.instances.get_mut(&id_g) {
+                    inst.graphics.renderer_api = match inst.graphics.renderer_api {
+                        RendererMode::MesaVenus | RendererMode::RutabagaVulkan => RendererMode::VirGl,
+                        RendererMode::VirGl | RendererMode::Software => RendererMode::Software,
+                    };
+                    let clone = inst.clone();
+                    st.persist_instance(&clone);
+                }
             }
-            if let Err(err) = st.start_instance(&id_g) {
-                st.toast(err, true);
-            }
+            AppStateInner::restart_instance_async(Arc::clone(&st_g), id_g.clone());
             win_g.close();
         });
     }

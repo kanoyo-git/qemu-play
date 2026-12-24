@@ -327,21 +327,34 @@ pub fn uninstall_app(
 /// Formats a freedesktop.org `.desktop` entry with proper string and `Exec` escaping.
 pub fn format_desktop_entry(opts: &DesktopShortcutOptions) -> GuestResult<String> {
     validate_package_id(&opts.package_id)?;
-    let exe = opts.executable.to_string_lossy();
-    let exec_line = format!(
-        "{} --instance {} --launch {}",
-        escape_desktop_exec_arg(&exe),
-        escape_desktop_exec_arg(opts.instance_id.as_str()),
-        escape_desktop_exec_arg(&opts.package_id),
-    );
-    let icon_line = opts
-        .icon_path
-        .as_ref()
+    Ok(desktop_entry(
+        &opts.executable,
+        &opts.instance_id,
+        &opts.label,
+        opts.icon_path.as_deref(),
+        Some(&opts.package_id),
+    ))
+}
+
+fn desktop_entry(
+    executable: &Path,
+    instance: &InstanceId,
+    label: &str,
+    icon: Option<&Path>,
+    package: Option<&str>,
+) -> String {
+    let action = match package {
+        Some(pkg) => format!("--launch {}", escape_desktop_exec_arg(pkg)),
+        None => "--start".to_string(),
+    };
+    let exe = escape_desktop_exec_arg(&executable.to_string_lossy());
+    let exec_line = escape_desktop_string(&format!("{exe} --instance {instance} {action}"));
+    let icon_line = icon
         .map(|p| escape_desktop_string(&p.to_string_lossy()))
         .unwrap_or_else(|| "qemuplay".to_string());
-    let name_line = escape_desktop_string(opts.label.trim());
+    let name_line = escape_desktop_string(label.trim());
 
-    Ok(format!(
+    format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
@@ -351,7 +364,28 @@ pub fn format_desktop_entry(opts: &DesktopShortcutOptions) -> GuestResult<String
          Terminal=false\n\
          Categories=Game;Emulator;\n\
          StartupNotify=true\n"
-    ))
+    )
+}
+
+/// Publish an executable launcher without leaving config-style .bak files on the desktop.
+pub fn write_instance_shortcut(
+    desktop: &Path,
+    executable: &Path,
+    instance: &InstanceId,
+    name: &str,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let label = format!("QemuPlay — {name}");
+    let content = desktop_entry(executable, instance, &label, None, None);
+    let dest = desktop.join(format!("qemuplay-instance-{instance}.desktop"));
+    fs::create_dir_all(desktop)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(desktop)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().set_permissions(fs::Permissions::from_mode(0o755))?;
+    tmp.persist(&dest)?;
+    Ok(dest)
 }
 
 /// Writes `~/.local/share/applications/qemuplay-<pkg>.desktop` atomically.
@@ -623,6 +657,25 @@ mod tests {
         assert!(contents.contains("Categories=Game;Emulator;\n"));
         assert!(remove_desktop_shortcut(tmp.path(), &opts.package_id).expect("remove shortcut"));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn instance_shortcut_starts_only_the_selected_profile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let desktop = tmp.path().join("Рабочий стол");
+        let exe = Path::new("/opt/My QemuPlay/qemuplay");
+        let id = InstanceId::new("inst-2").unwrap();
+        let path = write_instance_shortcut(&desktop, exe, &id, "Instance 2").unwrap();
+        assert_eq!(path, desktop.join("qemuplay-instance-inst-2.desktop"));
+        assert_ne!(fs::metadata(&path).unwrap().permissions().mode() & 0o100, 0);
+        write_instance_shortcut(&desktop, exe, &id, "Игры\n№2").unwrap();
+        assert_eq!(fs::read_dir(&desktop).unwrap().count(), 1);
+        let entry = fs::read_to_string(path).unwrap();
+        assert!(entry.contains("Name=QemuPlay — Игры\\n№2\n"));
+        assert!(entry.contains("Exec=\"/opt/My QemuPlay/qemuplay\" --instance inst-2 --start\n"));
+        assert!(!entry.contains("--launch"));
     }
 
     #[test]

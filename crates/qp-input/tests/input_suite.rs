@@ -3775,3 +3775,176 @@ fn worker_latency_microbenchmark_10k_mouse_rel() {
     assert!(mean_us < 50.0, "mean mouse_rel dispatch overhead too high: {mean_us:.3} us");
     runtime.shutdown();
 }
+
+#[test]
+fn direct_pointer_drag_paces_2khz_mouse_move_abs_to_500hz_without_losing_final_pos() {
+    let scheme = qp_core::keymap::empty_passthrough_scheme_file("com.test.launcher");
+    let vp = ViewportGeometry::new(1600, 900);
+    let mut engine = KeymapperEngine::new(scheme, vp, 10);
+    let mut sink = RecordingSink::default();
+    let t0 = Instant::now();
+
+    engine
+        .handle_event(HostInputEvent::FocusChanged(true), t0, &mut sink)
+        .expect("focus");
+    engine
+        .handle_event(
+            HostInputEvent::MouseButton {
+                button: HostMouseButton::Left,
+                down: true,
+                x: 200.0,
+                y: 300.0,
+            },
+            t0,
+            &mut sink,
+        )
+        .expect("press");
+
+    // Simulate 2000 Hz drag over 10 ms (20 moves, 500 us apart).
+    for i in 1..=20 {
+        let now = t0 + Duration::from_micros(i * 500);
+        engine
+            .handle_event(
+                HostInputEvent::MouseMoveAbs {
+                    x: 200.0 + (i as f64) * 15.0,
+                    y: 300.0,
+                },
+                now,
+                &mut sink,
+            )
+            .expect("drag");
+        engine.tick(now, &mut sink).expect("tick");
+    }
+
+    let updates: Vec<f64> = sink
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            GuestInputEvent::Touch {
+                kind: TouchKind::Update,
+                x_px,
+                ..
+            } => Some(*x_px),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.len() <= 6,
+        "2000 Hz drag over 10 ms must pace to <=500 Hz (~5 updates), got {}",
+        updates.len()
+    );
+    assert!(
+        updates.len() >= 4,
+        "expected regular 500 Hz drag updates, got {}",
+        updates.len()
+    );
+
+    // Move inside the pacing window without ticking, then verify next_deadline and End coordinate.
+    let t_sub = t0 + Duration::from_micros(10_500);
+    engine
+        .handle_event(
+            HostInputEvent::MouseMoveAbs { x: 525.0, y: 310.0 },
+            t_sub,
+            &mut sink,
+        )
+        .expect("sub-interval drag");
+    assert!(
+        engine.next_deadline().is_some(),
+        "pending DirectPointer update must arm next_deadline even in RawPassthrough gate"
+    );
+
+    engine
+        .handle_event(
+            HostInputEvent::MouseButton {
+                button: HostMouseButton::Left,
+                down: false,
+                x: 525.0,
+                y: 310.0,
+            },
+            t_sub + Duration::from_micros(200),
+            &mut sink,
+        )
+        .expect("release");
+    assert!(
+        engine.next_deadline().is_none(),
+        "next_deadline must clear on DirectPointer release"
+    );
+    assert!(matches!(
+        sink.events.last(),
+        Some(GuestInputEvent::Touch {
+            kind: TouchKind::End,
+            x_px,
+            y_px,
+            ..
+        }) if (*x_px - 525.0).abs() < 1.0 && (*y_px - 310.0).abs() < 1.0
+    ));
+}
+
+#[test]
+fn worker_coalesces_queued_mouse_move_abs_burst_before_click() {
+    let scheme = qp_core::keymap::empty_passthrough_scheme_file("com.test.menu");
+    let mut cfg = InputRuntimeConfig::new(
+        InstanceId::new("absburst").expect("id"),
+        scheme,
+        ViewportGeometry::new(1600, 900),
+    );
+    cfg.gamepad.enabled = false;
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    struct SharedRec(Arc<Mutex<Vec<GuestInputEvent>>>);
+    impl InputSink for SharedRec {
+        fn send(&mut self, event: GuestInputEvent) -> Result<(), qp_input::InputError> {
+            self.0.lock().push(event);
+            Ok(())
+        }
+    }
+
+    let rt = InputRuntime::spawn(cfg, SharedRec(Arc::clone(&recorded))).expect("spawn");
+    let h = rt.handle();
+    h.send(HostInputEvent::FocusChanged(true)).expect("focus");
+    h.send(HostInputEvent::MouseButton {
+        button: HostMouseButton::Left,
+        down: true,
+        x: 100.0,
+        y: 100.0,
+    })
+    .expect("press");
+    h.flush().expect("flush press");
+
+    // Enqueue 40 absolute drag moves rapidly and release at the final coordinate.
+    for i in 1..=40 {
+        h.send(HostInputEvent::MouseMoveAbs {
+            x: 100.0 + (i as f64) * 10.0,
+            y: 120.0,
+        })
+        .expect("move abs");
+    }
+    h.send(HostInputEvent::MouseButton {
+        button: HostMouseButton::Left,
+        down: false,
+        x: 500.0,
+        y: 120.0,
+    })
+    .expect("release");
+    h.flush().expect("flush");
+    rt.shutdown();
+
+    let evs = recorded.lock();
+    let update_count = evs
+        .iter()
+        .filter(|e| matches!(e, GuestInputEvent::Touch { kind: TouchKind::Update, .. }))
+        .count();
+    assert!(
+        update_count <= 4,
+        "burst of 40 MouseMoveAbs should coalesce/pace cleanly, got {update_count} updates"
+    );
+    assert!(matches!(
+        evs.last(),
+        Some(GuestInputEvent::Touch {
+            kind: TouchKind::End,
+            x_px,
+            y_px,
+            ..
+        }) if (*x_px - 500.0).abs() < 1.0 && (*y_px - 120.0).abs() < 1.0
+    ));
+}

@@ -105,11 +105,19 @@ impl EditorModel {
             .schemes
             .iter()
             .find(|s| s.id == *id)
-            .unwrap_or(&self.scheme_file.schemes[0])
+            .or_else(|| self.scheme_file.schemes.first())
+            .expect("editor scheme file must contain at least one scheme")
     }
 
     fn active_scheme_mut(&mut self) -> &mut ControlScheme {
         let id = self.scheme_file.active_scheme_id.clone();
+        if self.scheme_file.schemes.is_empty() {
+            self.scheme_file.schemes = qp_core::keymap::empty_passthrough_scheme_file(
+                &self.scheme_file.package_id,
+            )
+            .schemes;
+            self.scheme_file.active_scheme_id = self.scheme_file.schemes[0].id.clone();
+        }
         if let Some(pos) = self.scheme_file.schemes.iter().position(|s| s.id == id) {
             &mut self.scheme_file.schemes[pos]
         } else {
@@ -150,6 +158,8 @@ pub struct ControlsEditor {
     key_capture_btn: Button,
     opacity_scale: gtk4::Scale,
     opacity_readout: Label,
+    syncing_opacity: Rc<Cell<bool>>,
+    deferred_persist_source: Rc<RefCell<Option<glib::SourceId>>>,
     status_label: Label,
     dirty_dot: GtkBox,
     dup_keys: Rc<RefCell<HashSet<String>>>,
@@ -479,6 +489,8 @@ impl ControlsEditor {
             key_capture_btn,
             opacity_scale,
             opacity_readout,
+            syncing_opacity: Rc::new(Cell::new(false)),
+            deferred_persist_source: Rc::new(RefCell::new(None)),
             status_label,
             dirty_dot,
             dup_keys,
@@ -505,6 +517,38 @@ impl ControlsEditor {
         editor
     }
 
+    pub fn sync_opacity(&self, opacity: f32) {
+        self.opacity_readout
+            .set_text(&format!("{:.0}%", opacity * 100.0));
+        if (self.opacity_scale.value() - opacity as f64).abs() > 1e-4 {
+            self.syncing_opacity.set(true);
+            self.opacity_scale.set_value(opacity as f64);
+            self.syncing_opacity.set(false);
+        }
+    }
+
+    pub fn sync_external_scheme(&self, file: &ControlSchemeFile) {
+        if !self.panel.is_visible() {
+            return;
+        }
+        let updated = {
+            let mut m = self.model.borrow_mut();
+            if !m.is_dirty() && m.scheme_file.package_id != file.package_id {
+                m.scheme_file = file.clone();
+                m.mark_saved();
+                m.selected_idx = None;
+                m.dragging = None;
+                m.capture_slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.refresh_ui();
+        }
+    }
+
     pub fn open(&self) {
         let (file, opacity) = {
             let mut st = self.state.lock();
@@ -523,8 +567,7 @@ impl ControlsEditor {
             m.capture_slot = None;
             m.just_captured_mouse_btn = None;
         }
-        self.opacity_scale.set_value(opacity as f64);
-        self.opacity_readout.set_text(&format!("{:.0}%", opacity * 100.0));
+        self.sync_opacity(opacity);
         self.palette_stack.set_visible_child_name("palette");
         self.status_label.set_visible(false);
         self.canvas.set_visible(true);
@@ -533,6 +576,9 @@ impl ControlsEditor {
     }
 
     pub fn close_force(&self) {
+        if let Some(prev) = self.deferred_persist_source.borrow_mut().take() {
+            prev.remove();
+        }
         {
             let mut m = self.model.borrow_mut();
             m.capture_slot = None;
@@ -545,7 +591,10 @@ impl ControlsEditor {
         self.scheme_popover.popdown();
         self.canvas.set_visible(false);
         self.panel.set_visible(false);
-        self.state.lock().set_controls_editor_open(false);
+        let mut st = self.state.lock();
+        st.flush_deferred_persist();
+        st.set_controls_editor_open(false);
+        drop(st);
         (self.on_close)();
     }
 
@@ -1276,7 +1325,9 @@ impl ControlsEditor {
                         if m.scheme_file.schemes.len() > 1 {
                             m.scheme_file.schemes.retain(|s| s.id != sid);
                             if m.scheme_file.active_scheme_id == sid {
-                                m.scheme_file.active_scheme_id = m.scheme_file.schemes[0].id.clone();
+                                if let Some(first) = m.scheme_file.schemes.first() {
+                                    m.scheme_file.active_scheme_id = first.id.clone();
+                                }
                             }
                             m.selected_idx = None;
                         }
@@ -1352,7 +1403,16 @@ impl ControlsEditor {
                 Locale::EnUs => *en,
             })
             .collect();
+        let (package_id, active_id) = {
+            let m = self.model.borrow();
+            (
+                m.scheme_file.package_id.clone(),
+                m.scheme_file.active_scheme_id.clone(),
+            )
+        };
         let preset_dd = DropDown::new(Some(StringList::new(&names)), gtk4::Expression::NONE);
+        let default_idx = qp_core::keymap::default_preset_catalog_index(&package_id, &active_id);
+        preset_dd.set_selected(default_idx as u32);
         preset_dd.set_hexpand(true);
         let preset_load_btn = Button::with_label(tr(locale, "editor.apply_preset"));
         preset_load_btn.add_css_class("qp-btn-secondary");
@@ -2923,9 +2983,26 @@ impl ControlsEditor {
         {
             let ed = self.clone();
             self.opacity_scale.connect_value_changed(move |sc| {
-                let val = sc.value() as f32;
+                if ed.syncing_opacity.get() {
+                    return;
+                }
+                let val = crate::state::quantize_opacity(sc.value() as f32);
                 ed.opacity_readout.set_text(&format!("{:.0}%", val * 100.0));
-                ed.state.lock().set_overlay_opacity(val);
+                if ed.state.lock().set_overlay_opacity_live(val) {
+                    if let Some(prev) = ed.deferred_persist_source.borrow_mut().take() {
+                        prev.remove();
+                    }
+                    let ed_flush = ed.clone();
+                    let src_slot = Rc::clone(&ed.deferred_persist_source);
+                    let id = glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(300),
+                        move || {
+                            src_slot.borrow_mut().take();
+                            ed_flush.state.lock().flush_deferred_persist();
+                        },
+                    );
+                    *ed.deferred_persist_source.borrow_mut() = Some(id);
+                }
             });
         }
         {
@@ -3220,7 +3297,9 @@ impl ControlsGuideDrawer {
         }
         let locale = self.state.lock().locale();
         let sf = self.draft_scheme.borrow().clone();
-        let scheme = sf.active_scheme().unwrap_or(&sf.schemes[0]);
+        let Some(scheme) = sf.active_scheme().or_else(|| sf.schemes.first()) else {
+            return;
+        };
         let editing = self.edit_mode.get();
         let pad_only = self.gamepad_filter.get();
 

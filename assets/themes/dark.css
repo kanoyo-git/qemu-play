@@ -457,6 +457,7 @@ button.qp-settings-tab.qp-settings-tab-active:focus {
 
 /* Buttons & Inputs */
 .qp-btn-primary {
+    background-image: none;
     min-height: 32px;
     padding: 0 16px;
     border-radius: 8px;
@@ -490,6 +491,7 @@ button.qp-settings-tab.qp-settings-tab-active:focus {
 }
 
 .qp-btn-danger {
+    background-image: none;
     min-height: 32px;
     padding: 0 16px;
     border-radius: 8px;

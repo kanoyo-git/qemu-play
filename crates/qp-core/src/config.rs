@@ -9,9 +9,10 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::models::{
-    AbiMode, AstcMode, CpuPreset, EcoModeState, ExitBehavior, InstanceId, ManagerPreferences,
-    NativeBridgeMode, NativeGamepadMode, NotificationMute, OrientationMode, QualityTier, RamPreset,
-    RendererMode, ResolutionTier, ScreenshotFormat, ThemeKind, WindowGeometry,
+    AbiMode, AndroidVersion, AstcMode, AudioProfile, CpuPreset, EcoModeState, ExitBehavior, InstanceId,
+    ManagerPreferences, NativeBridgeMode, NativeGamepadMode, NotificationMute, OrientationMode,
+    QualityTier, RamPreset, RendererMode, ResolutionTier, ScreenshotFormat, ThemeKind,
+    WindowGeometry,
 };
 
 pub const MIN_RAM_MB: u32 = 600;
@@ -19,7 +20,8 @@ pub const MIN_RESOLUTION: u32 = 480;
 pub const MAX_STANDARD_RESOLUTION: u32 = 3840;
 pub const MIN_FPS: u32 = 1;
 pub const MAX_STANDARD_FPS: u32 = 60;
-pub const MAX_HIGH_FPS: u32 = 1000;
+pub const MAX_HIGH_FPS: u32 = 240;
+pub const MAX_ULTRA_HIGH_FPS: u32 = 1000;
 pub const MIN_PORT: u16 = 1024;
 pub const MIN_DPI: u32 = 120;
 pub const MAX_DPI: u32 = 640;
@@ -28,6 +30,8 @@ pub const DEFAULT_HOSTMEM_GB: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("Android 17 does not support 32-bit ARM applications")]
+    UnsupportedArm32,
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -65,6 +69,8 @@ pub enum ConfigError {
     InvalidFps { value: u32, min: u32, max: u32 },
     #[error("DPI {value} out of allowed range {MIN_DPI}..={MAX_DPI}")]
     InvalidDpi { value: u32 },
+    #[error("hostmem {value} GB out of allowed range 1..=16 GB")]
+    InvalidHostmem { value: u32 },
     #[error("port {value} out of allowed range {min}..=65535")]
     InvalidPort { value: u16, min: u16 },
     #[error("UI scale {value} out of allowed range 0.75..=2.0")]
@@ -254,7 +260,7 @@ impl Default for GlobalSettings {
             trim_memory_enabled: false,
             trim_threshold_mb: 700,
             trim_interval_ms: 60_000,
-            prefer_dedicated_gpu: false,
+            prefer_dedicated_gpu: true,
             cursor_custom_enabled: true,
             gamepad_detection_enabled: true,
             gamepad_vibration_enabled: false,
@@ -319,7 +325,7 @@ impl Default for GraphicsSettings {
     fn default() -> Self {
         Self {
             renderer_api: RendererMode::VirGl,
-            prefer_dedicated_gpu: false,
+            prefer_dedicated_gpu: true,
             astc_mode: AstcMode::SoftwareCache,
             astc_hw_supported: false,
             max_hostmem_gb: DEFAULT_HOSTMEM_GB,
@@ -334,6 +340,7 @@ pub struct AudioSettings {
     pub volume: u8,
     pub output_device: String,
     pub input_device: String,
+    pub profile: AudioProfile,
 }
 
 impl Default for AudioSettings {
@@ -343,6 +350,7 @@ impl Default for AudioSettings {
             volume: 80,
             output_device: "default".to_string(),
             input_device: "disabled".to_string(),
+            profile: AudioProfile::Standard,
         }
     }
 }
@@ -446,8 +454,10 @@ pub struct InstanceSettings {
     pub ram_mb: u32,
     pub fps_cap: u32,
     pub high_fps_enabled: bool,
+    pub ultra_high_fps_enabled: bool,
     pub show_fps_overlay: bool,
     pub vsync_enabled: bool,
+    pub hide_hypervisor: bool,
     pub abi_mode: AbiMode,
     pub native_bridge: NativeBridgeMode,
     #[serde(default = "default_per_app_native_bridge")]
@@ -487,8 +497,10 @@ impl Default for InstanceSettings {
             ram_mb: 4096,
             fps_cap: 240,
             high_fps_enabled: true,
+            ultra_high_fps_enabled: false,
             show_fps_overlay: true,
             vsync_enabled: false,
+            hide_hypervisor: false,
             abi_mode: AbiMode::Auto64,
             native_bridge: NativeBridgeMode::default(),
             per_app_native_bridge: default_per_app_native_bridge(),
@@ -517,6 +529,31 @@ impl Default for InstanceSettings {
 }
 
 impl InstanceSettings {
+    pub fn android_version(&self) -> AndroidVersion {
+        AndroidVersion::from_api_level(self.android_api_level)
+    }
+
+    /// Apply OS defaults only at creation time. Never reset per-game choices on load.
+    pub fn for_android_version(mut self, version: AndroidVersion, hardware_gpu: bool) -> Self {
+        self.android_api_level = version.api_level();
+        self.abi_mode = AbiMode::Auto64;
+        self.graphics.renderer_api = if hardware_gpu {
+            version.default_renderer()
+        } else {
+            RendererMode::Software
+        };
+        self.apply_device_profile_preset(
+            &DeviceProfileCatalog::presets_for(self.android_api_level)[0],
+        );
+        self.native_bridge = NativeBridgeMode::Teto;
+        self.per_app_native_bridge = default_per_app_native_bridge();
+        self
+    }
+
+    pub fn resolved_preset(&self) -> &'static DeviceProfilePreset {
+        DeviceProfileCatalog::resolve_for(self.android_api_level, &self.device_profile.preset_id)
+    }
+
     /// Selects gamer-ready CPU/RAM defaults tuned to the host hardware without starving the host.
     pub fn recommended_for_host(host_cpus: u32, host_ram_mb: u64) -> Self {
         Self::recommended_for_topology(host_cpus, host_cpus, host_ram_mb)
@@ -561,7 +598,7 @@ impl InstanceSettings {
         s
     }
 
-    /// Applies an Android 13 device profile preset's guest identity without changing host VM CPU, RAM, FPS, or display allocation.
+    /// Applies a device profile preset's guest identity without changing host VM CPU, RAM, FPS, or display allocation.
     pub fn apply_device_profile_preset(&mut self, preset: &DeviceProfilePreset) {
         self.device_profile.mode = DeviceProfileMode::Preset;
         self.device_profile.preset_id = preset.id.to_string();
@@ -632,12 +669,14 @@ fn default_per_app_native_bridge() -> BTreeMap<String, NativeBridgeMode> {
 /// Returns `true` when changing from `old` to `new` requires restarting the guest VM.
 /// Live-apply properties (ASTC, audio, overlay, fullscreen stretch, ADB toggle, etc.) return `false`.
 pub fn diff_restart_required(old: &InstanceSettings, new: &InstanceSettings) -> bool {
-    old.cpu_preset != new.cpu_preset
+    old.android_api_level != new.android_api_level
+        || old.cpu_preset != new.cpu_preset
         || old.vcpu_count != new.vcpu_count
         || old.ram_preset != new.ram_preset
         || old.ram_mb != new.ram_mb
         || old.fps_cap != new.fps_cap
         || old.high_fps_enabled != new.high_fps_enabled
+        || old.ultra_high_fps_enabled != new.ultra_high_fps_enabled
         || old.display.orientation != new.display.orientation
         || old.display.width != new.display.width
         || old.display.height != new.display.height
@@ -650,6 +689,9 @@ pub fn diff_restart_required(old: &InstanceSettings, new: &InstanceSettings) -> 
         || old.per_app_native_bridge != new.per_app_native_bridge
         || old.device_profile != new.device_profile
         || old.adb.host_port != new.adb.host_port
+        || old.adb.enabled != new.adb.enabled
+        || old.vsync_enabled != new.vsync_enabled
+        || old.hide_hypervisor != new.hide_hypervisor
         || old.guest_rpc_host_port != new.guest_rpc_host_port
         || old.shared_folders_enabled != new.shared_folders_enabled
 }
@@ -705,7 +747,7 @@ impl HostLimits {
         if self.is_fallback_mode {
             1
         } else {
-            self.logical_cores.clamp(1, 8)
+            self.logical_cores.clamp(1, 16)
         }
     }
 
@@ -748,33 +790,37 @@ pub fn recommended_ram_mb(limits: &HostLimits, is_primary: bool) -> u32 {
         return 3072.min(limits.max_ram_mb());
     }
     let rec = if is_primary {
-        if limits.total_ram_mb < 3072 {
-            600
-        } else if limits.total_ram_mb < 4096 {
-            900
-        } else if limits.total_ram_mb < 5120 {
-            1200
-        } else if limits.total_ram_mb < 8192 {
-            1500
+        if limits.total_ram_mb >= 24_576 {
+            8192
+        } else if limits.total_ram_mb >= 16_384 {
+            6144
+        } else if limits.total_ram_mb >= 8_192 {
+            4096
         } else {
-            1800
+            2048
         }
     } else if limits.is_32bit_guest {
-        600
-    } else if limits.total_ram_mb < 4096 {
-        800
+        1024
+    } else if limits.total_ram_mb >= 16_384 {
+        4096
     } else {
-        1100
+        2048
     };
     rec.min(limits.max_ram_mb())
 }
 
-pub fn clamp_fps(fps: u32, high_fps_enabled: bool) -> u32 {
-    let max = if high_fps_enabled {
-        MAX_HIGH_FPS
-    } else {
+pub fn max_fps_for_mode(high_fps_enabled: bool, ultra_high_fps_enabled: bool) -> u32 {
+    if !high_fps_enabled {
         MAX_STANDARD_FPS
-    };
+    } else if ultra_high_fps_enabled {
+        MAX_ULTRA_HIGH_FPS
+    } else {
+        MAX_HIGH_FPS
+    }
+}
+
+pub fn clamp_fps(fps: u32, high_fps_enabled: bool, ultra_high_fps_enabled: bool) -> u32 {
+    let max = max_fps_for_mode(high_fps_enabled, ultra_high_fps_enabled);
     fps.clamp(MIN_FPS, max)
 }
 
@@ -824,12 +870,12 @@ pub fn validate_resolution(
     Ok(())
 }
 
-pub fn validate_fps(fps: u32, high_fps_enabled: bool) -> Result<(), ConfigError> {
-    let max = if high_fps_enabled {
-        MAX_HIGH_FPS
-    } else {
-        MAX_STANDARD_FPS
-    };
+pub fn validate_fps(
+    fps: u32,
+    high_fps_enabled: bool,
+    ultra_high_fps_enabled: bool,
+) -> Result<(), ConfigError> {
+    let max = max_fps_for_mode(high_fps_enabled, ultra_high_fps_enabled);
     if fps < MIN_FPS || fps > max {
         return Err(ConfigError::InvalidFps {
             value: fps,
@@ -874,7 +920,11 @@ pub fn validate_instance_settings(
     if let Err(e) = validate_dpi(settings.display.dpi) {
         errors.push(e);
     }
-    if let Err(e) = validate_fps(settings.fps_cap, settings.high_fps_enabled) {
+    if let Err(e) = validate_fps(
+        settings.fps_cap,
+        settings.high_fps_enabled,
+        settings.ultra_high_fps_enabled,
+    ) {
         errors.push(e);
     }
     if let Err(e) = validate_port(settings.adb.host_port) {
@@ -882,6 +932,16 @@ pub fn validate_instance_settings(
     }
     if let Err(e) = validate_port(settings.guest_rpc_host_port) {
         errors.push(e);
+    }
+    if !(1..=16).contains(&settings.graphics.max_hostmem_gb) {
+        errors.push(ConfigError::InvalidHostmem {
+            value: settings.graphics.max_hostmem_gb,
+        });
+    }
+    if !settings.android_version().supports_arm32()
+        && matches!(settings.abi_mode, AbiMode::Arm | AbiMode::Auto)
+    {
+        errors.push(ConfigError::UnsupportedArm32);
     }
     if settings.device_profile.mode == DeviceProfileMode::Preset
         && DeviceProfileCatalog::find_preset(&settings.device_profile.preset_id).is_none()
@@ -905,7 +965,7 @@ pub fn validate_global_settings(settings: &GlobalSettings) -> Result<(), Vec<Con
             value: settings.ui_scale,
         });
     }
-    if let Err(e) = validate_fps(settings.manager.common_fps_cap, false) {
+    if let Err(e) = validate_fps(settings.manager.common_fps_cap, false, false) {
         errors.push(e);
     }
     if settings.manager.instances_per_row < 1 {
@@ -1342,7 +1402,7 @@ impl ShortcutConfig {
 
 // Android 13 Device Profile Catalog (from device_profiles.json v2.3)
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceProfilePreset {
     pub id: &'static str,
     pub label_i18n_key: &'static str,
@@ -1401,7 +1461,7 @@ pub const DEFAULT_COUNTRY_CODE: &str = "US";
 pub struct DeviceProfileCatalog;
 
 impl DeviceProfileCatalog {
-    pub const PRESETS: [DeviceProfilePreset; 3] = [
+    const A13: [DeviceProfilePreset; 3] = [
         DeviceProfilePreset {
             id: "rog_phone_5_a13",
             label_i18n_key: "device.preset.rog_phone_5_a13",
@@ -1530,6 +1590,73 @@ impl DeviceProfileCatalog {
         },
     ];
 
+    pub const PRESETS: [DeviceProfilePreset; 6] = [
+        Self::A13[0],
+        Self::A13[1],
+        Self::A13[2],
+        DeviceProfilePreset {
+            id: "rog_phone_5_a17",
+            label_i18n_key: "device.preset.rog_phone_5_a17",
+            display_name: "ASUS ROG Phone 5 (Android 17)",
+            android_version: "17",
+            sdk: "37",
+            build_id: "CP2A.260605.016",
+            display_id: "CP2A.260605.016.37.0210.0210.242-0",
+            incremental: "37.0210.0210.242-0",
+            security_patch: "2026-11-01",
+            bios_date: "11/01/2026",
+            fingerprint: "asus/WW_I005D/ASUS_I005_1:17/CP2A.260605.016/37.0210.0210.242-0:user/release-keys",
+            description: "WW_I005D-user 17 CP2A.260605.016 37.0210.0210.242-0 release-keys",
+            ..Self::A13[0]
+        },
+        DeviceProfilePreset {
+            id: "galaxy_s23_ultra_a17",
+            label_i18n_key: "device.preset.galaxy_s23_ultra_a17",
+            display_name: "Samsung Galaxy S23 Ultra (Android 17)",
+            android_version: "17",
+            sdk: "37",
+            build_id: "CP2A.260605.016",
+            display_id: "CP2A.260605.016.S918BXXU9EZK1",
+            incremental: "S918BXXU9EZK1",
+            security_patch: "2026-11-01",
+            bios_date: "11/01/2026",
+            fingerprint: "samsung/dm3qxxx/dm3q:17/CP2A.260605.016/S918BXXU9EZK1:user/release-keys",
+            description: "dm3qxxx-user 17 CP2A.260605.016 S918BXXU9EZK1 release-keys",
+            ..Self::A13[1]
+        },
+        DeviceProfilePreset {
+            id: "oneplus_9_pro_a17",
+            label_i18n_key: "device.preset.oneplus_9_pro_a17",
+            display_name: "OnePlus 9 Pro (Android 17)",
+            android_version: "17",
+            sdk: "37",
+            build_id: "CP2A.260605.016",
+            display_id: "CP2A.260605.016.LE2123_17.0.0.592",
+            incremental: "LE2123_17.0.0.592",
+            security_patch: "2026-11-01",
+            bios_date: "11/01/2026",
+            fingerprint: "OnePlus/OnePlus9Pro/OnePlus9Pro:17/CP2A.260605.016/LE2123_17.0.0.592:user/release-keys",
+            description: "OnePlus9Pro-user 17 CP2A.260605.016 LE2123_17.0.0.592 release-keys",
+            ..Self::A13[2]
+        },
+    ];
+
+    pub fn presets_for(api: u32) -> &'static [DeviceProfilePreset] {
+        match AndroidVersion::from_api_level(api) {
+            AndroidVersion::Android13 => &Self::A13,
+            AndroidVersion::Android17 => &Self::PRESETS[Self::A13.len()..],
+        }
+    }
+
+    pub fn resolve_for(api: u32, id: &str) -> &'static DeviceProfilePreset {
+        let model = Self::resolve_preset(id).model;
+        let presets = Self::presets_for(api);
+        presets
+            .iter()
+            .find(|p| p.model == model)
+            .unwrap_or(&presets[0])
+    }
+
     pub const CARRIERS: [CarrierPreset; 4] = [
         CarrierPreset {
             code: "310260",
@@ -1557,7 +1684,7 @@ impl DeviceProfileCatalog {
         },
     ];
 
-    /// Maps a preset ID (including legacy IDs from older configs) to an Android 13 preset.
+    /// Maps a preset ID (including legacy IDs from older configs) to a preset.
     pub fn find_preset(id: &str) -> Option<&'static DeviceProfilePreset> {
         if let Some(exact) = Self::PRESETS.iter().find(|p| p.id == id) {
             return Some(exact);
@@ -1573,7 +1700,7 @@ impl DeviceProfileCatalog {
         }
     }
 
-    /// Always returns a valid Android 13 preset, falling back to `rog_phone_5_a13`.
+    /// Always returns a valid preset, falling back to `rog_phone_5_a13`.
     pub fn resolve_preset(id: &str) -> &'static DeviceProfilePreset {
         Self::find_preset(id).unwrap_or(&Self::PRESETS[0])
     }
@@ -1591,6 +1718,38 @@ impl DeviceProfileCatalog {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn versioned_profiles_and_legacy_configs() {
+        let old: InstanceSettings = toml::from_str("").unwrap();
+        assert_eq!(old.android_api_level, 33);
+        let mut new = old
+            .clone()
+            .for_android_version(AndroidVersion::Android17, true);
+        assert!(diff_restart_required(
+            &old,
+            &InstanceSettings {
+                android_api_level: 37,
+                ..old.clone()
+            }
+        ));
+        assert_eq!(new.graphics.renderer_api, RendererMode::MesaVenus);
+        assert_eq!(new.device_profile.preset_id, "rog_phone_5_a17");
+        assert_eq!(
+            new.per_app_native_bridge["com.axlebolt.standoff2"],
+            NativeBridgeMode::NdkTranslation
+        );
+        for p in DeviceProfileCatalog::presets_for(33) {
+            let upgraded = DeviceProfileCatalog::resolve_for(37, p.id);
+            assert_eq!(p.model, upgraded.model);
+            assert!(upgraded.fingerprint.contains(":17/CP2A.260605.016/"));
+            assert_eq!(DeviceProfileCatalog::resolve_for(33, upgraded.id), p);
+        }
+        let limits = HostLimits::default();
+        assert!(validate_instance_settings(&new, &limits).is_ok());
+        new.abi_mode = AbiMode::Arm;
+        assert!(validate_instance_settings(&new, &limits).is_err());
+    }
 
     #[test]
     fn atomic_toml_and_json_roundtrip() {
@@ -1650,13 +1809,20 @@ mod tests {
         assert!(validate_dpi(525).is_ok());
         assert!(validate_dpi(119).is_err());
         assert!(validate_dpi(641).is_err());
-        assert!(validate_fps(60, false).is_ok());
-        assert!(validate_fps(120, false).is_err());
-        assert!(validate_fps(240, true).is_ok());
-        assert!(validate_fps(1000, true).is_ok());
-        assert!(validate_fps(1001, true).is_err());
-        assert_eq!(clamp_fps(1000, true), 1000);
-        assert_eq!(clamp_fps(1200, true), 1000);
+        assert!(validate_fps(60, false, false).is_ok());
+        assert!(validate_fps(61, false, false).is_err());
+        assert!(validate_fps(120, false, true).is_err());
+        assert!(validate_fps(240, true, false).is_ok());
+        assert!(validate_fps(241, true, false).is_err());
+        assert!(validate_fps(1000, true, true).is_ok());
+        assert!(validate_fps(1001, true, true).is_err());
+        assert_eq!(max_fps_for_mode(false, false), 60);
+        assert_eq!(max_fps_for_mode(false, true), 60);
+        assert_eq!(max_fps_for_mode(true, false), 240);
+        assert_eq!(max_fps_for_mode(true, true), 1000);
+        assert_eq!(clamp_fps(1000, true, false), 240);
+        assert_eq!(clamp_fps(1000, true, true), 1000);
+        assert_eq!(clamp_fps(1200, true, true), 1000);
         assert!(validate_port(5555).is_ok());
         assert!(validate_port(80).is_err());
 
@@ -1676,14 +1842,25 @@ mod tests {
         let base = InstanceSettings::default();
         let mut live = base.clone();
         live.show_fps_overlay = true;
-        live.vsync_enabled = true;
         live.graphics.astc_mode = AstcMode::Hardware;
         live.audio.volume = 42;
         live.audio.muted = true;
-        live.adb.enabled = true;
+        live.audio.profile = AudioProfile::Footsteps;
         live.display.stretch_fullscreen = true;
         live.first_boot_completed = true;
         assert!(!diff_restart_required(&base, &live));
+
+        let mut restart_vsync = base.clone();
+        restart_vsync.vsync_enabled = true;
+        assert!(diff_restart_required(&base, &restart_vsync));
+
+        let mut restart_adb = base.clone();
+        restart_adb.adb.enabled = true;
+        assert!(diff_restart_required(&base, &restart_adb));
+
+        let mut restart_hide_hv = base.clone();
+        restart_hide_hv.hide_hypervisor = true;
+        assert!(diff_restart_required(&base, &restart_hide_hv));
 
         let mut restart_fps = base.clone();
         restart_fps.fps_cap = 1000;
@@ -1693,10 +1870,22 @@ mod tests {
         restart_high_fps.high_fps_enabled = false;
         assert!(diff_restart_required(&base, &restart_high_fps));
 
+        let mut restart_ultra_fps = base.clone();
+        restart_ultra_fps.ultra_high_fps_enabled = true;
+        assert!(diff_restart_required(&base, &restart_ultra_fps));
+
         let legacy_toml = "instance_id = \"default\"\n[display]\nwidth = 1440\nheight = 1080\n";
         let legacy: InstanceSettings = toml::from_str(legacy_toml).expect("parse legacy toml");
         assert!(!legacy.display.stretch_fullscreen);
         assert!(!legacy.first_boot_completed);
+        assert!(!legacy.ultra_high_fps_enabled);
+        assert_eq!(legacy.audio.profile, AudioProfile::Standard);
+
+        let mut with_profile = base.clone();
+        with_profile.audio.profile = AudioProfile::Night;
+        let ser = toml::to_string(&with_profile).expect("serialize audio profile");
+        let parsed: InstanceSettings = toml::from_str(&ser).expect("deserialize audio profile");
+        assert_eq!(parsed.audio.profile, AudioProfile::Night);
 
         let mut restart_profile = base.clone();
         restart_profile.device_profile.preset_id = "galaxy_s23_ultra_a13".to_string();
@@ -1775,7 +1964,7 @@ mod tests {
 
     #[test]
     fn device_profile_catalog_contains_android13_presets_and_legacy_aliases() {
-        assert_eq!(DeviceProfileCatalog::PRESETS.len(), 3);
+        assert_eq!(DeviceProfileCatalog::presets_for(33).len(), 3);
         assert!(DeviceProfileCatalog::find_preset("rog_phone_5_a13").is_some());
         assert!(DeviceProfileCatalog::find_preset("galaxy_s23_ultra_a13").is_some());
         assert!(DeviceProfileCatalog::find_preset("oneplus_9_pro_a13").is_some());

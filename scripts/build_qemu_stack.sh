@@ -18,6 +18,30 @@ QEMU_TARBALL_URL="https://download.qemu.org/qemu-${QEMU_VER}.tar.xz"
 QEMU_PATCH="${PATCH_DIR}/qemu-${QEMU_VER}-qemuplay.patch"
 QEMU_SRC="${QEMU_SRC:-${BUILD_ROOT}/qemu-${QEMU_VER}}"
 
+if ! command -v meson >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+    UV_BIN="$(command -v uv || true)"
+    if [ -z "${UV_BIN}" ] && [ -x "${HOME}/.local/bin/uv" ]; then
+        UV_BIN="${HOME}/.local/bin/uv"
+    fi
+    if [ -n "${UV_BIN}" ]; then
+        VENV_DIR="${BUILD_ROOT}/venv"
+        if [ ! -x "${VENV_DIR}/bin/meson" ] || [ ! -x "${VENV_DIR}/bin/ninja" ] || ! "${VENV_DIR}/bin/python" -c "import yaml" >/dev/null 2>&1; then
+            echo "[qp-qemu-stack] Bootstrapping meson, ninja, and pyyaml in ${VENV_DIR}..."
+            mkdir -p "${BUILD_ROOT}"
+            "${UV_BIN}" venv "${VENV_DIR}" --allow-existing
+            if ! "${UV_BIN}" pip install --offline --python "${VENV_DIR}/bin/python" meson ninja pyyaml; then
+                "${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" meson ninja pyyaml
+            fi
+        fi
+        export PATH="${VENV_DIR}/bin:${PATH}"
+    fi
+fi
+
+# Some cached Arch builds already have glib2-devel unpacked locally.
+if ! command -v gdbus-codegen >/dev/null && [ -x "${BUILD_ROOT}/glib2-devel/usr/bin/gdbus-codegen" ]; then
+    export PATH="${BUILD_ROOT}/glib2-devel/usr/bin:${PATH}"
+fi
+
 for tool in cc meson ninja pkg-config gdbus-codegen strip git curl tar; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "[qp-qemu-stack] Missing required tool: ${tool}" >&2
@@ -72,6 +96,37 @@ apply_patch_idempotent() {
         return 0
     fi
 
+    # The previous QemuPlay patch differs by two hunks in this file. Stage
+    # the upgrade away from the build tree and accept only the exact old and
+    # new Git blobs. Check the rest of the patch before changing any source.
+    local renderer="src/vrend/vrend_renderer.c"
+    if [ "$patch_file" = "$VIRGL_PATCH" ] &&
+       [ "$(git hash-object "$src_dir/$renderer")" = 62e13250150d7d857e8dc401e935ee3a51896cf2 ] &&
+       (cd "$src_dir" && git apply --reverse --check --exclude="$renderer" "$patch_file"); then
+        (
+            local stage
+            stage="$(mktemp -d "$src_dir/.qp-virgl-XXXXXX")"
+            trap 'rm -r -- "$stage"' EXIT
+            mkdir -p "$stage/src/vrend"
+            cp "$src_dir/$renderer" "$stage/$renderer"
+            # A cached source may itself be a checkout. Keep Git from resolving
+            # patch paths against that parent and silently skipping the file.
+            git init -q "$stage"
+            # Already-applied hunks create rejects in the private copy only.
+            local result=0
+            git -C "$stage" apply --reject --include="$renderer" "$patch_file" 2>"$stage/apply.log" || result=$?
+            if [ "$result" -gt 1 ] || [ "$(git hash-object "$stage/$renderer")" != 2203c211918688e9da516a0fcfde834dd5ac24ae ]; then
+                cat "$stage/apply.log" >&2
+                exit 1
+            fi
+            git -C "$stage" apply --reverse --check --include="$renderer" "$patch_file"
+            mv "$stage/$renderer" "$src_dir/$renderer"
+        )
+        git -C "$src_dir" apply --reverse --check "$patch_file"
+        echo "[qp-qemu-stack] Updated cached virglrenderer with DMA-BUF texture export"
+        return 0
+    fi
+
     echo "[qp-qemu-stack] Patch does not apply cleanly (neither forward nor reverse): ${label}" >&2
     exit 1
 }
@@ -84,7 +139,9 @@ fetch_and_extract "${QEMU_TARBALL_URL}" "qemu-${QEMU_VER}.tar.xz" "${QEMU_SRC}"
 apply_patch_idempotent "${VIRGL_SRC}" "${VIRGL_PATCH}" "virglrenderer-${VIRGL_VER}-qemuplay.patch"
 apply_patch_idempotent "${QEMU_SRC}" "${QEMU_PATCH}" "qemu-${QEMU_VER}-qemuplay.patch"
 
-echo "[qp-qemu-stack] Building virglrenderer ${VIRGL_VER}..."
+QEMUPLAY_MARCH="${QEMUPLAY_MARCH:-native}"
+
+echo "[qp-qemu-stack] Building virglrenderer ${VIRGL_VER} (march=${QEMUPLAY_MARCH}, worker=thread)..."
 rm -rf "${VIRGL_SRC}/build"
 meson setup "${VIRGL_SRC}/build" "${VIRGL_SRC}" \
     -Dbuildtype=release \
@@ -93,15 +150,26 @@ meson setup "${VIRGL_SRC}/build" "${VIRGL_SRC}" \
     -Db_ndebug=true \
     -Db_lto=true \
     -Dcheck-gl-errors=false \
-    -Dc_args="-O3 -march=x86-64-v3" \
+    -Drender-server-worker=thread \
+    -Dc_args="-O3 -march=${QEMUPLAY_MARCH}" \
     -Dplatforms=egl \
     -Dvenus=true \
     -Dtests=false
 ninja -C "${VIRGL_SRC}/build" -j"$(nproc)"
 ninja -C "${VIRGL_SRC}/build" install
-strip --strip-unneeded "${PREFIX}/lib/libvirglrenderer.so.1.11.0"
+for so_file in "${PREFIX}"/lib/libvirglrenderer.so.*.*.*; do
+    [ -f "${so_file}" ] && strip --strip-unneeded "${so_file}"
+done
+if [ -f "${PREFIX}/libexec/virgl_render_server" ]; then
+    strip --strip-unneeded "${PREFIX}/libexec/virgl_render_server"
+fi
 
-echo "[qp-qemu-stack] Building QEMU ${QEMU_VER}..."
+RUTABAGA_FLAGS=()
+if pkg-config --exists rutabaga_gfx_ffi; then
+    RUTABAGA_FLAGS+=(--enable-rutabaga-gfx)
+fi
+
+echo "[qp-qemu-stack] Building QEMU ${QEMU_VER} (march=${QEMUPLAY_MARCH})..."
 rm -rf "${QEMU_SRC}/build"
 mkdir -p "${QEMU_SRC}/build"
 (
@@ -111,12 +179,14 @@ mkdir -p "${QEMU_SRC}/build"
         --prefix="${PREFIX}" \
         --target-list=x86_64-softmmu \
         --enable-kvm --disable-tcg --disable-mshv --disable-nitro --disable-xen \
-        --disable-debug-info --disable-qom-cast-debug --enable-trace-backends=nop \
+        --disable-debug-info --disable-qom-cast-debug --disable-stack-protector --disable-werror \
+        --enable-trace-backends=nop \
         --enable-lto \
-        --extra-cflags="-O3 -march=x86-64-v3" \
+        --extra-cflags="-O3 -march=${QEMUPLAY_MARCH} -fzero-call-used-regs=skip -ftrivial-auto-var-init=uninitialized -DG_DISABLE_CAST_CHECKS" \
         --extra-ldflags="-Wl,-rpath,${PREFIX}/lib" \
         --enable-dbus-display --enable-opengl --enable-virglrenderer \
-        --enable-linux-io-uring --enable-slirp \
+        "${RUTABAGA_FLAGS[@]}" \
+        --enable-linux-io-uring --enable-slirp --enable-passt \
         --enable-pipewire --enable-pa \
         --disable-alsa --disable-jack --disable-sndio --disable-oss \
         --disable-rdma --disable-af-xdp --disable-bpf --disable-vde \

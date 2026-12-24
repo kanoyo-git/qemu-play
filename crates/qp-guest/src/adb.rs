@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,8 @@ use crate::{shell_quote, validate_package_id, GuestError, GuestResult};
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_ADB_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const ADB_POLL_SLICE_MS: i32 = 50;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 /// Preinstalled KernelSU manager package cleaned up on first boot of non-root profiles.
 pub const KERNELSU_PACKAGE_ID: &str = "me.weishu.kernelsu";
@@ -169,18 +172,38 @@ impl AdbClient {
 
     /// Executes an Android shell command with a bounded wall-clock timeout.
     pub fn shell_timeout(&self, args: &[&str], timeout: Duration) -> GuestResult<String> {
+        self.shell_timeout_cancellable(args, timeout, None)
+    }
+
+    /// Executes an Android shell command bounded by both `timeout` and an optional `cancel` flag.
+    pub fn shell_timeout_cancellable(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> GuestResult<String> {
         self.ensure_enabled()?;
         let quoted = args
             .iter()
             .map(|arg| shell_quote(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        self.shell_raw(&quoted, timeout)
+        self.shell_raw_cancellable(&quoted, timeout, cancel)
     }
 
     /// Executes an already-escaped Android shell command string. Callers must validate and quote
     /// all dynamic values before calling this method.
+    #[allow(dead_code)]
     pub(crate) fn shell_raw(&self, command: &str, timeout: Duration) -> GuestResult<String> {
+        self.shell_raw_cancellable(command, timeout, None)
+    }
+
+    pub(crate) fn shell_raw_cancellable(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> GuestResult<String> {
         self.ensure_enabled()?;
         let args = [
             OsString::from("-s"),
@@ -188,7 +211,7 @@ impl AdbClient {
             OsString::from("shell"),
             OsString::from(command),
         ];
-        let output = self.run_raw("shell", &args, timeout)?;
+        let output = self.run_raw_cancellable("shell", &args, timeout, cancel)?;
         if !output.success {
             return Err(GuestError::AdbCommandFailed {
                 operation: "shell",
@@ -205,6 +228,17 @@ impl AdbClient {
             return false;
         }
         matches!(self.get_prop("sys.boot_completed"), Ok(val) if val.trim() == "1")
+    }
+
+    /// Like `is_ready`, but aborts early when `cancel` becomes `true`.
+    pub fn is_ready_cancellable(&self, cancel: &AtomicBool) -> bool {
+        if !self.is_enabled() || cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        matches!(
+            self.shell_timeout_cancellable(&["getprop", "sys.boot_completed"], READY_PROBE_TIMEOUT, Some(cancel)),
+            Ok(val) if val.trim() == "1"
+        )
     }
 
     /// Polls `connect` and `sys.boot_completed` every second until ready or `timeout` elapses.
@@ -232,11 +266,28 @@ impl AdbClient {
 
     /// Returns the currently resumed/focused Android package name, if detected.
     pub fn foreground_package(&self) -> GuestResult<Option<String>> {
-        let activities = self.shell_timeout(&["dumpsys", "activity", "activities"], READY_PROBE_TIMEOUT)?;
+        self.foreground_package_inner(None)
+    }
+
+    /// Like `foreground_package`, aborting promptly when `cancel` is set.
+    pub fn foreground_package_cancellable(&self, cancel: &AtomicBool) -> GuestResult<Option<String>> {
+        self.foreground_package_inner(Some(cancel))
+    }
+
+    fn foreground_package_inner(&self, cancel: Option<&AtomicBool>) -> GuestResult<Option<String>> {
+        let activities = self.shell_timeout_cancellable(
+            &["dumpsys", "activity", "activities"],
+            READY_PROBE_TIMEOUT,
+            cancel,
+        )?;
         if let Some(pkg) = parse_foreground_package(&activities) {
             return Ok(Some(pkg));
         }
-        let windows = self.shell_timeout(&["dumpsys", "window", "windows"], READY_PROBE_TIMEOUT)?;
+        let windows = self.shell_timeout_cancellable(
+            &["dumpsys", "window", "windows"],
+            READY_PROBE_TIMEOUT,
+            cancel,
+        )?;
         Ok(parse_foreground_package(&windows))
     }
 
@@ -407,6 +458,23 @@ impl AdbClient {
         args: &[OsString],
         timeout: Duration,
     ) -> GuestResult<CommandOutput> {
+        self.run_raw_cancellable(operation, args, timeout, None)
+    }
+
+    fn run_raw_cancellable(
+        &self,
+        operation: &'static str,
+        args: &[OsString],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> GuestResult<CommandOutput> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(GuestError::AdbCommandFailed {
+                operation,
+                code: None,
+                detail: "cancelled".to_string(),
+            });
+        }
         let mut child = Command::new(&self.adb_path)
             .args(args)
             .stdin(Stdio::null())
@@ -415,70 +483,172 @@ impl AdbClient {
             .spawn()
             .map_err(|source| GuestError::io_path(&self.adb_path, source))?;
 
-        let mut stdout_pipe = child.stdout.take().ok_or_else(|| GuestError::AdbCommandFailed {
-            operation,
-            code: None,
-            detail: "failed to capture adb stdout".to_string(),
+        let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            GuestError::AdbCommandFailed {
+                operation,
+                code: None,
+                detail: "failed to capture adb stdout".to_string(),
+            }
         })?;
-        let mut stderr_pipe = child.stderr.take().ok_or_else(|| GuestError::AdbCommandFailed {
-            operation,
-            code: None,
-            detail: "failed to capture adb stderr".to_string(),
+        let mut stderr_pipe = child.stderr.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            GuestError::AdbCommandFailed {
+                operation,
+                code: None,
+                detail: "failed to capture adb stderr".to_string(),
+            }
         })?;
 
-        // Drain pipes concurrently so large outputs (such as screencap PNGs) never deadlock.
-        let stdout_handle = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let res = stdout_pipe.read_to_end(&mut buf);
-            res.map(|_| buf)
-        });
-        let stderr_handle = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let res = stderr_pipe.read_to_end(&mut buf);
-            res.map(|_| buf)
-        });
+        if let Err(source) = set_nonblocking(stdout_pipe.as_raw_fd())
+            .and_then(|()| set_nonblocking(stderr_pipe.as_raw_fd()))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GuestError::io_path(&self.adb_path, source));
+        }
 
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stdout_open = true;
+        let mut stderr_open = true;
+        let mut truncated = false;
+        let mut scratch = [0u8; 8192];
         let deadline = Instant::now() + timeout;
+
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        if let Err(err) = child.kill() {
-                            tracing::debug!(?err, operation, "failed to kill timed-out adb process");
-                        }
-                        if let Err(err) = child.wait() {
-                            tracing::debug!(?err, operation, "failed to reap timed-out adb process");
-                        }
-                        return Err(GuestError::AdbTimeout {
-                            operation,
-                            timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
-                        });
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GuestError::AdbCommandFailed {
+                    operation,
+                    code: None,
+                    detail: "cancelled".to_string(),
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GuestError::AdbTimeout {
+                    operation,
+                    timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
+                });
+            }
+
+            let mut fds = [
+                nix::libc::pollfd {
+                    fd: if stdout_open { stdout_pipe.as_raw_fd() } else { -1 },
+                    events: nix::libc::POLLIN,
+                    revents: 0,
+                },
+                nix::libc::pollfd {
+                    fd: if stderr_open { stderr_pipe.as_raw_fd() } else { -1 },
+                    events: nix::libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            if stdout_open || stderr_open {
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(ADB_POLL_SLICE_MS as u128) as i32;
+                let rc = unsafe { nix::libc::poll(fds.as_mut_ptr(), fds.len() as nix::libc::nfds_t, rem_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(GuestError::io_path(&self.adb_path, err));
                     }
-                    thread::sleep(Duration::from_millis(20));
                 }
-                Err(source) => {
-                    return Err(GuestError::io_path(&self.adb_path, source));
+            }
+
+            if stdout_open && (fds[0].revents & (nix::libc::POLLIN | nix::libc::POLLHUP | nix::libc::POLLERR)) != 0 {
+                if let Err(err) = drain_nonblocking(
+                    &mut stdout_pipe,
+                    &mut stdout,
+                    &stderr,
+                    &mut stdout_open,
+                    &mut truncated,
+                    &mut scratch,
+                ) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GuestError::io(err));
                 }
+            }
+            if stderr_open && (fds[1].revents & (nix::libc::POLLIN | nix::libc::POLLHUP | nix::libc::POLLERR)) != 0 {
+                if let Err(err) = drain_nonblocking(
+                    &mut stderr_pipe,
+                    &mut stderr,
+                    &stdout,
+                    &mut stderr_open,
+                    &mut truncated,
+                    &mut scratch,
+                ) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GuestError::io(err));
+                }
+            }
+
+            if !stdout_open && !stderr_open {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Err(source) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(GuestError::io_path(&self.adb_path, source));
+                    }
+                }
+            } else if let Ok(Some(status)) = child.try_wait() {
+                // Drain any bytes buffered in the pipes after child exit.
+                while stdout_open {
+                    if let Err(err) = drain_nonblocking(
+                        &mut stdout_pipe,
+                        &mut stdout,
+                        &stderr,
+                        &mut stdout_open,
+                        &mut truncated,
+                        &mut scratch,
+                    ) {
+                        return Err(GuestError::io(err));
+                    }
+                    if stdout_open {
+                        break;
+                    }
+                }
+                while stderr_open {
+                    if let Err(err) = drain_nonblocking(
+                        &mut stderr_pipe,
+                        &mut stderr,
+                        &stdout,
+                        &mut stderr_open,
+                        &mut truncated,
+                        &mut scratch,
+                    ) {
+                        return Err(GuestError::io(err));
+                    }
+                    if stderr_open {
+                        break;
+                    }
+                }
+                break status;
             }
         };
 
-        let stdout = stdout_handle
-            .join()
-            .map_err(|_| GuestError::AdbCommandFailed {
+        if truncated {
+            return Err(GuestError::AdbCommandFailed {
                 operation,
                 code: status.code(),
-                detail: "stdout reader thread panicked".to_string(),
-            })?
-            .map_err(GuestError::io)?;
-        let stderr = stderr_handle
-            .join()
-            .map_err(|_| GuestError::AdbCommandFailed {
-                operation,
-                code: status.code(),
-                detail: "stderr reader thread panicked".to_string(),
-            })?
-            .map_err(GuestError::io)?;
+                detail: format!("output exceeded {MAX_ADB_OUTPUT_BYTES} byte limit"),
+            });
+        }
 
         Ok(CommandOutput {
             status_code: status.code(),
@@ -486,6 +656,51 @@ impl AdbClient {
             stdout,
             stderr,
         })
+    }
+}
+
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn drain_nonblocking(
+    pipe: &mut impl Read,
+    dest: &mut Vec<u8>,
+    other: &[u8],
+    open: &mut bool,
+    truncated: &mut bool,
+    scratch: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        match pipe.read(scratch) {
+            Ok(0) => {
+                *open = false;
+                return Ok(());
+            }
+            Ok(n) => {
+                let total = dest.len().saturating_add(other.len());
+                if total >= MAX_ADB_OUTPUT_BYTES {
+                    *truncated = true;
+                } else {
+                    let allowed = MAX_ADB_OUTPUT_BYTES - total;
+                    let take = n.min(allowed);
+                    dest.extend_from_slice(&scratch[..take]);
+                    if take < n {
+                        *truncated = true;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -587,5 +802,40 @@ mod tests {
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("simple"), "'simple'");
         assert_eq!(shell_quote("it's $(id)"), "'it'\\''s $(id)'");
+    }
+
+    #[test]
+    fn run_raw_times_out_and_cancels_cleanly() {
+        let client = AdbClient::with_binary(PathBuf::from("/bin/sh"), 5555, true)
+            .expect("create sh client");
+        let start = Instant::now();
+        let err = client
+            .run_raw_cancellable(
+                "sleep-timeout",
+                &[OsString::from("-c"), OsString::from("sleep 5")],
+                Duration::from_millis(120),
+                None,
+            )
+            .err()
+            .expect("should timeout");
+        assert!(matches!(err, GuestError::AdbTimeout { .. }));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let cancel_start = Instant::now();
+        let res = client.run_raw_cancellable(
+            "sleep-cancel",
+            &[OsString::from("-c"), OsString::from("sleep 5")],
+            Duration::from_secs(5),
+            Some(&cancel),
+        );
+        let _ = killer.join();
+        assert!(matches!(res, Err(GuestError::AdbCommandFailed { .. })));
+        assert!(cancel_start.elapsed() < Duration::from_millis(500));
     }
 }

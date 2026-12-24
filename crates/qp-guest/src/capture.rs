@@ -2,9 +2,10 @@
 //! screen recording with free-space monitoring and graceful container finalization.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -26,6 +27,8 @@ const SPACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const STOP_EOF_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_SIGINT_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_SIGTERM_TIMEOUT: Duration = Duration::from_secs(3);
+const SCREENSHOT_ENCODE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RecordingContainer {
@@ -214,17 +217,52 @@ pub fn save_screenshot_rgba_named(
             let mut child = cmd
                 .spawn()
                 .map_err(|source| GuestError::io_path(&tmp_path, source))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(rgba_bytes)
-                    .map_err(|source| GuestError::ImageEncodeFailed {
-                        detail: format!("failed to send RGBA pixels to ffmpeg: {source}"),
-                    })?;
-            }
-            let output = child.wait_with_output().map_err(GuestError::io)?;
-            if !output.status.success() {
+            let stderr_handle = child.stderr.take().map(spawn_bounded_stderr_drain);
+            let stdin_owned = rgba_bytes.to_vec();
+            let stdin_handle = child.stdin.take().map(|mut stdin| {
+                thread::Builder::new()
+                    .name("qp-ffmpeg-stdin".to_string())
+                    .spawn(move || stdin.write_all(&stdin_owned))
+                    .ok()
+            });
+
+            let status = match wait_with_timeout(&mut child, SCREENSHOT_ENCODE_TIMEOUT)? {
+                Some(st) => st,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(Some(jh)) = stdin_handle {
+                        let _ = jh.join();
+                    }
+                    if let Some(sh) = stderr_handle {
+                        let _ = sh.join();
+                    }
+                    return Err(GuestError::ImageEncodeFailed {
+                        detail: "ffmpeg screenshot encoding timed out after 15 s".to_string(),
+                    });
+                }
+            };
+            let stdin_err = stdin_handle
+                .flatten()
+                .and_then(|jh| jh.join().ok())
+                .and_then(Result::err);
+            let stderr_text = stderr_handle
+                .and_then(|jh| jh.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
                 return Err(GuestError::ImageEncodeFailed {
-                    detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                    detail: if stderr_text.is_empty() {
+                        stdin_err
+                            .map(|e| format!("failed to send RGBA pixels to ffmpeg: {e}"))
+                            .unwrap_or_else(|| format!("ffmpeg exited with {status}"))
+                    } else {
+                        stderr_text
+                    },
+                });
+            }
+            if let Some(source) = stdin_err {
+                return Err(GuestError::ImageEncodeFailed {
+                    detail: format!("failed to send RGBA pixels to ffmpeg: {source}"),
                 });
             }
             encoded_tmp
@@ -257,6 +295,7 @@ pub fn detect_ffmpeg() -> Option<PathBuf> {
 pub struct ScreenRecorder {
     child: Child,
     stdin: Option<ChildStdin>,
+    stderr_handle: Option<JoinHandle<String>>,
     output_dir: PathBuf,
     output_path: PathBuf,
     expected_frame_bytes: usize,
@@ -353,9 +392,15 @@ impl ScreenRecorder {
         let mut child = cmd.spawn().map_err(|source| GuestError::RecorderFailed {
             detail: format!("failed to launch ffmpeg: {source}"),
         })?;
-        let stdin = child.stdin.take().ok_or_else(|| GuestError::RecorderFailed {
-            detail: "failed to open ffmpeg stdin pipe".to_string(),
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            GuestError::RecorderFailed {
+                detail: "failed to open ffmpeg stdin pipe".to_string(),
+            }
         })?;
+        // Continuously drain ffmpeg stderr on a side thread so >64 KiB warnings never block the pipe.
+        let stderr_handle = child.stderr.take().map(spawn_bounded_stderr_drain);
 
         let now = Instant::now();
         tracing::info!(
@@ -370,6 +415,7 @@ impl ScreenRecorder {
         Ok(Self {
             child,
             stdin: Some(stdin),
+            stderr_handle,
             output_dir: config.output_dir,
             output_path,
             expected_frame_bytes,
@@ -438,8 +484,8 @@ impl ScreenRecorder {
     /// Finalizes the recording cleanly: stdin EOF -> wait -> SIGINT -> SIGTERM -> SIGKILL.
     pub fn stop(mut self) -> GuestResult<PathBuf> {
         let status = self.finalize_process()?;
+        let stderr = self.take_stderr_tail();
         if !status.success() {
-            let stderr = read_child_stderr(&mut self.child);
             return Err(GuestError::RecorderFailed {
                 detail: format!("ffmpeg exited with {status}: {stderr}"),
             });
@@ -488,6 +534,13 @@ impl ScreenRecorder {
         }
         self.child.wait().map_err(GuestError::io)
     }
+
+    fn take_stderr_tail(&mut self) -> String {
+        self.stderr_handle
+            .take()
+            .and_then(|jh| jh.join().ok())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for ScreenRecorder {
@@ -497,7 +550,33 @@ impl Drop for ScreenRecorder {
                 tracing::debug!(?err, "failed to stop screen recorder on drop");
             }
         }
+        let _ = self.take_stderr_tail();
     }
+}
+
+fn spawn_bounded_stderr_drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
+    thread::Builder::new()
+        .name("qp-ffmpeg-stderr".to_string())
+        .spawn(move || {
+            let mut tail = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > MAX_STDERR_TAIL_BYTES {
+                            let drop_n = tail.len() - MAX_STDERR_TAIL_BYTES;
+                            tail.drain(..drop_n);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&tail).trim().to_string()
+        })
+        .unwrap_or_else(|_| thread::spawn(String::new))
 }
 
 fn wait_with_timeout(
@@ -512,17 +591,6 @@ fn wait_with_timeout(
             None => std::thread::sleep(Duration::from_millis(25)),
         }
     }
-}
-
-fn read_child_stderr(child: &mut Child) -> String {
-    use std::io::Read;
-    let mut buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        if let Err(err) = stderr.read_to_string(&mut buf) {
-            tracing::debug!(?err, "failed to read ffmpeg stderr");
-        }
-    }
-    buf.trim().to_string()
 }
 
 #[cfg(test)]
@@ -618,6 +686,24 @@ mod tests {
     fn rejects_zero_dimensions() {
         let tmp = tempfile::tempdir().expect("tempdir");
         assert!(save_screenshot_rgba(0, 4, &[], tmp.path(), false).is_err());
+    }
+
+    #[test]
+    fn bounded_stderr_drain_handles_large_output_without_deadlock() {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "head -c 163840 /dev/zero | tr '\\0' 'e' >&2",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let jh = spawn_bounded_stderr_drain(child.stderr.take().expect("stderr"));
+        assert!(child.wait().expect("wait").success());
+        let tail = jh.join().expect("join");
+        assert_eq!(tail.len(), MAX_STDERR_TAIL_BYTES);
+        assert!(tail.bytes().all(|b| b == b'e'));
     }
 
     #[test]

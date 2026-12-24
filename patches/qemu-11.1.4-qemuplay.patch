@@ -1,8 +1,432 @@
+diff --git a/backends/hostmem-memfd.c b/backends/hostmem-memfd.c
+index 923239f9c..7966ec89e 100644
+--- a/backends/hostmem-memfd.c
++++ b/backends/hostmem-memfd.c
+@@ -14,6 +14,7 @@
+ #include "system/hostmem.h"
+ #include "qom/object_interfaces.h"
+ #include "qemu/memfd.h"
++#include "qemu/madvise.h"
+ #include "qemu/module.h"
+ #include "qapi/error.h"
+ #include "qom/object.h"
+@@ -61,8 +62,17 @@ have_fd:
+     ram_flags = backend->share ? RAM_SHARED : RAM_PRIVATE;
+     ram_flags |= backend->reserve ? 0 : RAM_NORESERVE;
+     ram_flags |= backend->guest_memfd ? RAM_GUEST_MEMFD : 0;
+-    return memory_region_init_ram_from_fd(&backend->mr, OBJECT(backend), name,
+-                                          backend->size, ram_flags, fd, 0, errp);
++    if (!memory_region_init_ram_from_fd(&backend->mr, OBJECT(backend), name,
++                                        backend->size, ram_flags, fd, 0, errp)) {
++        return false;
++    }
++    if (!m->hugetlb) {
++        void *ptr = memory_region_get_ram_ptr(&backend->mr);
++        if (ptr) {
++            qemu_madvise(ptr, backend->size, QEMU_MADV_HUGEPAGE);
++        }
++    }
++    return true;
+ }
+ 
+ static bool
 diff --git a/hw/audio/virtio-snd.c b/hw/audio/virtio-snd.c
-index 694bcebb6..1a49b9345 100644
+index 694bcebb6..b1e5c69a6 100644
 --- a/hw/audio/virtio-snd.c
 +++ b/hw/audio/virtio-snd.c
-@@ -899,7 +899,8 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
+@@ -16,15 +16,391 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <math.h>
++#include <sys/stat.h>
+ #include "qemu/iov.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
+ #include "qemu/lockable.h"
++#include "qemu/timer.h"
+ #include "system/runstate.h"
+ #include "trace.h"
+ #include "qapi/error.h"
+ #include "hw/audio/virtio-snd.h"
+ 
++#ifndef M_PI
++#define M_PI 3.14159265358979323846
++#endif
++
++enum QpAudioProfileId {
++    QP_AUDIO_STANDARD = 0,
++    QP_AUDIO_FOOTSTEPS = 1,
++    QP_AUDIO_GAMING = 2,
++    QP_AUDIO_BASS_BOOST = 3,
++    QP_AUDIO_VOICE = 4,
++    QP_AUDIO_NIGHT = 5,
++};
++
++enum QpBiquadType {
++    QP_BQ_LOWSHELF = 0,
++    QP_BQ_PEAKING = 1,
++    QP_BQ_HIGHSHELF = 2,
++};
++
++typedef struct QpBandSpec {
++    enum QpBiquadType type;
++    float freq;
++    float q;
++    float gain_db;
++} QpBandSpec;
++
++static int qp_dsp_parse_profile(const char *name)
++{
++    if (!name || !name[0]) {
++        return QP_AUDIO_STANDARD;
++    }
++    if (strcmp(name, "footsteps") == 0) {
++        return QP_AUDIO_FOOTSTEPS;
++    }
++    if (strcmp(name, "gaming") == 0) {
++        return QP_AUDIO_GAMING;
++    }
++    if (strcmp(name, "bass_boost") == 0) {
++        return QP_AUDIO_BASS_BOOST;
++    }
++    if (strcmp(name, "voice") == 0) {
++        return QP_AUDIO_VOICE;
++    }
++    if (strcmp(name, "night") == 0) {
++        return QP_AUDIO_NIGHT;
++    }
++    return QP_AUDIO_STANDARD;
++}
++
++static void qp_biquad_design(QpBiquad *bq, enum QpBiquadType type,
++                             float freq, float q, float gain_db, int rate)
++{
++    float max_freq = (float)rate * 0.45f;
++    if (freq > max_freq) {
++        freq = max_freq;
++    }
++    if (freq < 20.0f) {
++        freq = 20.0f;
++    }
++    float a = powf(10.0f, gain_db / 40.0f);
++    float w0 = 2.0f * (float)M_PI * freq / (float)rate;
++    float cw = cosf(w0);
++    float sw = sinf(w0);
++    float alpha = sw / (2.0f * q);
++    float b0, b1, b2, a0, a1, a2;
++
++    if (type == QP_BQ_LOWSHELF) {
++        float sa = 2.0f * sqrtf(a) * alpha;
++        b0 = a * ((a + 1.0f) - (a - 1.0f) * cw + sa);
++        b1 = 2.0f * a * ((a - 1.0f) - (a + 1.0f) * cw);
++        b2 = a * ((a + 1.0f) - (a - 1.0f) * cw - sa);
++        a0 = (a + 1.0f) + (a - 1.0f) * cw + sa;
++        a1 = -2.0f * ((a - 1.0f) + (a + 1.0f) * cw);
++        a2 = (a + 1.0f) + (a - 1.0f) * cw - sa;
++    } else if (type == QP_BQ_HIGHSHELF) {
++        float sa = 2.0f * sqrtf(a) * alpha;
++        b0 = a * ((a + 1.0f) + (a - 1.0f) * cw + sa);
++        b1 = -2.0f * a * ((a - 1.0f) + (a + 1.0f) * cw);
++        b2 = a * ((a + 1.0f) + (a - 1.0f) * cw - sa);
++        a0 = (a + 1.0f) - (a - 1.0f) * cw + sa;
++        a1 = 2.0f * ((a - 1.0f) - (a + 1.0f) * cw);
++        a2 = (a + 1.0f) - (a - 1.0f) * cw - sa;
++    } else {
++        b0 = 1.0f + alpha * a;
++        b1 = -2.0f * cw;
++        b2 = 1.0f - alpha * a;
++        a0 = 1.0f + alpha / a;
++        a1 = -2.0f * cw;
++        a2 = 1.0f - alpha / a;
++    }
++
++    bq->b0 = b0 / a0;
++    bq->b1 = b1 / a0;
++    bq->b2 = b2 / a0;
++    bq->a1 = a1 / a0;
++    bq->a2 = a2 / a0;
++    memset(bq->z1, 0, sizeof(bq->z1));
++    memset(bq->z2, 0, sizeof(bq->z2));
++}
++
++static void qp_dsp_configure(QpAudioDsp *dsp, int profile, int rate)
++{
++    static const QpBandSpec footsteps_bands[] = {
++        { QP_BQ_LOWSHELF,  110.0f, 0.75f, -7.5f },
++        { QP_BQ_PEAKING,   320.0f, 1.0f,  -3.0f },
++        { QP_BQ_PEAKING,  2600.0f, 1.1f,   6.0f },
++        { QP_BQ_PEAKING,  5800.0f, 1.2f,   4.5f },
++    };
++    static const QpBandSpec gaming_bands[] = {
++        { QP_BQ_LOWSHELF,  100.0f, 0.75f,  3.0f },
++        { QP_BQ_PEAKING,   400.0f, 1.0f,  -1.5f },
++        { QP_BQ_PEAKING,  2800.0f, 1.0f,   3.0f },
++        { QP_BQ_HIGHSHELF, 8000.0f, 0.75f, 2.5f },
++    };
++    static const QpBandSpec bass_bands[] = {
++        { QP_BQ_LOWSHELF,   90.0f, 0.75f,  6.5f },
++        { QP_BQ_PEAKING,   180.0f, 1.0f,   2.5f },
++        { QP_BQ_PEAKING,   450.0f, 1.0f,  -1.5f },
++        { QP_BQ_HIGHSHELF, 7000.0f, 0.75f, 1.5f },
++    };
++    static const QpBandSpec voice_bands[] = {
++        { QP_BQ_LOWSHELF,  140.0f, 0.75f, -6.0f },
++        { QP_BQ_PEAKING,  1400.0f, 1.0f,   3.5f },
++        { QP_BQ_PEAKING,  3200.0f, 1.1f,   4.5f },
++        { QP_BQ_HIGHSHELF, 9000.0f, 0.75f, -2.5f },
++    };
++    static const QpBandSpec night_bands[] = {
++        { QP_BQ_LOWSHELF,  110.0f, 0.75f, -5.0f },
++        { QP_BQ_PEAKING,  2500.0f, 1.0f,   2.0f },
++        { QP_BQ_HIGHSHELF, 6500.0f, 0.75f, -3.0f },
++    };
++
++    const QpBandSpec *specs = NULL;
++    int nbands = 0;
++
++    dsp->active_profile = profile;
++    dsp->rate = rate;
++    dsp->nbands = 0;
++    dsp->comp_enabled = false;
++    dsp->comp_thresh = 1.0f;
++    dsp->comp_ratio = 1.0f;
++    dsp->comp_makeup = 1.0f;
++    dsp->comp_env = 0.0f;
++    dsp->limiter_enabled = false;
++
++    if (rate < 8000 || profile == QP_AUDIO_STANDARD) {
++        return;
++    }
++
++    dsp->comp_attack = expf(-1.0f / (0.004f * (float)rate));
++    dsp->comp_release = expf(-1.0f / (0.120f * (float)rate));
++
++    switch (profile) {
++    case QP_AUDIO_FOOTSTEPS:
++        specs = footsteps_bands;
++        nbands = ARRAY_SIZE(footsteps_bands);
++        dsp->comp_enabled = true;
++        dsp->comp_thresh = 0.20f;
++        dsp->comp_ratio = 2.5f;
++        dsp->comp_makeup = 1.25f;
++        dsp->limiter_enabled = true;
++        break;
++    case QP_AUDIO_GAMING:
++        specs = gaming_bands;
++        nbands = ARRAY_SIZE(gaming_bands);
++        dsp->limiter_enabled = true;
++        break;
++    case QP_AUDIO_BASS_BOOST:
++        specs = bass_bands;
++        nbands = ARRAY_SIZE(bass_bands);
++        dsp->limiter_enabled = true;
++        break;
++    case QP_AUDIO_VOICE:
++        specs = voice_bands;
++        nbands = ARRAY_SIZE(voice_bands);
++        dsp->limiter_enabled = true;
++        break;
++    case QP_AUDIO_NIGHT:
++        specs = night_bands;
++        nbands = ARRAY_SIZE(night_bands);
++        dsp->comp_enabled = true;
++        dsp->comp_thresh = 0.10f;
++        dsp->comp_ratio = 4.0f;
++        dsp->comp_makeup = 1.45f;
++        dsp->limiter_enabled = true;
++        break;
++    default:
++        return;
++    }
++
++    if (nbands > QP_DSP_MAX_BANDS) {
++        nbands = QP_DSP_MAX_BANDS;
++    }
++    for (int i = 0; i < nbands; i++) {
++        qp_biquad_design(&dsp->bands[i], specs[i].type, specs[i].freq,
++                         specs[i].q, specs[i].gain_db, rate);
++    }
++    dsp->nbands = nbands;
++}
++
++static void qp_dsp_init_once(QpAudioDsp *dsp)
++{
++    if (dsp->initialized) {
++        return;
++    }
++    dsp->initialized = true;
++    dsp->profile = qp_dsp_parse_profile(getenv("QP_AUDIO_PROFILE"));
++    dsp->active_profile = -1;
++    dsp->profile_file = getenv("QP_AUDIO_PROFILE_FILE");
++    dsp->last_poll_ms = 0;
++}
++
++static void qp_dsp_maybe_reload(QpAudioDsp *dsp)
++{
++    if (!dsp->profile_file || !dsp->profile_file[0]) {
++        return;
++    }
++    int64_t now_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    if (dsp->last_poll_ms != 0 && now_ms - dsp->last_poll_ms < 200) {
++        return;
++    }
++    dsp->last_poll_ms = now_ms;
++
++    struct stat st;
++    if (stat(dsp->profile_file, &st) != 0) {
++        return;
++    }
++    if (st.st_mtim.tv_sec == dsp->file_mtime_sec &&
++        st.st_mtim.tv_nsec == dsp->file_mtime_nsec &&
++        (uint64_t)st.st_ino == dsp->file_ino &&
++        (int64_t)st.st_size == dsp->file_size) {
++        return;
++    }
++    dsp->file_mtime_sec = st.st_mtim.tv_sec;
++    dsp->file_mtime_nsec = st.st_mtim.tv_nsec;
++    dsp->file_ino = (uint64_t)st.st_ino;
++    dsp->file_size = (int64_t)st.st_size;
++
++    FILE *f = fopen(dsp->profile_file, "r");
++    if (!f) {
++        return;
++    }
++    char buf[32];
++    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
++    fclose(f);
++    buf[n] = '\0';
++    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
++                     buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
++        buf[--n] = '\0';
++    }
++    dsp->profile = qp_dsp_parse_profile(buf);
++}
++
++static inline float qp_soft_limit(float x)
++{
++    const float knee = 0.92f;
++    const float headroom = 0.08f;
++    float ax = fabsf(x);
++    if (ax <= knee) {
++        return x;
++    }
++    float limited = knee + headroom * tanhf((ax - knee) / headroom);
++    return x < 0.0f ? -limited : limited;
++}
++
++static void qp_dsp_process_buffer(VirtIOSoundPCMStream *stream,
++                                  uint8_t *data, size_t size)
++{
++    QpAudioDsp *dsp = &stream->dsp;
++    qp_dsp_init_once(dsp);
++    qp_dsp_maybe_reload(dsp);
++
++    int rate = stream->as.freq;
++    if (dsp->active_profile != dsp->profile || dsp->rate != rate) {
++        qp_dsp_configure(dsp, dsp->profile, rate);
++    }
++    if (dsp->active_profile == QP_AUDIO_STANDARD || dsp->nbands == 0) {
++        return;
++    }
++
++    int ch_count = stream->as.nchannels;
++    if (ch_count < 1 || ch_count > QP_DSP_MAX_CH || stream->as.big_endian) {
++        return;
++    }
++
++    size_t sample_bytes = 0;
++    switch (stream->as.fmt) {
++    case AUDIO_FORMAT_S16:
++        sample_bytes = 2;
++        break;
++    case AUDIO_FORMAT_S32:
++    case AUDIO_FORMAT_F32:
++        sample_bytes = 4;
++        break;
++    default:
++        return;
++    }
++
++    size_t frame_bytes = sample_bytes * (size_t)ch_count;
++    size_t frames = size / frame_bytes;
++    float sbuf[QP_DSP_MAX_CH];
++    float comp_exp = (1.0f / dsp->comp_ratio) - 1.0f;
++
++    for (size_t fr = 0; fr < frames; fr++) {
++        uint8_t *fptr = data + fr * frame_bytes;
++        float peak = 0.0f;
++
++        for (int ch = 0; ch < ch_count; ch++) {
++            float x = 0.0f;
++            if (stream->as.fmt == AUDIO_FORMAT_S16) {
++                int16_t s = (int16_t)lduw_le_p(fptr + (size_t)ch * 2);
++                x = (float)s * (1.0f / 32768.0f);
++            } else if (stream->as.fmt == AUDIO_FORMAT_S32) {
++                int32_t s = (int32_t)ldl_le_p(fptr + (size_t)ch * 4);
++                x = (float)s * (1.0f / 2147483648.0f);
++            } else {
++                memcpy(&x, fptr + (size_t)ch * 4, 4);
++            }
++
++            for (int b = 0; b < dsp->nbands; b++) {
++                QpBiquad *bq = &dsp->bands[b];
++                float y = bq->b0 * x + bq->z1[ch];
++                bq->z1[ch] = bq->b1 * x - bq->a1 * y + bq->z2[ch];
++                bq->z2[ch] = bq->b2 * x - bq->a2 * y;
++                x = y;
++            }
++            sbuf[ch] = x;
++            float ax = fabsf(x);
++            if (ax > peak) {
++                peak = ax;
++            }
++        }
++
++        float gain = 1.0f;
++        if (dsp->comp_enabled) {
++            float coeff = (peak > dsp->comp_env) ? dsp->comp_attack : dsp->comp_release;
++            dsp->comp_env = coeff * dsp->comp_env + (1.0f - coeff) * peak;
++            if (dsp->comp_env > dsp->comp_thresh) {
++                gain = powf(dsp->comp_env / dsp->comp_thresh, comp_exp);
++            }
++            gain *= dsp->comp_makeup;
++        }
++
++        for (int ch = 0; ch < ch_count; ch++) {
++            float x = sbuf[ch] * gain;
++            if (dsp->limiter_enabled) {
++                x = qp_soft_limit(x);
++            }
++            if (stream->as.fmt == AUDIO_FORMAT_S16) {
++                float scaled = x * 32767.0f;
++                if (scaled > 32767.0f) {
++                    scaled = 32767.0f;
++                } else if (scaled < -32768.0f) {
++                    scaled = -32768.0f;
++                }
++                int16_t out = (int16_t)lrintf(scaled);
++                stw_le_p(fptr + (size_t)ch * 2, out);
++            } else if (stream->as.fmt == AUDIO_FORMAT_S32) {
++                float scaled = x * 2147483647.0f;
++                if (scaled > 2147483647.0f) {
++                    scaled = 2147483647.0f;
++                } else if (scaled < -2147483648.0f) {
++                    scaled = -2147483648.0f;
++                }
++                int32_t out = (int32_t)llrintf(scaled);
++                stl_le_p(fptr + (size_t)ch * 4, out);
++            } else {
++                memcpy(fptr + (size_t)ch * 4, &x, 4);
++            }
++        }
++    }
++}
++
+ #define VIRTIO_SOUND_VM_VERSION 1
+ #define VIRTIO_SOUND_JACK_DEFAULT 0
+ #define VIRTIO_SOUND_STREAM_DEFAULT 2
+@@ -899,7 +1275,8 @@ static void virtio_snd_handle_tx_xfer(VirtIODevice *vdev, VirtQueue *vq)
              goto tx_err;
          }
          WITH_QEMU_LOCK_GUARD(&stream->queue_mutex) {
@@ -12,7 +436,7 @@ index 694bcebb6..1a49b9345 100644
              buffer->elem = elem;
              buffer->populated = false;
              buffer->vq = vq;
-@@ -1129,9 +1130,10 @@ static inline void update_latency(VirtIOSoundPCMStream *s, size_t used)
+@@ -1129,9 +1506,10 @@ static inline void update_latency(VirtIOSoundPCMStream *s, size_t used)
                         s->latency_bytes - used : 0;
  }
  
@@ -25,7 +449,7 @@ index 694bcebb6..1a49b9345 100644
      virtio_snd_pcm_status resp = { 0 };
      resp.status = cpu_to_le32(VIRTIO_SND_S_OK);
      update_latency(stream, buffer->size);
-@@ -1141,15 +1143,15 @@ static inline void return_tx_buffer(VirtIOSoundPCMStream *stream,
+@@ -1141,15 +1519,15 @@ static inline void return_tx_buffer(VirtIOSoundPCMStream *stream,
                   0,
                   &resp,
                   sizeof(virtio_snd_pcm_status));
@@ -43,7 +467,7 @@ index 694bcebb6..1a49b9345 100644
  }
  
  /*
-@@ -1162,17 +1164,18 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+@@ -1162,25 +1540,30 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
  {
      VirtIOSoundPCMStream *stream = data;
      VirtIOSoundPCMBuffer *buffer;
@@ -64,7 +488,24 @@ index 694bcebb6..1a49b9345 100644
                  continue;
              }
              if (!buffer->populated) {
-@@ -1199,7 +1202,7 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+-                iov_to_buf(buffer->elem->out_sg,
+-                           buffer->elem->out_num,
+-                           sizeof(virtio_snd_pcm_xfer),
+-                           buffer->data,
+-                           buffer->size);
++                size_t copied = iov_to_buf(buffer->elem->out_sg,
++                                           buffer->elem->out_num,
++                                           sizeof(virtio_snd_pcm_xfer),
++                                           buffer->data,
++                                           buffer->size);
++                if (copied < buffer->size) {
++                    memset(buffer->data + copied, 0, buffer->size - copied);
++                }
++                qp_dsp_process_buffer(stream, buffer->data, buffer->size);
+                 buffer->populated = true;
+             }
+             for (;;) {
+@@ -1199,7 +1582,7 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
                  available -= size;
                  update_latency(stream, size);
                  if (buffer->size < 1) {
@@ -73,7 +514,7 @@ index 694bcebb6..1a49b9345 100644
                      break;
                  }
                  if (!available) {
-@@ -1210,6 +1213,9 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
+@@ -1210,6 +1593,9 @@ static void virtio_snd_pcm_out_cb(void *data, int available)
                  break;
              }
          }
@@ -83,7 +524,7 @@ index 694bcebb6..1a49b9345 100644
      }
  }
  
-@@ -1321,14 +1327,19 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
+@@ -1321,14 +1707,19 @@ static void virtio_snd_pcm_in_cb(void *data, int available)
  static inline void virtio_snd_pcm_flush(VirtIOSoundPCMStream *stream)
  {
      VirtIOSoundPCMBuffer *buffer;
@@ -107,8 +548,21 @@ index 694bcebb6..1a49b9345 100644
          }
      }
  }
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaae1..a84cbade6 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -238,7 +238,7 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+ 
+     if (virtio_gpu_virgl_enabled(g->conf)) {
+         /* use larger control queue in 3d mode */
+-        virtio_add_queue(vdev, 256, ctrl_cb);
++        virtio_add_queue(vdev, 1024, ctrl_cb);
+         virtio_add_queue(vdev, 16, cursor_cb);
+     } else {
+         virtio_add_queue(vdev, 64, ctrl_cb);
 diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
-index 2b7a41c46..7d8bb261c 100644
+index 2b7a41c46..d74537f9f 100644
 --- a/hw/display/virtio-gpu-gl.c
 +++ b/hw/display/virtio-gpu-gl.c
 @@ -112,6 +112,7 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
@@ -119,7 +573,19 @@ index 2b7a41c46..7d8bb261c 100644
  #endif
  
  #if HOST_BIG_ENDIAN
-@@ -189,6 +190,10 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+@@ -160,6 +161,11 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
+     }
+ #endif
+ 
++    gl->poll_fd = -1;
++    qemu_spin_init(&gl->async_fence_lock);
++    gl->async_fence_ring_cap = 256;
++    gl->async_fence_ring = g_new0(struct virtio_gpu_virgl_context_fence,
++                                  gl->async_fence_ring_cap);
+     virtio_gpu_device_realize(qdev, errp);
+ }
+ 
+@@ -189,12 +195,24 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
          if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
              timer_free(gl->print_stats);
          }
@@ -130,6 +596,20 @@ index 2b7a41c46..7d8bb261c 100644
          timer_free(gl->fence_poll);
          virgl_renderer_cleanup(NULL);
      }
+ 
+     gl->renderer_state = RS_START;
+ 
++    g_free(gl->submit_buf);
++    gl->submit_buf = NULL;
++    gl->submit_buf_cap = 0;
++    g_free(gl->async_fence_ring);
++    gl->async_fence_ring = NULL;
++    gl->async_fence_ring_cap = 0;
++    qemu_spin_destroy(&gl->async_fence_lock);
++    g_clear_pointer(&g->res_map, g_hash_table_destroy);
+     g_array_unref(g->capset_ids);
+ 
+     /*
 diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
 index 041216a10..93060c23b 100644
 --- a/hw/display/virtio-gpu-rutabaga.c
@@ -171,10 +651,20 @@ index 041216a10..93060c23b 100644
  }
  
 diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
-index 9bda57242..27926487f 100644
+index 48e356fef..04c46f44c 100644
 --- a/hw/display/virtio-gpu-virgl.c
 +++ b/hw/display/virtio-gpu-virgl.c
-@@ -48,6 +48,7 @@ struct virtio_gpu_virgl_resource {
+@@ -21,6 +21,9 @@
+ #include "hw/virtio/virtio-gpu-pixman.h"
+ 
+ #include "ui/egl-helpers.h"
++#ifdef CONFIG_GBM
++#include <fcntl.h>
++#endif
+ 
+ #include <virglrenderer.h>
+ 
+@@ -48,6 +51,7 @@ struct virtio_gpu_virgl_resource {
      struct virtio_gpu_simple_resource base;
      MemoryRegion *mr;
      void *map_fixed;
@@ -182,7 +672,7 @@ index 9bda57242..27926487f 100644
  };
  
  static struct virtio_gpu_virgl_resource *
-@@ -341,7 +342,7 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
+@@ -341,7 +345,7 @@ static void virgl_cmd_create_resource_2d(VirtIOGPU *g,
      res->base.format = c2d.format;
      res->base.resource_id = c2d.resource_id;
      res->base.dmabuf_fd = -1;
@@ -191,7 +681,7 @@ index 9bda57242..27926487f 100644
  
      args.handle = c2d.resource_id;
      args.target = 2;
-@@ -389,7 +390,7 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
+@@ -389,7 +393,7 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
      res->base.format = c3d.format;
      res->base.resource_id = c3d.resource_id;
      res->base.dmabuf_fd = -1;
@@ -200,23 +690,17 @@ index 9bda57242..27926487f 100644
  
      args.handle = c3d.resource_id;
      args.target = c3d.target;
-@@ -430,9 +431,22 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
+@@ -430,7 +434,7 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
      if (res_iovs != NULL && num_iovs != 0) {
          virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
      }
+-    {
 +    if (res->ever_scanned_out) {
-+        struct virgl_renderer_resource_info tex_info = {};
-+        if (virgl_renderer_resource_get_info(res->base.resource_id, &tex_info) == 0 &&
-+            tex_info.tex_id != 0) {
-+            int max_out = g->parent_obj.conf.max_outputs;
-+            for (int out_i = 0; out_i < max_out; out_i++) {
-+                QemuConsole *con = g->parent_obj.scanout[out_i].con;
-+                if (con) {
-+                    qemu_console_gl_release_texture(con, tex_info.tex_id);
-+                }
-+            }
-+        }
-+    }
+         struct virgl_renderer_resource_info tex_info = {};
+         if (virgl_renderer_resource_get_info(res->base.resource_id, &tex_info) == 0 &&
+             tex_info.tex_id != 0) {
+@@ -445,7 +449,7 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
+     }
      virgl_renderer_resource_unref(res->base.resource_id);
  
 -    QTAILQ_REMOVE(&g->reslist, &res->base, next);
@@ -224,7 +708,7 @@ index 9bda57242..27926487f 100644
  
      g_free(res);
  
-@@ -586,9 +600,13 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
+@@ -599,9 +603,13 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
                                               &cmd->error)) {
              return;
          }
@@ -239,7 +723,62 @@ index 9bda57242..27926487f 100644
          qemu_console_gl_scanout_texture(
              g->parent_obj.scanout[ss.scanout_id].con, info.tex_id,
              info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
-@@ -900,7 +918,7 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
+@@ -633,18 +641,39 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
+         return;
+     }
+ 
+-    buf = g_try_malloc(cs.size);
+-    if (!buf && cs.size) {
+-        cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+-        return;
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++    if (cs.size &&
++        cmd->elem.out_num == 1 &&
++        cmd->elem.out_sg[0].iov_len >= sizeof(cs) + cs.size) {
++        void *direct = (uint8_t *)cmd->elem.out_sg[0].iov_base + sizeof(cs);
++        if (((uintptr_t)direct & 3u) == 0) {
++            if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++                g->stats.req_3d++;
++                g->stats.bytes_3d += cs.size;
++            }
++            virgl_renderer_submit_cmd(direct, cs.hdr.ctx_id, cs.size / 4);
++            return;
++        }
+     }
++
++    if (cs.size > gl->submit_buf_cap) {
++        size_t new_cap = MAX((size_t)cs.size, gl->submit_buf_cap ? gl->submit_buf_cap * 2 : 65536u);
++        void *nb = g_try_realloc(gl->submit_buf, new_cap);
++        if (!nb) {
++            cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
++            return;
++        }
++        gl->submit_buf = nb;
++        gl->submit_buf_cap = new_cap;
++    }
++    buf = cs.size ? gl->submit_buf : NULL;
+     s = iov_to_buf(cmd->elem.out_sg, cmd->elem.out_num,
+                    sizeof(cs), buf, cs.size);
+     if (s != cs.size) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: size mismatch (%zd/%d)",
+                       __func__, s, cs.size);
+         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+-        goto out;
++        return;
+     }
+ 
+     if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+@@ -653,9 +682,6 @@ static void virgl_cmd_submit_3d(VirtIOGPU *g,
+     }
+ 
+     virgl_renderer_submit_cmd(buf, cs.hdr.ctx_id, cs.size / 4);
+-
+-out:
+-    g_free(buf);
+ }
+ 
+ static void virgl_cmd_transfer_to_host_2d(VirtIOGPU *g,
+@@ -913,7 +939,7 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
      res->base.dmabuf_fd = info.fd;
  
      /* Now live, cleaned up in virtio_gpu_virgl_resource_unref */
@@ -248,7 +787,7 @@ index 9bda57242..27926487f 100644
      g_steal_pointer(&res);
  }
  
-@@ -1041,30 +1059,40 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+@@ -1054,30 +1080,40 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
  
      VIRTIO_GPU_FILL_CMD(cmd->cmd_hdr);
  
@@ -290,15 +829,19 @@ index 9bda57242..27926487f 100644
          virgl_cmd_transfer_from_host_3d(g, cmd);
          break;
      case VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING:
-@@ -1074,12 +1102,15 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+@@ -1087,12 +1123,19 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
          virgl_resource_detach_backing(g, cmd);
          break;
      case VIRTIO_GPU_CMD_SET_SCANOUT:
-+        virgl_renderer_force_ctx_0();
++        if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
++            virgl_renderer_force_ctx_0();
++        }
          virgl_cmd_set_scanout(g, cmd);
          break;
      case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
-+        virgl_renderer_force_ctx_0();
++        if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
++            virgl_renderer_force_ctx_0();
++        }
          virgl_cmd_resource_flush(g, cmd);
          break;
      case VIRTIO_GPU_CMD_RESOURCE_UNREF:
@@ -306,7 +849,7 @@ index 9bda57242..27926487f 100644
          virgl_cmd_resource_unref(g, cmd, &cmd_suspended);
          break;
      case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
-@@ -1104,6 +1135,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+@@ -1117,15 +1160,19 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
          break;
  #if VIRGL_VERSION_MAJOR >= 1
      case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB:
@@ -314,7 +857,11 @@ index 9bda57242..27926487f 100644
          virgl_cmd_resource_create_blob(g, cmd);
          break;
      case VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB:
-@@ -1113,6 +1145,7 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
++        virgl_renderer_force_ctx_0();
+         virgl_cmd_resource_map_blob(g, cmd);
+         break;
+     case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
++        virgl_renderer_force_ctx_0();
          virgl_cmd_resource_unmap_blob(g, cmd, &cmd_suspended);
          break;
      case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
@@ -322,15 +869,64 @@ index 9bda57242..27926487f 100644
          virgl_cmd_set_scanout_blob(g, cmd);
          break;
  #endif
-@@ -1245,6 +1278,7 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+@@ -1234,6 +1281,11 @@ void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g)
+     struct virtio_gpu_virgl_context_fence *f;
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
  
-     QSLIST_MOVE_ATOMIC(&async_fenceq, &gl->async_fenceq);
++    qemu_spin_lock(&gl->async_fence_lock);
++    gl->async_fence_ring_head = 0;
++    gl->async_fence_ring_tail = 0;
++    qemu_spin_unlock(&gl->async_fence_lock);
++
+     while (!QSLIST_EMPTY(&gl->async_fenceq)) {
+         f = QSLIST_FIRST(&gl->async_fenceq);
+ 
+@@ -1256,6 +1308,44 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+         return;
+     }
  
 +    g->defer_ctrl_notify = true;
-     while (!QSLIST_EMPTY(&async_fenceq)) {
-         f = QSLIST_FIRST(&async_fenceq);
++    if (gl->async_fence_ring) {
++        for (;;) {
++            struct virtio_gpu_virgl_context_fence rf;
++            bool have = false;
++            qemu_spin_lock(&gl->async_fence_lock);
++            if (gl->async_fence_ring_tail != gl->async_fence_ring_head) {
++                rf = gl->async_fence_ring[gl->async_fence_ring_tail];
++                gl->async_fence_ring_tail =
++                    (gl->async_fence_ring_tail + 1) % gl->async_fence_ring_cap;
++                have = true;
++            }
++            qemu_spin_unlock(&gl->async_fence_lock);
++            if (!have) {
++                break;
++            }
++            QTAILQ_FOREACH_SAFE(cmd, &g->fenceq, next, tmp) {
++                if (cmd->cmd_hdr.fence_id > rf.fence_id) {
++                    continue;
++                }
++                if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) {
++                    if (cmd->cmd_hdr.ring_idx != rf.ring_idx ||
++                        cmd->cmd_hdr.ctx_id != rf.ctx_id) {
++                        continue;
++                    }
++                }
++                virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
++                QTAILQ_REMOVE(&g->fenceq, cmd, next);
++                g_free(cmd);
++            }
++            trace_virtio_gpu_fence_resp(rf.fence_id);
++            g->inflight--;
++            if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++                trace_virtio_gpu_dec_inflight_fences(g->inflight);
++            }
++        }
++    }
++
+     QSLIST_MOVE_ATOMIC(&async_fenceq, &gl->async_fenceq);
  
-@@ -1278,6 +1312,8 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
+     while (!QSLIST_EMPTY(&async_fenceq)) {
+@@ -1291,6 +1381,8 @@ static void virtio_gpu_virgl_async_fence_bh(void *opaque)
              trace_virtio_gpu_dec_inflight_fences(g->inflight);
          }
      }
@@ -339,7 +935,32 @@ index 9bda57242..27926487f 100644
  }
  
  static void
-@@ -1381,6 +1417,26 @@ static void virtio_gpu_print_stats(void *opaque)
+@@ -1300,6 +1392,24 @@ virtio_gpu_virgl_push_async_fence(VirtIOGPU *g, uint32_t ctx_id,
+     struct virtio_gpu_virgl_context_fence *f;
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+ 
++    if (gl->async_fence_ring && gl->async_fence_ring_cap > 0) {
++        bool queued = false;
++        qemu_spin_lock(&gl->async_fence_lock);
++        uint32_t next_head = (gl->async_fence_ring_head + 1) % gl->async_fence_ring_cap;
++        if (next_head != gl->async_fence_ring_tail) {
++            gl->async_fence_ring[gl->async_fence_ring_head].ctx_id = ctx_id;
++            gl->async_fence_ring[gl->async_fence_ring_head].ring_idx = ring_idx;
++            gl->async_fence_ring[gl->async_fence_ring_head].fence_id = fence_id;
++            gl->async_fence_ring_head = next_head;
++            queued = true;
++        }
++        qemu_spin_unlock(&gl->async_fence_lock);
++        if (queued) {
++            qemu_bh_schedule(gl->async_fence_bh);
++            return;
++        }
++    }
++
+     f = g_new(struct virtio_gpu_virgl_context_fence, 1);
+     f->ctx_id = ctx_id;
+     f->ring_idx = ring_idx;
+@@ -1394,6 +1504,31 @@ static void virtio_gpu_print_stats(void *opaque)
      timer_mod(gl->print_stats, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
  }
  
@@ -347,15 +968,20 @@ index 9bda57242..27926487f 100644
 +static int virgl_get_drm_fd(void *opaque)
 +{
 +    (void)opaque;
-+    return qemu_egl_rn_fd >= 0 ? dup(qemu_egl_rn_fd) : -1;
++    return qemu_egl_rn_fd >= 0 ? fcntl(qemu_egl_rn_fd, F_DUPFD_CLOEXEC, 0) : -1;
 +}
 +#endif
 +
 +static void virtio_gpu_virgl_poll_fd_cb(void *opaque)
 +{
 +    VirtIOGPU *g = opaque;
++    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
 +
 +    if (!virtio_gpu_virgl_update_render_state(g)) {
++        if (gl->poll_fd >= 0) {
++            qemu_set_fd_handler(gl->poll_fd, NULL, NULL, NULL);
++            gl->poll_fd = -1;
++        }
 +        return;
 +    }
 +
@@ -366,7 +992,7 @@ index 9bda57242..27926487f 100644
  static void virtio_gpu_fence_poll(void *opaque)
  {
      VirtIOGPU *g = opaque;
-@@ -1390,10 +1446,14 @@ static void virtio_gpu_fence_poll(void *opaque)
+@@ -1403,10 +1538,14 @@ static void virtio_gpu_fence_poll(void *opaque)
          return;
      }
  
@@ -382,7 +1008,7 @@ index 9bda57242..27926487f 100644
      }
  }
  
-@@ -1445,6 +1505,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+@@ -1458,6 +1597,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
      if (qemu_egl_display) {
          virtio_gpu_3d_cbs.version = 4;
          virtio_gpu_3d_cbs.get_egl_display = virgl_get_egl_display;
@@ -392,7 +1018,7 @@ index 9bda57242..27926487f 100644
  #if VIRGL_CHECK_VERSION(1, 1, 2)
          virtio_gpu_3d_cbs.write_fence         = virgl_write_async_fence;
          virtio_gpu_3d_cbs.write_context_fence = virgl_write_async_context_fence;
-@@ -1491,6 +1554,10 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+@@ -1504,6 +1646,10 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
  
      gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                    virtio_gpu_fence_poll, g);
@@ -403,8 +1029,19 @@ index 9bda57242..27926487f 100644
  
      if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
          gl->print_stats = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+@@ -1532,6 +1678,10 @@ bool virtio_gpu_virgl_update_render_state(VirtIOGPU *g)
+ 
+     switch (gl->renderer_state) {
+     case RS_RESET:
++        if (gl->poll_fd >= 0) {
++            qemu_set_fd_handler(gl->poll_fd, NULL, NULL, NULL);
++            gl->poll_fd = -1;
++        }
+         virgl_renderer_force_ctx_0();
+ 
+         if (!virtio_gpu_virgl_reset(g)) {
 diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
-index d479595dd..a960f39fa 100644
+index d479595dd..78867824b 100644
 --- a/hw/display/virtio-gpu.c
 +++ b/hw/display/virtio-gpu.c
 @@ -124,14 +124,27 @@ static void update_cursor(VirtIOGPU *g, struct virtio_gpu_update_cursor *cursor)
@@ -523,6 +1160,15 @@ index d479595dd..a960f39fa 100644
      qemu_cond_destroy(&g->reset_cond);
      virtio_gpu_base_device_unrealize(qdev);
  }
+@@ -1774,6 +1796,8 @@ void virtio_gpu_reset(VirtIODevice *vdev)
+         g->inflight--;
+         g_free(cmd);
+     }
++    g->defer_ctrl_notify = false;
++    g->pending_ctrl_notify = false;
+ 
+     virtio_gpu_base_reset(VIRTIO_GPU_BASE(vdev));
+ }
 diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
 index 1019d6b2e..586cf905e 100644
 --- a/hw/input/virtio-input-hid.c
@@ -544,23 +1190,59 @@ index 1019d6b2e..586cf905e 100644
          }
          break;
      default:
-diff --git a/hw/input/virtio-input.c b/hw/input/virtio-input.c
-index 6494cfbbe..f91d2b14d 100644
---- a/hw/input/virtio-input.c
-+++ b/hw/input/virtio-input.c
-@@ -259,8 +259,8 @@ static void virtio_input_device_realize(DeviceState *dev, Error **errp)
-     assert(vinput->cfg_size <= sizeof(virtio_input_config));
+diff --git a/include/hw/audio/virtio-snd.h b/include/hw/audio/virtio-snd.h
+index e28f1be5d..a2fc3eaad 100644
+--- a/include/hw/audio/virtio-snd.h
++++ b/include/hw/audio/virtio-snd.h
+@@ -133,6 +133,38 @@ struct VirtIOSoundPCM {
+     VirtIOSoundPCMStream **streams;
+ };
  
-     virtio_init(vdev, VIRTIO_ID_INPUT, vinput->cfg_size);
--    vinput->evt = virtio_add_queue(vdev, 64, virtio_input_handle_evt);
--    vinput->sts = virtio_add_queue(vdev, 64, virtio_input_handle_sts);
-+    vinput->evt = virtio_add_queue(vdev, 512, virtio_input_handle_evt);
-+    vinput->sts = virtio_add_queue(vdev, 512, virtio_input_handle_sts);
- }
++#define QP_DSP_MAX_BANDS 4
++#define QP_DSP_MAX_CH    8
++
++typedef struct QpBiquad {
++    float b0, b1, b2, a1, a2;
++    float z1[QP_DSP_MAX_CH];
++    float z2[QP_DSP_MAX_CH];
++} QpBiquad;
++
++typedef struct QpAudioDsp {
++    bool initialized;
++    int profile;
++    int active_profile;
++    int rate;
++    int nbands;
++    QpBiquad bands[QP_DSP_MAX_BANDS];
++    bool comp_enabled;
++    float comp_thresh;
++    float comp_ratio;
++    float comp_makeup;
++    float comp_env;
++    float comp_attack;
++    float comp_release;
++    bool limiter_enabled;
++    int64_t last_poll_ms;
++    int64_t file_mtime_sec;
++    int64_t file_mtime_nsec;
++    uint64_t file_ino;
++    int64_t file_size;
++    const char *profile_file;
++} QpAudioDsp;
++
+ struct VirtIOSoundPCMStream {
+     virtio_snd_pcm_info info;
+     virtio_snd_pcm_set_params params;
+@@ -149,6 +181,7 @@ struct VirtIOSoundPCMStream {
+     QemuMutex queue_mutex;
+     bool active;
+     uint32_t latency_bytes;
++    QpAudioDsp dsp;
+     QSIMPLEQ_HEAD(, VirtIOSoundPCMBuffer) queue;
+ };
  
- static void virtio_input_finalize(Object *obj)
 diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
-index 220231ec9..1460d1757 100644
+index 220231ec9..55569b490 100644
 --- a/include/hw/virtio/virtio-gpu.h
 +++ b/include/hw/virtio/virtio-gpu.h
 @@ -200,12 +200,15 @@ struct VirtIOGPU {
@@ -579,7 +1261,7 @@ index 220231ec9..1460d1757 100644
  
      uint32_t inflight;
      struct {
-@@ -258,6 +261,7 @@ struct VirtIOGPUGL {
+@@ -258,11 +261,20 @@ struct VirtIOGPUGL {
  
      QEMUTimer *fence_poll;
      QEMUTimer *print_stats;
@@ -587,7 +1269,20 @@ index 220231ec9..1460d1757 100644
  
      QEMUBH *cmdq_resume_bh;
  
-@@ -337,6 +341,9 @@ void virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+     QEMUBH *async_fence_bh;
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
++    struct virtio_gpu_virgl_context_fence *async_fence_ring;
++    uint32_t async_fence_ring_cap;
++    uint32_t async_fence_ring_head;
++    uint32_t async_fence_ring_tail;
++    QemuSpin async_fence_lock;
++
++    void *submit_buf;
++    size_t submit_buf_cap;
+ 
+     MemoryRegion hostmem_background;
+     void *hostmem_mmap;
+@@ -337,6 +349,9 @@ void virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
  /* virtio-gpu.c */
  struct virtio_gpu_simple_resource *
  virtio_gpu_find_resource(VirtIOGPU *g, uint32_t resource_id);
@@ -597,57 +1292,13 @@ index 220231ec9..1460d1757 100644
  
  void virtio_gpu_ctrl_response(VirtIOGPU *g,
                                struct virtio_gpu_ctrl_command *cmd,
-diff --git a/include/ui/console.h b/include/ui/console.h
-index 363495694..0caaf0cda 100644
---- a/include/ui/console.h
-+++ b/include/ui/console.h
-@@ -232,6 +232,9 @@ typedef struct DisplayChangeListenerOps {
-     /* optional */
-     void (*dpy_gl_release_dmabuf)(DisplayChangeListener *dcl,
-                                   QemuDmaBuf *dmabuf);
-+    /* optional */
-+    void (*dpy_gl_release_texture)(DisplayChangeListener *dcl,
-+                                   uint32_t tex_id);
-     /* required if GL */
-     void (*dpy_gl_update)(DisplayChangeListener *dcl,
-                           uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-@@ -311,6 +314,8 @@ void qemu_console_gl_cursor_position(QemuConsole *con,
-                                      uint32_t pos_x, uint32_t pos_y);
- void qemu_console_gl_release_dmabuf(QemuConsole *con,
-                                     QemuDmaBuf *dmabuf);
-+void qemu_console_gl_release_texture(QemuConsole *con,
-+                                     uint32_t tex_id);
- void qemu_console_gl_update(QemuConsole *con,
-                             uint32_t x, uint32_t y, uint32_t w, uint32_t h);
- 
 diff --git a/include/ui/input.h b/include/ui/input.h
-index a1560cac0..038c173da 100644
+index 7d9f927d4..038c173da 100644
 --- a/include/ui/input.h
 +++ b/include/ui/input.h
-@@ -77,6 +77,9 @@ bool qemu_input_is_absolute(const QemuConsole *con);
- int qemu_input_scale_axis(int value,
-                           int min_in, int max_in,
-                           int min_out, int max_out);
-+int qemu_input_scale_axis_f64(double value,
-+                              int min_in, int max_in,
-+                              int min_out, int max_out);
- void qemu_input_queue_rel(QemuConsole *src, InputAxis axis, int value);
- void qemu_input_queue_abs(QemuConsole *src, InputAxis axis, int value,
-                           int min_in, int max_in);
-@@ -85,12 +88,18 @@ void qemu_input_queue_mtt(QemuConsole *src, InputMultiTouchType type, int slot,
- void qemu_input_queue_mtt_abs(QemuConsole *src, InputAxis axis, int value,
-                               int min_in, int max_in,
-                               int slot, int tracking_id);
-+void qemu_input_queue_mtt_abs_f64(QemuConsole *src, InputAxis axis, double value,
-+                                  int min_in, int max_in,
-+                                  int slot, int tracking_id);
- 
- /* Touch devices */
- typedef struct touch_slot {
--    int x;
--    int y;
-+    double x;
-+    double y;
+@@ -97,6 +97,9 @@ typedef struct touch_slot {
+     double x;
+     double y;
      int tracking_id;
 +    int last_abs_x;
 +    int last_abs_y;
@@ -655,37 +1306,24 @@ index a1560cac0..038c173da 100644
  } touch_slot;
  
  void qemu_input_touch_event(QemuConsole *con,
-diff --git a/ui/console.c b/ui/console.c
-index a8a2a247d..cf20d858b 100644
---- a/ui/console.c
-+++ b/ui/console.c
-@@ -1051,6 +1051,26 @@ void qemu_console_gl_release_dmabuf(QemuConsole *con,
+diff --git a/system/physmem.c b/system/physmem.c
+index c21ea9291..f43c0acfd 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -1732,6 +1732,13 @@ static void *file_ram_alloc(RAMBlock *block,
+         return NULL;
      }
- }
- 
-+void qemu_console_gl_release_texture(QemuConsole *con,
-+                                     uint32_t tex_id)
-+{
-+    DisplayState *s = con->ds;
-+    DisplayChangeListener *dcl;
-+
-+    if (!tex_id) {
-+        return;
+     block->mr->align = MAX(block->page_size, block->mr->align);
++#if defined(__linux__) && defined(__x86_64__)
++    /* Align >= 2 MiB non-hugetlb mappings to PMD size so shmem THP can map 2 MiB pages. */
++    if (block->page_size < (2ULL << 20) && memory >= (2ULL << 20) &&
++        (offset % (2ULL << 20)) == 0) {
++        block->mr->align = MAX(block->mr->align, 2ULL << 20);
 +    }
-+
-+    QLIST_FOREACH(dcl, &s->listeners, next) {
-+        if (con != dcl->con) {
-+            continue;
-+        }
-+        if (dcl->ops->dpy_gl_release_texture) {
-+            dcl->ops->dpy_gl_release_texture(dcl, tex_id);
-+        }
-+    }
-+}
-+
- void qemu_console_gl_update(QemuConsole *con,
-                             uint32_t x, uint32_t y, uint32_t w, uint32_t h)
- {
++#endif
+ #if defined(__s390x__)
+     if (kvm_enabled()) {
+         block->mr->align = MAX(block->mr->align, QEMU_VMALLOC_ALIGN);
 diff --git a/ui/dbus-console.c b/ui/dbus-console.c
 index e1ac06814..4026c93d4 100644
 --- a/ui/dbus-console.c
@@ -712,73 +1350,47 @@ index e1ac06814..4026c93d4 100644
                   "width", width,
                   "height", height,
 diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
-index 2e2f6ba41..877613d1f 100644
+index 632463dd1..f9c7798ff 100644
 --- a/ui/dbus-listener.c
 +++ b/ui/dbus-listener.c
-@@ -88,6 +88,24 @@ struct _DBusDisplayListener {
-     QemuDBusDisplay1ListenerUnixScanoutDMABUF2 *scanout_dmabuf_v2_proxy;
- #endif
- 
-+#if defined(CONFIG_OPENGL) && defined(CONFIG_GBM)
-+#define DBUS_DMABUF_CACHE_SIZE 16
-+    struct {
-+        uint32_t tex_id;
-+        uint32_t w, h, backing_w, backing_h, x, y;
+@@ -93,11 +93,17 @@ struct _DBusDisplayListener {
+     struct {
+         uint32_t tex_id;
+         uint32_t w, h, backing_w, backing_h, x, y;
 +        uint32_t fourcc;
 +        uint64_t modifier;
-+        bool y0_top;
-+        QemuDmaBuf *dmabuf;
-+        uint64_t last_used;
-+    } dmabuf_cache[DBUS_DMABUF_CACHE_SIZE];
-+    uint64_t dmabuf_cache_seq;
+         bool y0_top;
+         QemuDmaBuf *dmabuf;
+         uint64_t last_used;
+     } dmabuf_cache[DBUS_DMABUF_CACHE_SIZE];
+     uint64_t dmabuf_cache_seq;
 +    uint32_t last_emitted_tex_id;
 +    uint32_t last_w, last_h, last_bw, last_bh, last_x, last_y;
 +    bool last_y0_top;
 +    bool gl_flushed_for_scanout;
-+#endif
-+
-     guint dbus_filter;
-     guint32 display_serial_to_discard;
-     guint32 cursor_serial_to_discard;
-@@ -115,14 +133,85 @@ static void ddl_discard_cursor_messages(DBusDisplayListener *ddl)
- }
+ #endif
  
- #ifdef CONFIG_OPENGL
-+#ifdef CONFIG_GBM
-+static void dbus_dmabuf_cache_clear(DBusDisplayListener *ddl)
-+{
-+    for (int i = 0; i < DBUS_DMABUF_CACHE_SIZE; i++) {
-+        if (ddl->dmabuf_cache[i].dmabuf) {
-+            qemu_dmabuf_close(ddl->dmabuf_cache[i].dmabuf);
-+            qemu_dmabuf_free(ddl->dmabuf_cache[i].dmabuf);
-+            ddl->dmabuf_cache[i].dmabuf = NULL;
-+        }
-+        ddl->dmabuf_cache[i].tex_id = 0;
-+        ddl->dmabuf_cache[i].last_used = 0;
-+    }
+     guint dbus_filter;
+@@ -139,6 +145,8 @@ static void dbus_dmabuf_cache_clear(DBusDisplayListener *ddl)
+         ddl->dmabuf_cache[i].tex_id = 0;
+         ddl->dmabuf_cache[i].last_used = 0;
+     }
 +    ddl->last_emitted_tex_id = 0;
 +    ddl->gl_flushed_for_scanout = false;
-+}
-+
-+static void dbus_release_texture(DisplayChangeListener *dcl, uint32_t tex_id)
-+{
-+    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
-+    for (int i = 0; i < DBUS_DMABUF_CACHE_SIZE; i++) {
-+        if (ddl->dmabuf_cache[i].dmabuf && ddl->dmabuf_cache[i].tex_id == tex_id) {
-+            qemu_dmabuf_close(ddl->dmabuf_cache[i].dmabuf);
-+            qemu_dmabuf_free(ddl->dmabuf_cache[i].dmabuf);
-+            ddl->dmabuf_cache[i].dmabuf = NULL;
-+            ddl->dmabuf_cache[i].tex_id = 0;
-+            ddl->dmabuf_cache[i].last_used = 0;
-+        }
-+    }
+ }
+ 
+ static void dbus_release_texture(DisplayChangeListener *dcl, uint32_t tex_id)
+@@ -153,9 +161,47 @@ static void dbus_release_texture(DisplayChangeListener *dcl, uint32_t tex_id)
+             ddl->dmabuf_cache[i].last_used = 0;
+         }
+     }
 +    if (ddl->last_emitted_tex_id == tex_id) {
 +        ddl->last_emitted_tex_id = 0;
 +        ddl->gl_flushed_for_scanout = false;
 +    }
-+}
-+#endif
-+
+ }
+ #endif
+ 
 +static void dbus_send_no_reply(GDBusProxy *proxy,
 +                               const char *method,
 +                               GVariant *params,
@@ -816,10 +1428,8 @@ index 2e2f6ba41..877613d1f 100644
  static void dbus_scanout_disable(DisplayChangeListener *dcl)
  {
      DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
- 
-+#ifdef CONFIG_GBM
-+    dbus_dmabuf_cache_clear(ddl);
-+#endif
+@@ -165,8 +211,7 @@ static void dbus_scanout_disable(DisplayChangeListener *dcl)
+ #endif
      ddl_discard_display_messages(ddl);
  
 -    qemu_dbus_display1_listener_call_disable(
@@ -828,7 +1438,7 @@ index 2e2f6ba41..877613d1f 100644
  }
  
  #ifdef WIN32
-@@ -209,27 +298,16 @@ fail:
+@@ -253,27 +298,16 @@ fail:
  }
  #endif /* WIN32 */
  
@@ -857,7 +1467,7 @@ index 2e2f6ba41..877613d1f 100644
      success = qemu_dbus_display1_listener_win32_d3d11_call_update_texture2d_finish(
          ddl->d3d11_proxy, res, &gerr);
      if (!success) {
-@@ -239,7 +317,6 @@ static void dbus_update_gl_cb(GObject *source_object,
+@@ -283,7 +317,6 @@ static void dbus_update_gl_cb(GObject *source_object,
      if (!d3d_texture2d_acquire0(ddl->d3d_texture, &err)) {
          error_report_err(err);
      }
@@ -865,7 +1475,7 @@ index 2e2f6ba41..877613d1f 100644
  
      qemu_console_hw_gl_block(ddl->dcl.con, false);
      g_object_unref(ddl);
-@@ -255,15 +332,16 @@ static void dbus_call_update_gl(DisplayChangeListener *dcl,
+@@ -299,15 +332,17 @@ static void dbus_call_update_gl(DisplayChangeListener *dcl,
  
      trace_dbus_update_gl(x, y, w, h);
  
@@ -881,6 +1491,7 @@ index 2e2f6ba41..877613d1f 100644
 +    if (ddl->gl_flushed_for_scanout) {
 +        ddl->gl_flushed_for_scanout = false;
 +    } else {
++        ddl_discard_display_messages(ddl);
 +        glFlush();
 +    }
 +    dbus_send_no_reply(G_DBUS_PROXY(ddl->proxy), "UpdateDMABUF",
@@ -890,7 +1501,7 @@ index 2e2f6ba41..877613d1f 100644
  #endif
  
  #ifdef WIN32
-@@ -324,11 +402,11 @@ static void dbus_scanout_dmabuf_v1(DBusDisplayListener *ddl,
+@@ -368,11 +403,11 @@ static void dbus_scanout_dmabuf_v1(DBusDisplayListener *ddl,
      y0_top = qemu_dmabuf_get_y0_top(dmabuf);
  
      /* FIXME: add missing x/y/w/h support */
@@ -907,7 +1518,7 @@ index 2e2f6ba41..877613d1f 100644
  }
  
  static void dbus_scanout_dmabuf_v2(DBusDisplayListener *ddl,
-@@ -389,10 +467,13 @@ static void dbus_scanout_dmabuf_v2(DBusDisplayListener *ddl,
+@@ -433,17 +468,18 @@ static void dbus_scanout_dmabuf_v2(DBusDisplayListener *ddl,
      }
      fd = g_variant_new_array(G_VARIANT_TYPE_HANDLE, fd_handles, num_fds);
  
@@ -924,31 +1535,38 @@ index 2e2f6ba41..877613d1f 100644
 +        fd_list);
  }
  
- static void dbus_scanout_dmabuf(DisplayChangeListener *dcl,
-@@ -592,23 +673,104 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
-     trace_dbus_scanout_texture(tex_id, backing_y_0_top,
-                                backing_width, backing_height, x, y, w, h);
- #ifdef CONFIG_GBM
--    g_autoptr(QemuDmaBuf) dmabuf = NULL;
-+    DBusDisplayListener *ddl_gl = container_of(dcl, DBusDisplayListener, dcl);
-     int fd[DMABUF_MAX_PLANES], num_planes;
-     uint32_t offset[DMABUF_MAX_PLANES], stride[DMABUF_MAX_PLANES], fourcc;
-     uint64_t modifier;
-+    int slot = -1;
-+    int evict_idx = 0;
-+    uint64_t oldest = UINT64_MAX;
+-static void dbus_scanout_dmabuf(DisplayChangeListener *dcl,
+-                                QemuDmaBuf *dmabuf)
++static void dbus_scanout_dmabuf_emit(DBusDisplayListener *ddl,
++                                     QemuDmaBuf *dmabuf)
+ {
+-    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+-
+     if (ddl->scanout_dmabuf_v2_proxy) {
+         dbus_scanout_dmabuf_v2(ddl, dmabuf);
+     } else {
+@@ -455,6 +491,17 @@ static void dbus_scanout_dmabuf(DisplayChangeListener *dcl,
+         dbus_scanout_dmabuf_v1(ddl, dmabuf);
+     }
+ }
++
++static void dbus_scanout_dmabuf(DisplayChangeListener *dcl,
++                                QemuDmaBuf *dmabuf)
++{
++    DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
++
++    /* Direct blob scanout invalidates cached texture-ID suppression. */
++    ddl->last_emitted_tex_id = 0;
++    ddl->gl_flushed_for_scanout = false;
++    dbus_scanout_dmabuf_emit(ddl, dmabuf);
++}
+ #endif /* GBM */
+ #endif /* OPENGL */
  
-     assert(tex_id);
-+    for (int i = 0; i < DBUS_DMABUF_CACHE_SIZE; i++) {
-+        if (ddl_gl->dmabuf_cache[i].dmabuf && ddl_gl->dmabuf_cache[i].tex_id == tex_id) {
-+            if (ddl_gl->dmabuf_cache[i].w == w &&
-+                ddl_gl->dmabuf_cache[i].h == h &&
-+                ddl_gl->dmabuf_cache[i].backing_w == backing_width &&
-+                ddl_gl->dmabuf_cache[i].backing_h == backing_height &&
-+                ddl_gl->dmabuf_cache[i].x == x &&
-+                ddl_gl->dmabuf_cache[i].y == y &&
-+                ddl_gl->dmabuf_cache[i].y0_top == backing_y_0_top) {
-+                ddl_gl->dmabuf_cache[i].last_used = ++ddl_gl->dmabuf_cache_seq;
+@@ -655,8 +702,29 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
+                 ddl_gl->dmabuf_cache[i].y == y &&
+                 ddl_gl->dmabuf_cache[i].y0_top == backing_y_0_top) {
+                 ddl_gl->dmabuf_cache[i].last_used = ++ddl_gl->dmabuf_cache_seq;
 +                if (ddl_gl->last_emitted_tex_id == tex_id &&
 +                    ddl_gl->last_w == w &&
 +                    ddl_gl->last_h == h &&
@@ -961,7 +1579,8 @@ index 2e2f6ba41..877613d1f 100644
 +                    ddl_gl->gl_flushed_for_scanout = false;
 +                    return;
 +                }
-+                glFlush();
+                 glFlush();
+-                dbus_scanout_dmabuf(dcl, ddl_gl->dmabuf_cache[i].dmabuf);
 +                ddl_gl->gl_flushed_for_scanout = true;
 +                ddl_gl->last_emitted_tex_id = tex_id;
 +                ddl_gl->last_w = w;
@@ -971,57 +1590,21 @@ index 2e2f6ba41..877613d1f 100644
 +                ddl_gl->last_x = x;
 +                ddl_gl->last_y = y;
 +                ddl_gl->last_y0_top = backing_y_0_top;
-+                dbus_scanout_dmabuf(dcl, ddl_gl->dmabuf_cache[i].dmabuf);
-+                return;
-+            }
-+            qemu_dmabuf_close(ddl_gl->dmabuf_cache[i].dmabuf);
-+            qemu_dmabuf_free(ddl_gl->dmabuf_cache[i].dmabuf);
-+            ddl_gl->dmabuf_cache[i].dmabuf = NULL;
-+            ddl_gl->dmabuf_cache[i].tex_id = 0;
-+            slot = i;
-+            break;
-+        }
-+        if (!ddl_gl->dmabuf_cache[i].dmabuf && slot < 0) {
-+            slot = i;
-+        } else if (ddl_gl->dmabuf_cache[i].last_used < oldest) {
-+            oldest = ddl_gl->dmabuf_cache[i].last_used;
-+            evict_idx = i;
-+        }
-+    }
-+
-     if (!egl_dmabuf_export_texture(tex_id, fd, (EGLint *)offset, (EGLint *)stride,
-                                    (EGLint *)&fourcc, &num_planes, &modifier)) {
-         error_report("%s: failed to export dmabuf for texture", __func__);
-         return;
-     }
--    dmabuf = qemu_dmabuf_new(w, h, offset, stride, x, y, backing_width,
--                             backing_height, fourcc, modifier, fd, num_planes,
--                             false, backing_y_0_top);
--
-+    if (slot < 0) {
-+        slot = evict_idx;
-+        if (ddl_gl->dmabuf_cache[slot].dmabuf) {
-+            qemu_dmabuf_close(ddl_gl->dmabuf_cache[slot].dmabuf);
-+            qemu_dmabuf_free(ddl_gl->dmabuf_cache[slot].dmabuf);
-+            ddl_gl->dmabuf_cache[slot].dmabuf = NULL;
-+        }
-+    }
-+    QemuDmaBuf *dmabuf = qemu_dmabuf_new(w, h, offset, stride, x, y, backing_width,
-+                                         backing_height, fourcc, modifier, fd, num_planes,
-+                                         false, backing_y_0_top);
-+    ddl_gl->dmabuf_cache[slot].tex_id = tex_id;
-+    ddl_gl->dmabuf_cache[slot].w = w;
-+    ddl_gl->dmabuf_cache[slot].h = h;
-+    ddl_gl->dmabuf_cache[slot].backing_w = backing_width;
-+    ddl_gl->dmabuf_cache[slot].backing_h = backing_height;
-+    ddl_gl->dmabuf_cache[slot].x = x;
-+    ddl_gl->dmabuf_cache[slot].y = y;
++                dbus_scanout_dmabuf_emit(ddl_gl, ddl_gl->dmabuf_cache[i].dmabuf);
+                 return;
+             }
+             qemu_dmabuf_close(ddl_gl->dmabuf_cache[i].dmabuf);
+@@ -697,11 +765,22 @@ static void dbus_scanout_texture(DisplayChangeListener *dcl,
+     ddl_gl->dmabuf_cache[slot].backing_h = backing_height;
+     ddl_gl->dmabuf_cache[slot].x = x;
+     ddl_gl->dmabuf_cache[slot].y = y;
 +    ddl_gl->dmabuf_cache[slot].fourcc = fourcc;
 +    ddl_gl->dmabuf_cache[slot].modifier = modifier;
-+    ddl_gl->dmabuf_cache[slot].y0_top = backing_y_0_top;
-+    ddl_gl->dmabuf_cache[slot].dmabuf = dmabuf;
-+    ddl_gl->dmabuf_cache[slot].last_used = ++ddl_gl->dmabuf_cache_seq;
-+    glFlush();
+     ddl_gl->dmabuf_cache[slot].y0_top = backing_y_0_top;
+     ddl_gl->dmabuf_cache[slot].dmabuf = dmabuf;
+     ddl_gl->dmabuf_cache[slot].last_used = ++ddl_gl->dmabuf_cache_seq;
+     glFlush();
+-    dbus_scanout_dmabuf(dcl, dmabuf);
 +    ddl_gl->gl_flushed_for_scanout = true;
 +    ddl_gl->last_emitted_tex_id = tex_id;
 +    ddl_gl->last_w = w;
@@ -1031,30 +1614,55 @@ index 2e2f6ba41..877613d1f 100644
 +    ddl_gl->last_x = x;
 +    ddl_gl->last_y = y;
 +    ddl_gl->last_y0_top = backing_y_0_top;
-     dbus_scanout_dmabuf(dcl, dmabuf);
--    qemu_dmabuf_close(dmabuf);
++    dbus_scanout_dmabuf_emit(ddl_gl, dmabuf);
  #endif
  
  #ifdef WIN32
-@@ -937,6 +1099,7 @@ const DisplayChangeListenerOps dbus_gl_dcl_ops = {
-     .dpy_gl_scanout_dmabuf   = dbus_scanout_dmabuf,
-     .dpy_gl_cursor_dmabuf    = dbus_cursor_dmabuf,
-     .dpy_gl_release_dmabuf   = dbus_release_dmabuf,
-+    .dpy_gl_release_texture  = dbus_release_texture,
- #endif
-     .dpy_gl_cursor_position  = dbus_gl_cursor_position,
-     .dpy_gl_update           = dbus_scanout_update,
-@@ -958,6 +1121,9 @@ dbus_display_listener_dispose(GObject *object)
-     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
+@@ -739,11 +818,23 @@ static void dbus_cursor_dmabuf(DisplayChangeListener *dcl,
+         return;
+     }
  
-     qemu_console_unregister_listener(&ddl->dcl);
-+#if defined(CONFIG_OPENGL) && defined(CONFIG_GBM)
++    EGLContext prev_ctx = eglGetCurrentContext();
++    EGLSurface prev_draw = eglGetCurrentSurface(EGL_DRAW);
++    EGLSurface prev_read = eglGetCurrentSurface(EGL_READ);
++    bool switched_ctx = false;
++
+     ddl_discard_cursor_messages(ddl);
++    if (qemu_egl_rn_ctx != EGL_NO_CONTEXT && prev_ctx != qemu_egl_rn_ctx) {
++        eglMakeCurrent(qemu_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, qemu_egl_rn_ctx);
++        switched_ctx = true;
++    }
+ 
+     egl_dmabuf_import_texture(dmabuf);
+     texture = qemu_dmabuf_get_texture(dmabuf);
+     if (!texture) {
++        if (switched_ctx) {
++            eglMakeCurrent(qemu_egl_display, prev_draw, prev_read, prev_ctx);
++        }
+         return;
+     }
+ 
+@@ -754,6 +845,9 @@ static void dbus_cursor_dmabuf(DisplayChangeListener *dcl,
+     ds = qemu_create_displaysurface(width, height);
+     egl_fb_read(ds, &cursor_fb);
+     egl_fb_destroy(&cursor_fb);
++    if (switched_ctx) {
++        eglMakeCurrent(qemu_egl_display, prev_draw, prev_read, prev_ctx);
++    }
+ 
+     v_data = g_variant_new_from_data(
+         G_VARIANT_TYPE("ay"),
+@@ -953,6 +1047,9 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
+ 
+     trace_dbus_gl_gfx_switch(new_surface);
+ 
++#ifdef CONFIG_GBM
 +    dbus_dmabuf_cache_clear(ddl);
 +#endif
-     g_clear_object(&ddl->conn);
-     g_clear_pointer(&ddl->bus_name, g_free);
-     g_clear_object(&ddl->proxy);
-@@ -1204,6 +1370,7 @@ dbus_filter(GDBusConnection *connection,
+     ddl->ds = new_surface;
+     ddl->ds_share = SHARE_KIND_NONE;
+     if (ddl->ds) {
+@@ -1301,6 +1398,7 @@ dbus_filter(GDBusConnection *connection,
              "Update",
  #ifdef CONFIG_GBM
              "ScanoutDMABUF",
@@ -1125,64 +1733,34 @@ index d689f187c..eb4978757 100644
          }
      }
 diff --git a/ui/input.c b/ui/input.c
-index b82622c86..734d23bd8 100644
+index 4be70d41f..734d23bd8 100644
 --- a/ui/input.c
 +++ b/ui/input.c
-@@ -1,4 +1,5 @@
- #include "qemu/osdep.h"
-+#include <math.h>
- #include "system/system.h"
- #include "qapi/error.h"
- #include "qapi/qapi-commands-ui.h"
-@@ -499,6 +500,27 @@ int qemu_input_scale_axis(int value,
-     return ((int64_t)value - min_in) * range_out / range_in + min_out;
- }
- 
-+int qemu_input_scale_axis_f64(double value,
-+                              int min_in, int max_in,
-+                              int min_out, int max_out)
-+{
-+    double range_in = (double)max_in - (double)min_in;
-+    double range_out = (double)max_out - (double)min_out;
-+    int64_t scaled;
-+
-+    if (range_in < 1.0) {
-+        return min_out + (int)(range_out / 2.0);
-+    }
-+    scaled = llround((value - (double)min_in) * range_out / range_in) + min_out;
-+    if (scaled < min_out) {
-+        return min_out;
-+    }
-+    if (scaled > max_out) {
-+        return max_out;
-+    }
-+    return (int)scaled;
-+}
-+
- void qemu_input_queue_rel(QemuConsole *src, InputAxis axis, int value)
- {
-     QemuInputEvent evt = {
-@@ -562,6 +584,33 @@ void qemu_input_queue_mtt_abs(QemuConsole *src, InputAxis axis, int value,
+@@ -584,8 +584,8 @@ void qemu_input_queue_mtt_abs(QemuConsole *src, InputAxis axis, int value,
      qemu_input_event_send(src, &evt);
  }
  
+-void qemu_input_queue_mtt_abs_f64(QemuConsole *src, InputAxis axis, double value,
+-                                  int min_in, int max_in, int slot, int tracking_id)
 +static void qemu_input_queue_mtt_abs_raw(QemuConsole *src, InputAxis axis,
 +                                         int value, int slot, int tracking_id)
-+{
-+    QemuInputEvent evt = {
-+        .type = INPUT_EVENT_KIND_MTT,
-+        .mtt = {
-+            .type = INPUT_MULTI_TOUCH_TYPE_DATA,
-+            .slot = slot,
-+            .tracking_id = tracking_id,
-+            .axis = axis,
+ {
+     QemuInputEvent evt = {
+         .type = INPUT_EVENT_KIND_MTT,
+@@ -594,15 +594,23 @@ void qemu_input_queue_mtt_abs_f64(QemuConsole *src, InputAxis axis, double value
+             .slot = slot,
+             .tracking_id = tracking_id,
+             .axis = axis,
+-            .value = qemu_input_scale_axis_f64(value, min_in, max_in,
+-                                               INPUT_EVENT_ABS_MIN,
+-                                               INPUT_EVENT_ABS_MAX),
 +            .value = value,
-+        }
-+    };
-+
-+    qemu_input_event_send(src, &evt);
-+}
-+
+         }
+     };
+ 
+     qemu_input_event_send(src, &evt);
+ }
+ 
 +void qemu_input_queue_mtt_abs_f64(QemuConsole *src, InputAxis axis, double value,
 +                                  int min_in, int max_in, int slot, int tracking_id)
 +{
@@ -1196,7 +1774,7 @@ index b82622c86..734d23bd8 100644
  void qemu_add_mouse_mode_change_notifier(Notifier *notify)
  {
      notifier_list_add(&mouse_mode_notifiers, notify);
-@@ -633,8 +682,8 @@ void qemu_input_touch_event(QemuConsole *con,
+@@ -674,8 +682,8 @@ void qemu_input_touch_event(QemuConsole *con,
                              Error **errp)
  {
      struct touch_slot *slot;
@@ -1207,7 +1785,7 @@ index b82622c86..734d23bd8 100644
      int i;
  
      if (num_slot >= INPUT_EVENT_SLOTS_MAX) {
-@@ -644,49 +693,81 @@ void qemu_input_touch_event(QemuConsole *con,
+@@ -685,49 +693,81 @@ void qemu_input_touch_event(QemuConsole *con,
          return;
      }
  
@@ -1249,6 +1827,13 @@ index b82622c86..734d23bd8 100644
 +        qemu_input_event_sync();
 +        return;
 +    }
++
++    abs_x = qemu_input_scale_axis_f64(x, 0, width,
++                                      INPUT_EVENT_ABS_MIN,
++                                      INPUT_EVENT_ABS_MAX);
++    abs_y = qemu_input_scale_axis_f64(y, 0, height,
++                                      INPUT_EVENT_ABS_MIN,
++                                      INPUT_EVENT_ABS_MAX);
  
 -        if (update == INPUT_MULTI_TOUCH_TYPE_END) {
 -            slot->tracking_id = -1;
@@ -1256,13 +1841,6 @@ index b82622c86..734d23bd8 100644
 -            needs_sync = true;
 -        } else {
 -            qemu_input_queue_mtt(con, update, i, slot->tracking_id);
-+    abs_x = qemu_input_scale_axis_f64(x, 0, width,
-+                                      INPUT_EVENT_ABS_MIN,
-+                                      INPUT_EVENT_ABS_MAX);
-+    abs_y = qemu_input_scale_axis_f64(y, 0, height,
-+                                      INPUT_EVENT_ABS_MIN,
-+                                      INPUT_EVENT_ABS_MAX);
-+
 +    if (type == INPUT_MULTI_TOUCH_TYPE_BEGIN) {
 +        bool was_inactive = (slot->tracking_id == -1);
 +        slot->tracking_id = (int)num_slot;
@@ -1270,14 +1848,14 @@ index b82622c86..734d23bd8 100644
 +                             num_slot, slot->tracking_id);
 +        if (active_before == 0 && was_inactive) {
              qemu_input_queue_btn(con, INPUT_BUTTON_TOUCH, true);
--            qemu_input_queue_mtt_abs(con,
--                                    INPUT_AXIS_X, (int) slot->x,
--                                    0, width,
--                                    i, slot->tracking_id);
--            qemu_input_queue_mtt_abs(con,
--                                    INPUT_AXIS_Y, (int) slot->y,
--                                    0, height,
--                                    i, slot->tracking_id);
+-            qemu_input_queue_mtt_abs_f64(con,
+-                                         INPUT_AXIS_X, slot->x,
+-                                         0, width,
+-                                         i, slot->tracking_id);
+-            qemu_input_queue_mtt_abs_f64(con,
+-                                         INPUT_AXIS_Y, slot->y,
+-                                         0, height,
+-                                         i, slot->tracking_id);
 -            needs_sync = true;
          }
 +        qemu_input_queue_mtt_abs_raw(con, INPUT_AXIS_X, abs_x,
@@ -1295,13 +1873,13 @@ index b82622c86..734d23bd8 100644
 -        qemu_input_event_sync();
 +    if (slot->tracking_id == -1) {
 +        return;
-     }
++    }
 +
 +    if (slot->has_abs &&
 +        abs_x == slot->last_abs_x &&
 +        abs_y == slot->last_abs_y) {
 +        return;
-+    }
+     }
 +
 +    qemu_input_queue_mtt(con, INPUT_MULTI_TOUCH_TYPE_UPDATE,
 +                         num_slot, slot->tracking_id);
@@ -1321,16 +1899,44 @@ index b82622c86..734d23bd8 100644
  
  void qmp_send_key(KeyValueList *keys, bool has_hold_time, int64_t hold_time,
 diff --git a/util/fdmon-io_uring.c b/util/fdmon-io_uring.c
-index 33e0eec93..6b5a0e379 100644
+index 33e0eec93..380f6bf54 100644
 --- a/util/fdmon-io_uring.c
 +++ b/util/fdmon-io_uring.c
-@@ -510,7 +510,15 @@ bool fdmon_io_uring_setup(AioContext *ctx, Error **errp)
+@@ -395,6 +395,12 @@ static bool fdmon_io_uring_gsource_check(AioContext *ctx)
+      * the main loop can miss completions and sleep in ppoll() until the
+      * next timer fires.
+      */
++#ifdef IORING_SQ_TASKRUN
++    if (ctx->fdmon_io_uring.sq.kflags &&
++        (*ctx->fdmon_io_uring.sq.kflags & IORING_SQ_TASKRUN)) {
++        return true;
++    }
++#endif
+     return io_uring_cq_ready(&ctx->fdmon_io_uring);
+ }
+ 
+@@ -475,7 +481,13 @@ static int fdmon_io_uring_wait(AioContext *ctx, AioHandlerList *ready_list,
+ 
+ static bool fdmon_io_uring_need_wait(AioContext *ctx)
+ {
+-    /* Have io_uring events completed? */
++    /* Have io_uring events completed or pending cooperative task_work? */
++#ifdef IORING_SQ_TASKRUN
++    if (ctx->fdmon_io_uring.sq.kflags &&
++        (*ctx->fdmon_io_uring.sq.kflags & IORING_SQ_TASKRUN)) {
++        return true;
++    }
++#endif
+     if (io_uring_cq_ready(&ctx->fdmon_io_uring)) {
+         return true;
+     }
+@@ -510,7 +522,15 @@ bool fdmon_io_uring_setup(AioContext *ctx, Error **errp)
  
      ctx->io_uring_fd_tag = NULL;
  
-+#ifdef IORING_SETUP_COOP_TASKRUN
++#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
 +    ret = io_uring_queue_init(FDMON_IO_URING_ENTRIES, &ctx->fdmon_io_uring,
-+                              IORING_SETUP_COOP_TASKRUN);
++                              IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
 +    if (ret == -EINVAL) {
 +        ret = io_uring_queue_init(FDMON_IO_URING_ENTRIES, &ctx->fdmon_io_uring, 0);
 +    }

@@ -1305,6 +1305,25 @@ pub fn builtin_preset_catalog() -> &'static [(&'static str, &'static str, &'stat
     ]
 }
 
+pub fn default_preset_catalog_index(package_id: &str, active_scheme_id: &str) -> usize {
+    let catalog = builtin_preset_catalog();
+    if let Some(idx) = catalog.iter().position(|(pkg, _, _)| *pkg == package_id) {
+        return idx;
+    }
+    if active_scheme_id.starts_with("preset_") {
+        if let Some(idx) = catalog
+            .iter()
+            .position(|(pkg, _, _)| format!("preset_{}", pkg.replace('.', "_")) == active_scheme_id)
+        {
+            return idx;
+        }
+    }
+    catalog
+        .iter()
+        .position(|(pkg, _, _)| *pkg == "default")
+        .unwrap_or(0)
+}
+
 pub fn load_builtin_profile(package_id: &str) -> Option<Result<ControlSchemeFile, KeymapError>> {
     builtin_profiles()
         .into_iter()
@@ -1461,6 +1480,35 @@ mod tests {
         assert!(
             validate_script_lines("default", "s1", &["toggleCursor 88 20 100 20".to_string()])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn default_preset_catalog_index_matches_package_and_falls_back_to_default() {
+        let catalog = builtin_preset_catalog();
+        assert_eq!(catalog[0].0, "com.supercell.brawlstars");
+        assert_eq!(catalog[2].0, "com.axlebolt.standoff2");
+        assert_eq!(catalog[10].0, "default");
+
+        assert_eq!(
+            default_preset_catalog_index("com.axlebolt.standoff2", "default"),
+            2
+        );
+        assert_eq!(
+            default_preset_catalog_index("com.supercell.brawlstars", "default"),
+            0
+        );
+        assert_eq!(
+            default_preset_catalog_index("com.unknown.game", "preset_com_axlebolt_standoff2"),
+            2
+        );
+        assert_eq!(
+            default_preset_catalog_index("com.unknown.game", "empty"),
+            10
+        );
+        assert_eq!(
+            default_preset_catalog_index("com.android.launcher3", "empty"),
+            10
         );
     }
 

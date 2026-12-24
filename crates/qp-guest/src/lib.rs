@@ -123,9 +123,8 @@ impl GuestError {
             Self::PathTraversal { .. } => "install.err_invalid_bundle",
             Self::InvalidPath { .. } => "error.invalid_file",
             Self::InsufficientSpace { .. } => "error.disk_full",
-            Self::ClipboardTooLarge { .. }
-            | Self::InvalidTextInput { .. }
-            | Self::ClipboardUnsupported { .. } => "error.invalid_file",
+            Self::ClipboardTooLarge { .. } | Self::InvalidTextInput { .. } => "error.invalid_file",
+            Self::ClipboardUnsupported { .. } => "clipboard.unsupported",
             Self::FfmpegUnavailable | Self::RecorderAlreadyRunning | Self::RecorderFailed { .. } => {
                 "media.record_failed"
             }
@@ -170,6 +169,7 @@ pub fn install_error_i18n_key(kind: InstallErrorKind) -> &'static str {
         InstallErrorKind::SignatureMismatch => "install.err_signature_mismatch",
         InstallErrorKind::VersionDowngrade => "install.err_version_downgrade",
         InstallErrorKind::InsufficientGuestStorage => "install.err_guest_storage",
+        InstallErrorKind::Arm32Unsupported => "install.err_arm32_a17",
         InstallErrorKind::AbiIncompatible => "install.err_abi_incompatible",
         InstallErrorKind::SdkIncompatible => "install.err_sdk_incompatible",
         InstallErrorKind::MissingFeature => "install.err_missing_feature",
@@ -276,6 +276,7 @@ mod tests {
             InstallErrorKind::VersionDowngrade,
             InstallErrorKind::InsufficientGuestStorage,
             InstallErrorKind::AbiIncompatible,
+            InstallErrorKind::Arm32Unsupported,
             InstallErrorKind::SdkIncompatible,
             InstallErrorKind::MissingFeature,
             InstallErrorKind::InvalidArchive,

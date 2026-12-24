@@ -1,6 +1,7 @@
 //! Eco Mode manager with global and per-instance FPS throttling and non-destructive mute state.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use qp_core::models::{EcoModeState, InstanceId};
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,13 @@ impl EcoController {
             .keys()
             .filter_map(|id| self.effective_caps(id).map(|caps| (id.clone(), caps)))
             .collect()
+    }
+
+    /// Returns the minimum interval between presented frames while Eco Mode is active on `id`.
+    pub fn frame_interval(&self, id: &InstanceId) -> Option<Duration> {
+        let caps = self.effective_caps(id)?;
+        caps.eco_active
+            .then(|| Duration::from_secs_f64(1.0 / caps.effective_fps.max(1) as f64))
     }
 
     fn recompute_instance(&mut self, id: &InstanceId) -> Option<InstanceEcoCaps> {

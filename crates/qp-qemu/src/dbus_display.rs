@@ -260,11 +260,12 @@ impl FrameMailbox {
                     let now = Instant::now();
                     if inner
                         .last_paired_at
-                        .is_some_and(|t| now.duration_since(t) > Duration::from_millis(20))
+                        .is_some_and(|t| now.duration_since(t) > Duration::from_millis(8))
                     {
                         inner.pending_paired_updates = 0;
                     }
-                    inner.pending_paired_updates = inner.pending_paired_updates.saturating_add(1);
+                    // Clamp to 1 so rapid back-to-back scanouts never swallow a standalone UpdateDMABUF.
+                    inner.pending_paired_updates = 1;
                     inner.last_paired_at = Some(now);
                 }
                 FrameEvent::SwScanout { .. } => {
@@ -361,6 +362,32 @@ impl FrameMetrics {
             return 0.0;
         }
         f64::from_bits(self.fps_1s_bits.load(Ordering::Relaxed))
+    }
+
+    /// Rolling 1-second guest scanout FPS with immediate expiry of stale timestamps.
+    pub fn fps_1s_live(&self) -> f64 {
+        let last = self.last_frame_ns.load(Ordering::Relaxed);
+        if last == 0 {
+            return 0.0;
+        }
+        let now_ns = self.epoch.elapsed().as_nanos() as u64;
+        if now_ns.saturating_sub(last) > 1_200_000_000 {
+            return 0.0;
+        }
+        let cutoff = Instant::now() - Duration::from_secs(1);
+        let fps = {
+            let mut window = self.window.lock();
+            while let Some(&front) = window.front() {
+                if front < cutoff {
+                    window.pop_front();
+                } else {
+                    break;
+                }
+            }
+            window.len() as f64
+        };
+        self.fps_1s_bits.store(fps.to_bits(), Ordering::Relaxed);
+        fps
     }
 
     pub fn event_counts(&self) -> (u64, u64) {
@@ -840,7 +867,7 @@ impl DbusDisplayClient {
         let listener_thread = std::thread::Builder::new()
             .name("qp-dbus-listener".to_string())
             .spawn(move || {
-                crate::lifecycle::apply_host_thread_tuning(vcpu_count, false, false);
+                crate::lifecycle::apply_host_thread_tuning(vcpu_count, false, true);
                 run_listener_thread(
                     listener_host_end,
                     mailbox,
@@ -998,8 +1025,16 @@ impl Drop for DbusDisplayClient {
 
 fn socket_from_stream(stream: UnixStream) -> QemuResult<gio::Socket> {
     let raw = std::os::fd::IntoRawFd::into_raw_fd(stream);
-    let sock = unsafe { gio::Socket::from_fd(raw) }?;
-    Ok(sock)
+    match unsafe { gio::Socket::from_fd(raw) } {
+        Ok(sock) => Ok(sock),
+        Err(err) => {
+            // SAFETY: ownership was transferred to raw; reclaim and close it on error.
+            unsafe {
+                let _ = nix::libc::close(raw);
+            }
+            Err(err.into())
+        }
+    }
 }
 
 fn query_max_slots(conn: &DBusConnection) -> QemuResult<i32> {
@@ -1242,7 +1277,7 @@ fn handle_listener_v1_call(
                 // VirGL emits ScanoutDMABUF2 and UpdateDMABUF back-to-back per frame; consume the
                 // 1:1 paired update so neither dbus_fps double-counts nor GTK redraws twice, while
                 // keeping standalone in-place UpdateDMABUF frames intact.
-                if !mailbox.consume_paired_update(Duration::from_millis(3)) {
+                if !mailbox.consume_paired_update(Duration::from_millis(8)) {
                     metrics.record_frame(w, h);
                     mailbox.push(FrameEvent::DmabufUpdate);
                 }
@@ -1374,7 +1409,8 @@ impl SwFramebuffer {
         pixman_fmt: u32,
         data: &[u8],
     ) -> bool {
-        if width == 0 || height == 0 || stride == 0 {
+        const MAX_SW_DIM: u32 = 8192;
+        if width == 0 || height == 0 || stride == 0 || width > MAX_SW_DIM || height > MAX_SW_DIM {
             return false;
         }
         let Some(needed) = (width as usize)
@@ -1450,99 +1486,76 @@ fn blit_pixman_to_rgba(
     };
 
     let stride = src_stride as usize;
-    let dst_stride = dst_width as usize * 4;
-    for row in 0..height as usize {
-        let src_row_start = match row.checked_mul(stride) {
-            Some(off) => off,
-            None => return false,
-        };
-        let src_row_end = match src_row_start.checked_add(width as usize * src_bpp) {
-            Some(end) if end <= src.len() => end,
-            _ => return false,
-        };
-        let src_row = &src[src_row_start..src_row_end];
-
-        let dst_row_start = (dst_y as usize + row) * dst_stride + dst_x as usize * 4;
-        let dst_row_end = dst_row_start + width as usize * 4;
-        if dst_row_end > dst.len() {
-            return false;
-        }
-        let dst_row = &mut dst[dst_row_start..dst_row_end];
-
-        for col in 0..width as usize {
-            let s = &src_row[col * src_bpp..(col + 1) * src_bpp];
-            let d = &mut dst_row[col * 4..(col + 1) * 4];
-            match pixman_fmt {
-                PIXMAN_X8R8G8B8 => {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
+    let dst_stride = match (dst_width as usize).checked_mul(4) {
+        Some(v) => v,
+        None => return false,
+    };
+    let row_bytes = match (width as usize).checked_mul(4) {
+        Some(v) => v,
+        None => return false,
+    };
+    let src_row_bytes = match (width as usize).checked_mul(src_bpp) {
+        Some(v) => v,
+        None => return false,
+    };
+    macro_rules! blit_rows {
+        ($pixel:expr) => {
+            for row in 0..height as usize {
+                let Some(src_row_start) = row.checked_mul(stride) else {
+                    return false;
+                };
+                let Some(src_row_end) = src_row_start.checked_add(src_row_bytes) else {
+                    return false;
+                };
+                if src_row_end > src.len() {
+                    return false;
                 }
-                PIXMAN_A8R8G8B8 => {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
+                let src_row = &src[src_row_start..src_row_end];
+                let Some(dy) = (dst_y as usize).checked_add(row) else {
+                    return false;
+                };
+                let Some(dst_row_start) = dy
+                    .checked_mul(dst_stride)
+                    .and_then(|base| base.checked_add((dst_x as usize).saturating_mul(4)))
+                else {
+                    return false;
+                };
+                let Some(dst_row_end) = dst_row_start.checked_add(row_bytes) else {
+                    return false;
+                };
+                if dst_row_end > dst.len() {
+                    return false;
                 }
-                PIXMAN_X8B8G8R8 => {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
+                let dst_row = &mut dst[dst_row_start..dst_row_end];
+                let f: fn(&[u8], &mut [u8]) = $pixel;
+                for (s, d) in src_row.chunks_exact(src_bpp).zip(dst_row.chunks_exact_mut(4)) {
+                    f(s, d);
                 }
-                PIXMAN_A8B8G8R8 => {
-                    d.copy_from_slice(s);
-                }
-                PIXMAN_B8G8R8X8 => {
-                    d[0] = s[1];
-                    d[1] = s[2];
-                    d[2] = s[3];
-                    d[3] = 255;
-                }
-                PIXMAN_B8G8R8A8 => {
-                    d[0] = s[1];
-                    d[1] = s[2];
-                    d[2] = s[3];
-                    d[3] = s[0];
-                }
-                PIXMAN_R8G8B8X8 => {
-                    d[0] = s[3];
-                    d[1] = s[2];
-                    d[2] = s[1];
-                    d[3] = 255;
-                }
-                PIXMAN_R8G8B8A8 => {
-                    d[0] = s[3];
-                    d[1] = s[2];
-                    d[2] = s[1];
-                    d[3] = s[0];
-                }
-                PIXMAN_R8G8B8 => {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-                PIXMAN_B8G8R8 => {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = 255;
-                }
-                PIXMAN_R5G6B5 => {
-                    let px = u16::from_le_bytes([s[0], s[1]]);
-                    let r = ((px >> 11) & 0x1f) as u8;
-                    let g = ((px >> 5) & 0x3f) as u8;
-                    let b = (px & 0x1f) as u8;
-                    d[0] = (r << 3) | (r >> 2);
-                    d[1] = (g << 2) | (g >> 4);
-                    d[2] = (b << 3) | (b >> 2);
-                    d[3] = 255;
-                }
-                _ => return false,
             }
-        }
+        };
+    }
+    match pixman_fmt {
+        PIXMAN_X8R8G8B8 => blit_rows!(|s, d| { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255; }),
+        PIXMAN_A8R8G8B8 => blit_rows!(|s, d| { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3]; }),
+        PIXMAN_X8B8G8R8 => blit_rows!(|s, d| { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255; }),
+        PIXMAN_A8B8G8R8 => blit_rows!(|s, d| { d.copy_from_slice(s); }),
+        PIXMAN_B8G8R8X8 => blit_rows!(|s, d| { d[0] = s[1]; d[1] = s[2]; d[2] = s[3]; d[3] = 255; }),
+        PIXMAN_B8G8R8A8 => blit_rows!(|s, d| { d[0] = s[1]; d[1] = s[2]; d[2] = s[3]; d[3] = s[0]; }),
+        PIXMAN_R8G8B8X8 => blit_rows!(|s, d| { d[0] = s[3]; d[1] = s[2]; d[2] = s[1]; d[3] = 255; }),
+        PIXMAN_R8G8B8A8 => blit_rows!(|s, d| { d[0] = s[3]; d[1] = s[2]; d[2] = s[1]; d[3] = s[0]; }),
+        PIXMAN_R8G8B8 => blit_rows!(|s, d| { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 255; }),
+        PIXMAN_B8G8R8 => blit_rows!(|s, d| { d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255; }),
+        PIXMAN_R5G6B5 => blit_rows!(|s, d| {
+            let px = u16::from_le_bytes([s[0], s[1]]);
+            let r = ((px >> 11) & 0x1f) as u8;
+            let g = ((px >> 5) & 0x3f) as u8;
+            let b = (px & 0x1f) as u8;
+            d[0] = (r << 3) | (r >> 2);
+            d[1] = (g << 2) | (g >> 4);
+            d[2] = (b << 3) | (b >> 2);
+            d[3] = 255;
+        }),
+        _ => return false,
     }
     true
 }
@@ -1720,8 +1733,37 @@ mod tests {
         let mb = FrameMailbox::new();
         mb.push(make_dmabuf(100));
         mb.push(make_dmabuf(200));
-        assert!(mb.consume_paired_update(Duration::from_millis(20)));
+        // Paired updates are clamped to 1 so bursts never trigger cascading double-paints.
         assert!(mb.consume_paired_update(Duration::from_millis(20)));
         assert!(!mb.consume_paired_update(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn frame_metrics_fps_1s_live_counts_above_240_and_starts_at_zero() {
+        let metrics = FrameMetrics::new();
+        assert_eq!(metrics.fps_1s_live(), 0.0);
+
+        for _ in 0..500 {
+            metrics.record_frame(1920, 1440);
+        }
+        assert_eq!(metrics.fps_1s_live(), 500.0);
+        assert_eq!(metrics.fps_1s_fast(), 500.0);
+
+        // Simulate idle longer than the 1.2s decay threshold.
+        metrics.last_frame_ns.store(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(2));
+        let now_ns = metrics.epoch.elapsed().as_nanos() as u64;
+        if now_ns > 1_200_000_000 {
+            assert_eq!(metrics.fps_1s_live(), 0.0);
+        } else {
+            // Shift window timestamps behind cutoff to verify stale expiry deterministically.
+            let stale = Instant::now() - Duration::from_secs(2);
+            let mut w = metrics.window.lock();
+            w.clear();
+            w.push_back(stale);
+            drop(w);
+            metrics.last_frame_ns.store(now_ns, Ordering::Relaxed);
+            assert_eq!(metrics.fps_1s_live(), 0.0);
+        }
     }
 }

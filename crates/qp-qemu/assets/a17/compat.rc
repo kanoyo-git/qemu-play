@@ -1,0 +1,23 @@
+service qp_vhci /system/bin/qp_vhci
+    class hal
+    user bluetooth
+    group bluetooth
+    seclabel u:r:bluetooth:s0
+    disabled
+
+on post-fs-data
+    chown bluetooth bluetooth /dev/vhci
+    chmod 0600 /dev/vhci
+    start qp_vhci
+
+# Delay the host's ready signal until the final framework boot.
+service qp_compat /system/bin/sh /system/etc/.qp_rt/compat.sh
+    class late_start
+    user root
+    group root system shell
+    seclabel u:r:vendor_init:s0
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start qp_compat

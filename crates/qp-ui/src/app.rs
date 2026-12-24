@@ -31,8 +31,8 @@ pub struct LaunchOptions {
     pub open_panel: Option<String>,
 }
 
-pub fn run_provision() -> i32 {
-    let mut inner = match AppStateInner::init(None) {
+pub fn run_provision(id: Option<InstanceId>) -> i32 {
+    let mut inner = match AppStateInner::init(id) {
         Ok(st) => st,
         Err(err) => {
             error!(%err, "failed to initialize QemuPlay state");
@@ -40,15 +40,19 @@ pub fn run_provision() -> i32 {
         }
     };
     let paths = inner.paths.clone();
-    let res = provision_bliss16_gki61(&paths, &InitrdPatchConfig::default(), &mut |p| {
-        info!(stage = ?p.stage, pct = format!("{:.0}%", p.fraction * 100.0), "provisioning");
-    });
+    let mut progress = |p: qp_qemu::provision::ProvisionProgress| {
+        info!(stage = ?p.stage, artifact = %p.artifact, pct = format!("{:.0}%", p.fraction * 100.0), "provisioning");
+    };
+    let res = if inner.active_instance().android_api_level == 37 {
+        qp_qemu::provision::provision_bliss20_gki612(&paths, &mut progress)
+    } else {
+        provision_bliss16_gki61(&paths, &InitrdPatchConfig::default(), &mut progress).map(|_| ())
+    };
     if let Err(err) = res {
         error!(%err, "provisioning failed");
         return 1;
     }
-    let default_id = InstanceId::default_instance();
-    let userdata = paths.instance_userdata_file(&default_id);
+    let userdata = paths.instance_userdata_file(&inner.active_instance_id);
     if !userdata.is_file() {
         if let Err(err) = create_sparse_userdata(&userdata, DEFAULT_USERDATA_SIZE_GB) {
             error!(%err, "failed to create default userdata image");
@@ -116,7 +120,9 @@ pub fn run(opts: LaunchOptions) -> i32 {
             let (needs_setup, open_mgr) = {
                 let st = st_activate.lock();
                 (
-                    st.force_setup || !st.is_provisioned() || !st.global.first_run_completed,
+                    st.force_setup
+                        || (!st.is_provisioned() && st.active_instance().android_api_level != 37)
+                        || !st.global.first_run_completed,
                     st.start_manager,
                 )
             };
@@ -142,14 +148,8 @@ pub fn run(opts: LaunchOptions) -> i32 {
                 if auto_start {
                     let st_boot = Arc::clone(&st_win);
                     glib::timeout_add_local_once(std::time::Duration::from_millis(30), move || {
-                        let mut st = st_boot.lock();
-                        let id = st.active_instance_id.clone();
-                        if !st.running.contains_key(&id) {
-                            if let Err(err) = st.start_instance(&id) {
-                                tracing::error!(%err, "failed to auto-start instance");
-                                st.toast(err, true);
-                            }
-                        }
+                        let id = st_boot.lock().active_instance_id.clone();
+                        AppStateInner::start_instance_async(st_boot, id);
                     });
                 }
                 if open_mgr {

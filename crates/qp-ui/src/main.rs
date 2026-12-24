@@ -213,7 +213,7 @@ fn main() {
         }
     };
     if opts.provision_only {
-        let code = app::run_provision();
+        let code = app::run_provision(opts.instance_id);
         if code != 0 {
             std::process::exit(code);
         }

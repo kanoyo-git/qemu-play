@@ -1,0 +1,38 @@
+
+on early-init
+    setprop persist.sys.usb.config none
+    setprop service.adb.root 0
+    setprop persist.sys.root_access 0
+
+on post-fs-data
+    stop adbd
+    stop adb_root
+    stop console
+    stop console_ttyS0
+    setprop persist.sys.usb.config none
+    setprop service.adb.root 0
+    setprop persist.sys.root_access 0
+
+on boot
+    stop adbd
+    stop adb_root
+    stop console
+    stop console_ttyS0
+
+on property:init.svc.adbd=running
+    stop adbd
+
+on property:init.svc.adbd=restarting
+    stop adbd
+
+on property:init.svc.adb_root=running
+    stop adb_root
+
+on property:init.svc.console_ttyS0=running
+    stop console_ttyS0
+
+on property:sys.boot_completed=1
+    stop adbd
+    stop adb_root
+    stop console
+    stop console_ttyS0

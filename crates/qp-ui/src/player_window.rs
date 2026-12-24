@@ -20,7 +20,7 @@ use gtk4::{
 };
 use qp_core::config::{ShortcutAction, ShortcutConfig};
 use qp_core::i18n::{tr, tr_fmt, Locale};
-use qp_core::models::{AppEntry, AppInstallState, ThemeKind};
+use qp_core::models::{AppEntry, AppInstallState, BootMilestone, InstanceState, PlayerState, ThemeKind};
 use qp_input::macro_engine::PlaybackState;
 use qp_input::qkey::gdk_event_to_canonical;
 use qp_input::sink::GuestOrientation;
@@ -33,7 +33,7 @@ use crate::dialogs;
 use crate::macro_window;
 use crate::multi_instance_window;
 use crate::settings_window;
-use crate::state::{AppState, UiEvent};
+use crate::state::{AppState, AppStateInner, UiEvent};
 use crate::sync_window;
 use crate::viewport::{handle_dropped_files, GuestViewport};
 
@@ -57,7 +57,7 @@ pub(crate) fn compute_window_size_for_guest(
 ) -> (i32, i32) {
     let gw = guest_w.max(1);
     let gh = guest_h.max(1);
-    let (eff_w, eff_h) = if orientation.is_quarter_turn() {
+    let (eff_w, eff_h) = if orientation.is_quarter_turn() && gw > gh {
         (gh, gw)
     } else {
         (gw, gh)
@@ -186,6 +186,9 @@ pub struct PlayerWindow {
     cached_editor_open: Rc<Cell<bool>>,
     cached_escape_exits_fs: Rc<Cell<bool>>,
     cached_shortcuts: Rc<RefCell<Vec<(gdk4::ModifierType, String, ShortcutAction)>>>,
+    syncing_opacity: Rc<Cell<bool>>,
+    syncing_volume: Rc<Cell<bool>>,
+    deferred_persist_source: Rc<RefCell<Option<glib::SourceId>>>,
     shutting_down: Rc<Cell<bool>>,
     shutdown_scrim: GtkBox,
     shutdown_spinner: gtk4::Spinner,
@@ -600,7 +603,7 @@ impl PlayerWindow {
             viewport.set_boot_visible(true);
         }
         center_stack.add_named(&viewport.root, Some("guest"));
-        center_stack.set_visible_child_name("guest");
+        center_stack.set_visible_child_name(if auto_start { "guest" } else { "home" });
 
         center_overlay.set_child(Some(&center_stack));
 
@@ -1031,6 +1034,9 @@ impl PlayerWindow {
             cached_editor_open: cached_ed_close,
             cached_escape_exits_fs: Rc::new(Cell::new(esc_fs)),
             cached_shortcuts: Rc::new(RefCell::new(cached_shortcuts)),
+            syncing_opacity: Rc::new(Cell::new(false)),
+            syncing_volume: Rc::new(Cell::new(false)),
+            deferred_persist_source: Rc::new(RefCell::new(None)),
             shutting_down: Rc::new(Cell::new(false)),
             shutdown_scrim,
             shutdown_spinner,
@@ -1100,9 +1106,9 @@ impl PlayerWindow {
         click.set_propagation_phase(gtk4::PropagationPhase::Capture);
         click.set_button(1);
         let win = self.window.clone();
-        let st_ref = Arc::clone(&self.state);
+        let cached_fs = Rc::clone(&self.cached_fullscreen);
         click.connect_pressed(move |g, _n, x, y| {
-            if win.is_maximized() || st_ref.lock().fullscreen {
+            if win.is_maximized() || cached_fs.get() {
                 return;
             }
             let w = win.width() as f64;
@@ -1243,12 +1249,8 @@ impl PlayerWindow {
                     return glib::Propagation::Stop;
                 }
                 if action == qp_core::models::ExitBehavior::RestartCurrent {
-                    let mut st = pw.state.lock();
-                    let id = st.active_instance_id.clone();
-                    st.stop_instance(&id);
-                    if let Err(err) = st.start_instance(&id) {
-                        st.toast(err, true);
-                    }
+                    let id = pw.state.lock().active_instance_id.clone();
+                    AppStateInner::restart_instance_async(Arc::clone(&pw.state), id);
                     return glib::Propagation::Stop;
                 }
                 pw.begin_async_shutdown();
@@ -1258,7 +1260,7 @@ impl PlayerWindow {
     }
 
     fn sync_viewport_cache(&self) {
-        let (handle, mailbox, metrics, gfx_ready, recording, sl, ed, pl, hw_gl, rec_fps) = {
+        let (handle, mailbox, metrics, gfx_ready, recording, sl, ed, pl, hw_gl, rec_fps, eco_interval) = {
             let st = self.state.lock();
             let inst = st.active_instance();
             let run = st.running.get(&st.active_instance_id);
@@ -1273,8 +1275,10 @@ impl PlayerWindow {
                 st.pointer_locked,
                 inst.graphics.renderer_api.is_hardware(),
                 inst.fps_cap.clamp(15, 60),
+                st.active_eco_frame_interval(),
             )
         };
+        self.viewport.set_eco_frame_interval(eco_interval);
         self.viewport.sync_cached_runtime_state(
             handle,
             mailbox,
@@ -1289,10 +1293,43 @@ impl PlayerWindow {
         );
     }
 
+    fn schedule_deferred_persist(&self) {
+        if let Some(prev) = self.deferred_persist_source.borrow_mut().take() {
+            prev.remove();
+        }
+        let pw = self.clone();
+        let src_slot = Rc::clone(&self.deferred_persist_source);
+        let id = glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            src_slot.borrow_mut().take();
+            pw.state.lock().flush_deferred_persist();
+        });
+        *self.deferred_persist_source.borrow_mut() = Some(id);
+    }
+
+    fn flush_deferred_persist_now(&self) {
+        if let Some(prev) = self.deferred_persist_source.borrow_mut().take() {
+            prev.remove();
+        }
+        self.state.lock().flush_deferred_persist();
+    }
+
+    fn drain_ui_events(&self) {
+        const MAX_EVENTS_PER_DRAIN: usize = 64;
+        let mut processed = 0usize;
+        while processed < MAX_EVENTS_PER_DRAIN {
+            let Ok(ev) = self.ui_rx.try_recv() else {
+                break;
+            };
+            processed += 1;
+            self.handle_ui_event(ev);
+        }
+    }
+
     fn begin_async_shutdown(&self) {
         if self.shutting_down.replace(true) {
             return;
         }
+        self.flush_deferred_persist_now();
         self.viewport.set_aim_locked(false);
         let (running, ui_tx) = {
             let mut st = self.state.lock();
@@ -1325,22 +1362,12 @@ impl PlayerWindow {
         let launch_active = {
             let pw = self.clone();
             Rc::new(move || {
-                let res = {
-                    let mut st = pw.state.lock();
-                    let id = st.active_instance_id.clone();
-                    st.start_instance(&id)
-                };
-                match res {
-                    Ok(()) => {
-                        pw.recovery_banner.set_visible(false);
-                        pw.center_stack.set_visible_child_name("guest");
-                        pw.viewport.set_boot_visible(true);
-                        pw.refresh_sidebar_states();
-                    }
-                    Err(err) => {
-                        pw.state.lock().toast(err, true);
-                    }
-                }
+                let id = pw.state.lock().active_instance_id.clone();
+                pw.recovery_banner.set_visible(false);
+                pw.center_stack.set_visible_child_name("guest");
+                pw.viewport.set_boot_visible(true);
+                AppStateInner::start_instance_async(Arc::clone(&pw.state), id);
+                pw.refresh_sidebar_states();
             })
         };
         {
@@ -1386,38 +1413,30 @@ impl PlayerWindow {
             let pw = self.clone();
             rec_restart_btn.connect_clicked(move |_| {
                 pw.recovery_banner.set_visible(false);
-                let mut st = pw.state.lock();
-                let id = st.active_instance_id.clone();
-                st.stop_instance(&id);
-                if let Err(err) = st.start_instance(&id) {
-                    st.toast(err, true);
-                } else {
-                    drop(st);
-                    pw.center_stack.set_visible_child_name("guest");
-                    pw.viewport.set_boot_visible(true);
-                }
+                let id = pw.state.lock().active_instance_id.clone();
+                pw.center_stack.set_visible_child_name("guest");
+                pw.viewport.set_boot_visible(true);
+                AppStateInner::restart_instance_async(Arc::clone(&pw.state), id);
             });
         }
         {
             let pw = self.clone();
             rec_sw_btn.connect_clicked(move |_| {
                 pw.recovery_banner.set_visible(false);
-                let mut st = pw.state.lock();
-                let id = st.active_instance_id.clone();
-                st.stop_instance(&id);
-                let inst_clone = {
-                    let inst = st.active_instance_mut();
-                    inst.graphics.renderer_api = qp_core::models::RendererMode::Software;
-                    inst.clone()
+                let id = {
+                    let mut st = pw.state.lock();
+                    let id = st.active_instance_id.clone();
+                    let inst_clone = {
+                        let inst = st.active_instance_mut();
+                        inst.graphics.renderer_api = qp_core::models::RendererMode::Software;
+                        inst.clone()
+                    };
+                    st.persist_instance(&inst_clone);
+                    id
                 };
-                st.persist_instance(&inst_clone);
-                if let Err(err) = st.start_instance(&id) {
-                    st.toast(err, true);
-                } else {
-                    drop(st);
-                    pw.center_stack.set_visible_child_name("guest");
-                    pw.viewport.set_boot_visible(true);
-                }
+                pw.center_stack.set_visible_child_name("guest");
+                pw.viewport.set_boot_visible(true);
+                AppStateInner::restart_instance_async(Arc::clone(&pw.state), id);
             });
         }
     }
@@ -1462,6 +1481,9 @@ impl PlayerWindow {
             self.pin_switch.connect_active_notify(move |sw| {
                 let on = sw.is_active();
                 let mut st = st.lock();
+                if st.always_on_top == on {
+                    return;
+                }
                 st.always_on_top = on;
                 let clone = {
                     let inst = st.active_instance_mut();
@@ -1652,15 +1674,29 @@ impl PlayerWindow {
 
         // Volume popover actions.
         {
-            let st = Arc::clone(&self.state);
+            let pw = self.clone();
             let readout = self.vol_readout.clone();
             self.vol_scale.connect_value_changed(move |sc| {
-                let v = sc.value().round() as u8;
+                if pw.syncing_volume.get() {
+                    return;
+                }
+                let v = sc.value().round().clamp(0.0, 100.0) as u8;
                 readout.set_text(&format!("{v}"));
-                let mut st = st.lock();
-                let m = st.muted;
-                let ma = st.mute_all;
-                st.apply_volume(v, m, ma);
+                let changed = {
+                    let mut st = pw.state.lock();
+                    let m = st.muted;
+                    let ma = st.mute_all;
+                    st.apply_volume_live(v, m, ma)
+                };
+                if changed {
+                    pw.schedule_deferred_persist();
+                }
+            });
+        }
+        {
+            let pw = self.clone();
+            vol_pop.connect_closed(move |_| {
+                pw.flush_deferred_persist_now();
             });
         }
         {
@@ -1676,9 +1712,12 @@ impl PlayerWindow {
             });
         }
         {
-            let st = Arc::clone(&self.state);
+            let pw = self.clone();
             self.vol_mute_all_cb.connect_toggled(move |cb| {
-                let mut st = st.lock();
+                if pw.syncing_volume.get() {
+                    return;
+                }
+                let mut st = pw.state.lock();
                 let v = st.volume;
                 let m = st.muted;
                 st.apply_volume(v, m, cb.is_active());
@@ -1700,10 +1739,21 @@ impl PlayerWindow {
         {
             let pw = self.clone();
             self.opacity_scale.connect_value_changed(move |sc| {
-                let val = sc.value() as f32;
+                if pw.syncing_opacity.get() {
+                    return;
+                }
+                let val = crate::state::quantize_opacity(sc.value() as f32);
                 pw.opacity_readout.set_text(&format!("{:.0}%", val * 100.0));
-                pw.state.lock().set_overlay_opacity(val);
                 pw.viewport.set_overlay_opacity(val);
+                if pw.state.lock().set_overlay_opacity_live(val) {
+                    pw.schedule_deferred_persist();
+                }
+            });
+        }
+        {
+            let pw = self.clone();
+            ov_pop.connect_closed(move |_| {
+                pw.flush_deferred_persist_now();
             });
         }
 
@@ -1787,10 +1837,7 @@ impl PlayerWindow {
                 if running {
                     pw.state.lock().nav_home();
                 } else {
-                    let mut st = pw.state.lock();
-                    if let Err(err) = st.start_instance(&id) {
-                        st.toast(err, true);
-                    }
+                    AppStateInner::start_instance_async(Arc::clone(&pw.state), id);
                 }
             });
         }
@@ -1992,10 +2039,7 @@ impl PlayerWindow {
                 let mut st = self.state.lock();
                 let next = !st.eco_controller.is_global_enabled();
                 st.eco_controller.set_global_enabled(next);
-                let eco_state = st.eco_controller.to_state();
-                st.global.eco_mode = eco_state;
-                st.persist_global();
-                st.emit(UiEvent::EcoStateChanged(eco_state));
+                st.apply_eco_state();
             }
             ShortcutAction::ToggleKeyOverlay => {
                 let mut st = self.state.lock();
@@ -2083,6 +2127,7 @@ impl PlayerWindow {
     }
 
     fn open_controls_editor(&self) {
+        self.drain_ui_events();
         if self.guide.root.is_visible() {
             self.guide.root.set_visible(false);
             self.state.lock().guide_drawer_open = false;
@@ -2125,70 +2170,151 @@ impl PlayerWindow {
         self.sync_viewport_cache();
         self.viewport.start_frame_pump(Arc::clone(&self.state));
 
-        // 16 ms low-priority UI event drain timer (runs after GDK frame clock at 120);
-        // throttle status pills & cache refresh to ~250 ms under a single state lock.
-        let pw_ev = self.clone();
-        let pill_tick = Rc::new(Cell::new(0u8));
-        let mut events: Vec<UiEvent> = Vec::with_capacity(8);
-        glib::timeout_add_local_full(
-            Duration::from_millis(16),
-            glib::Priority::from(130),
-            move || {
-                events.clear();
-                while let Ok(ev) = pw_ev.ui_rx.try_recv() {
-                    events.push(ev);
-                }
-                for ev in events.drain(..) {
-                    pw_ev.handle_ui_event(ev);
-                }
+        // Adaptive UI event timer: 16 ms while any VM runs/starts (strictly above
+        // GDK_PRIORITY_REDRAW=120 and DMABUF wakeups=125), relaxing to 100 ms when idle.
+        fn schedule_ui_tick(pw: PlayerWindow, pill_tick: Rc<Cell<u8>>, interval_ms: u64) {
+            glib::timeout_add_local_full(
+                Duration::from_millis(interval_ms),
+                glib::Priority::from(110),
+                move || {
+                    if pw.force_close.get() {
+                        return glib::ControlFlow::Break;
+                    }
+                    pw.drain_ui_events();
+                    let vm_active = {
+                        let st = pw.state.lock();
+                        !st.running.is_empty() || !st.starting.is_empty()
+                    };
+                    if vm_active {
+                        pw.viewport.refresh_overlay_active(&pw.state);
+                        let tick = pill_tick.get().wrapping_add(1);
+                        if tick >= 16 {
+                            pill_tick.set(0);
+                            pw.sync_viewport_and_live_pills();
+                            pw.update_sidebar_overflow();
+                        } else {
+                            pill_tick.set(tick);
+                        }
+                        if interval_ms != 16 {
+                            schedule_ui_tick(pw.clone(), Rc::clone(&pill_tick), 16);
+                            return glib::ControlFlow::Break;
+                        }
+                    } else if interval_ms != 100 {
+                        schedule_ui_tick(pw.clone(), Rc::clone(&pill_tick), 100);
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                },
+            );
+        }
+        schedule_ui_tick(self.clone(), Rc::new(Cell::new(0u8)), 16);
+    }
 
-                pw_ev.viewport.refresh_overlay_active(&pw_ev.state);
-                let tick = pill_tick.get().wrapping_add(1);
-                if tick >= 16 {
-                    pill_tick.set(0);
-                    pw_ev.sync_viewport_and_live_pills();
-                    pw_ev.update_sidebar_overflow();
-                } else {
-                    pill_tick.set(tick);
-                }
-                glib::ControlFlow::Continue
-            },
-        );
+    fn show_active_instance(&self) {
+        let (locale, first_boot, live, ready, provisioning, pin, controls) = {
+            let st = self.state.lock();
+            let id = &st.active_instance_id;
+            let run = st.running.get(id);
+            (
+                st.locale(),
+                st.is_instance_first_boot(id),
+                run.is_some() || st.starting.contains(id),
+                run.is_some_and(|r| r.graphics_ready_notified || r.boot_completed),
+                st.provisioning.get(id).cloned(),
+                st.always_on_top,
+                st.controls_enabled,
+            )
+        };
+        self.viewport.set_aim_locked(false);
+        self.recovery_banner.set_visible(false);
+        self.aim_hint_pill.set_visible(false);
+        self.pin_switch.set_active(pin);
+        self.controls_quick_switch.set_active(controls);
+        self.viewport.set_first_boot(first_boot, locale);
+        self.viewport.set_boot_visible(live && !ready);
+        if let Some(label) = provisioning {
+            self.viewport.set_provision_progress(&label, 0.0);
+        } else if live && !ready {
+            self.viewport
+                .set_boot_milestone(BootMilestone::ProcessStarted, locale);
+        }
+        self.sync_viewport_cache();
+        self.center_stack
+            .set_visible_child_name(if live { "guest" } else { "home" });
+        if live {
+            self.viewport.surface.grab_focus();
+        }
+        self.rebuild_tabs();
+        self.rebuild_home_grid();
+        self.refresh_sidebar_states();
+        self.update_live_pills();
     }
 
     /// Central event dispatcher for background worker events.
     fn handle_ui_event(&self, ev: UiEvent) {
         match ev {
             UiEvent::Toast { message, is_error } => self.push_toast(&message, is_error),
-            UiEvent::InstanceStateChanged { state, .. } => {
+            UiEvent::ActiveInstanceChanged => self.show_active_instance(),
+            UiEvent::InstanceStateChanged { id, state } => {
+                if id != self.state.lock().active_instance_id {
+                    return;
+                }
                 self.sync_viewport_cache();
                 self.refresh_sidebar_states();
-                let (running, vcpus) = {
+                let (running, any_running, vcpus) = {
                     let st = self.state.lock();
                     (
                         st.active_instance_running(),
+                        !st.running.is_empty(),
                         st.active_instance().vcpu_count.max(1) as usize,
                     )
                 };
-                if state == qp_core::models::InstanceState::Running {
-                    qp_qemu::apply_host_thread_tuning(vcpus, true, false);
+                if state == InstanceState::Running {
+                    qp_qemu::apply_host_process_tuning(vcpus);
+                } else if !any_running {
+                    qp_qemu::reset_host_process_affinity();
                 }
                 self.start_vm_btn.set_visible(!running);
                 self.empty_start_btn.set_visible(!running);
-                if !running {
+                if !running && state == InstanceState::Stopped {
+                    self.viewport.set_boot_visible(false);
+                    self.center_stack.set_visible_child_name("home");
+                    self.aim_hint_pill.set_visible(false);
                     self.rebuild_tabs();
                 }
             }
-            UiEvent::PlayerStateChanged { state, .. } => {
+            UiEvent::PlayerStateChanged { id, state } => {
+                let (locale, starting) = {
+                    let st = self.state.lock();
+                    if id != st.active_instance_id {
+                        return;
+                    }
+                    (st.locale(), st.starting.contains(&id))
+                };
+                if state == PlayerState::Starting && starting {
+                    self.recovery_banner.set_visible(false);
+                    self.center_stack.set_visible_child_name("guest");
+                    self.viewport.surface.grab_focus();
+                    self.viewport.set_boot_visible(true);
+                    self.viewport
+                        .set_boot_milestone(BootMilestone::ProcessStarted, locale);
+                }
                 self.sync_viewport_cache();
                 debug!(?state, "player state updated");
             }
+            UiEvent::Provisioning {
+                id,
+                label,
+                fraction,
+            } => {
+                if id == self.state.lock().active_instance_id {
+                    self.center_stack.set_visible_child_name("guest");
+                    self.viewport.set_provision_progress(&label, fraction);
+                }
+            }
             UiEvent::BootMilestone { id, milestone } => {
-                let locale = self.state.lock().locale();
-                self.center_stack.set_visible_child_name("guest");
-                self.viewport.set_boot_milestone(milestone, locale);
-                if milestone == qp_core::models::BootMilestone::BootCompleted {
-                    let mut st = self.state.lock();
+                let mut st = self.state.lock();
+                if milestone == BootMilestone::BootCompleted {
                     if let Some(run) = st.running.get_mut(&id) {
                         run.boot_completed = true;
                     }
@@ -2205,7 +2331,14 @@ impl PlayerWindow {
                     if let Some(clone) = persist_inst {
                         st.persist_instance(&clone);
                     }
-                    let active_matches = id == st.active_instance_id;
+                }
+                if id != st.active_instance_id
+                    || (!st.active_instance_running() && !st.starting.contains(&id))
+                {
+                    return;
+                }
+                let locale = st.locale();
+                if milestone == BootMilestone::BootCompleted {
                     let has_aim = st
                         .active_scheme()
                         .controls
@@ -2213,13 +2346,22 @@ impl PlayerWindow {
                         .any(|c| matches!(c.kind, qp_core::keymap::ControlKind::AimPanShoot { .. }));
                     let show_hint = st.active_instance().dialogs.show_shooting_mode_hint && has_aim;
                     drop(st);
-                    if active_matches {
-                        self.viewport.set_first_boot(false, locale);
-                    }
+                    self.viewport.set_first_boot(false, locale);
                     self.aim_hint_pill.set_visible(show_hint);
+                } else {
+                    drop(st);
                 }
+                self.center_stack.set_visible_child_name("guest");
+                self.viewport.set_boot_milestone(milestone, locale);
             }
             UiEvent::BootFailed { id, reason } => {
+                if id != self.state.lock().active_instance_id {
+                    self.push_toast(
+                        &format!("{id} — {}", reason.lines().next().unwrap_or("")),
+                        true,
+                    );
+                    return;
+                }
                 self.viewport.set_boot_visible(false);
                 self.center_stack.set_visible_child_name("home");
                 let locale = self.state.lock().locale();
@@ -2275,7 +2417,16 @@ impl PlayerWindow {
                 self.shot_path_lbl.set_text(&name);
                 self.shot_pop.popup();
             }
-            UiEvent::RecordingChanged { active, .. } => {
+            UiEvent::RecordingChanged { id, active, .. } => {
+                if !active {
+                    let mut st = self.state.lock();
+                    if let Some(run) = st.running.get_mut(&id) {
+                        run.recording = None;
+                    }
+                }
+                if id != self.state.lock().active_instance_id {
+                    return;
+                }
                 self.sync_viewport_cache();
                 self.rec_pill.set_visible(active);
                 self.refresh_sidebar_states();
@@ -2284,6 +2435,7 @@ impl PlayerWindow {
                 self.update_live_pills();
             }
             UiEvent::EcoStateChanged(eco) => {
+                self.sync_viewport_cache();
                 if eco.enabled {
                     let fps = eco.target_fps.to_string();
                     let loc = self.state.lock().locale();
@@ -2303,11 +2455,14 @@ impl PlayerWindow {
                 );
             }
             UiEvent::OrientationChanged {
+                id,
                 width,
                 height,
                 orientation,
-                ..
             } => {
+                if id != self.state.lock().active_instance_id {
+                    return;
+                }
                 let orient = GuestOrientation::from_mode(orientation);
                 self.viewport.set_orientation(width, height, orient);
                 let (is_fs, sidebar_exp) = {
@@ -2319,8 +2474,10 @@ impl PlayerWindow {
                     self.window.set_default_size(w, h);
                 }
             }
-            UiEvent::ShakeTriggered { .. } => {
-                self.viewport.trigger_shake();
+            UiEvent::ShakeTriggered { id } => {
+                if id == self.state.lock().active_instance_id {
+                    self.viewport.trigger_shake();
+                }
             }
             UiEvent::RestartRequired { .. } => {
                 let msg = self.state.lock().tr("dialog.restart_required_body").to_string();
@@ -2345,6 +2502,7 @@ impl PlayerWindow {
                 self.aim_hint_pill.set_visible(show_hint);
                 self.viewport.set_scheme(scheme);
                 self.guide.sync_from_state();
+                self.editor.sync_external_scheme(&file);
             }
             UiEvent::OverlayVisibilityChanged(vis) => {
                 self.viewport.set_overlay_visible(vis);
@@ -2352,17 +2510,28 @@ impl PlayerWindow {
             }
             UiEvent::OverlayOpacityChanged(op) => {
                 self.viewport.set_overlay_opacity(op);
-                self.opacity_scale.set_value(op as f64);
                 self.opacity_readout.set_text(&format!("{:.0}%", op * 100.0));
+                if (self.opacity_scale.value() - op as f64).abs() > 1e-4 {
+                    self.syncing_opacity.set(true);
+                    self.opacity_scale.set_value(op as f64);
+                    self.syncing_opacity.set(false);
+                }
+                self.editor.sync_opacity(op);
             }
             UiEvent::VolumeChanged {
                 volume,
                 muted,
                 mute_all,
             } => {
-                self.vol_scale.set_value(volume as f64);
+                self.syncing_volume.set(true);
+                if (self.vol_scale.value() - volume as f64).abs() > 0.5 {
+                    self.vol_scale.set_value(volume as f64);
+                }
                 self.vol_readout.set_text(&format!("{volume}"));
-                self.vol_mute_all_cb.set_active(mute_all);
+                if self.vol_mute_all_cb.is_active() != mute_all {
+                    self.vol_mute_all_cb.set_active(mute_all);
+                }
+                self.syncing_volume.set(false);
                 set_button_icon(
                     &self.vol_mute_img,
                     if muted || mute_all {
@@ -2384,15 +2553,21 @@ impl PlayerWindow {
                 preloaded_scheme,
             } => {
                 let mut st = self.state.lock();
-                if let Some(pkg) = package.as_deref() {
-                    if let Some((closed_pkg, closed_at)) = &st.recently_closed_pkg {
-                        if closed_pkg == pkg && closed_at.elapsed() < Duration::from_millis(1500) {
-                            return;
-                        }
-                    }
+                if id == st.active_instance_id
+                    && package.as_deref().is_some_and(|pkg| {
+                        should_ignore_foreground_for_closed(
+                            &mut st.recently_closed_pkg,
+                            pkg,
+                            Instant::now(),
+                        )
+                    })
+                {
+                    return;
                 }
                 if let Some(run) = st.running.get_mut(&id) {
-                    run.foreground_pkg = package.clone();
+                    if !package.as_deref().is_some_and(is_transient_system_package) {
+                        run.foreground_pkg = package.clone();
+                    }
                 }
                 if id == st.active_instance_id {
                     if let Some(pkg) = package {
@@ -2473,6 +2648,17 @@ impl PlayerWindow {
                             self.rebuild_tabs();
                         }
                     }
+                }
+            }
+            UiEvent::AppStopped { id, package } => {
+                let mut st = self.state.lock();
+                if id == st.active_instance_id
+                    && st
+                        .recently_closed_pkg
+                        .as_ref()
+                        .is_some_and(|(p, _)| p == &package)
+                {
+                    st.recently_closed_pkg = None;
                 }
             }
             UiEvent::ShortcutsChanged => {
@@ -2761,10 +2947,7 @@ impl PlayerWindow {
                 if running {
                     pw.state.lock().nav_home();
                 } else {
-                    let mut st = pw.state.lock();
-                    if let Err(err) = st.start_instance(&id) {
-                        st.toast(err, true);
-                    }
+                    AppStateInner::start_instance_async(Arc::clone(&pw.state), id);
                 }
             });
         }
@@ -2800,13 +2983,19 @@ impl PlayerWindow {
                 let pop = self.tab_overflow_pop.clone();
                 row.connect_clicked(move |_| {
                     pop.popdown();
-                    let mut st = pw.state.lock();
-                    st.active_tab_pkg = Some(pkg.clone());
-                    st.load_scheme_for_package(&pkg);
-                    if st.active_instance_running() {
-                        st.launch_app_async(pkg.clone(), act.clone());
+                    let run_launch = {
+                        let mut st = pw.state.lock();
+                        st.active_tab_pkg = Some(pkg.clone());
+                        st.load_scheme_for_package(&pkg);
+                        st.active_instance_running()
+                    };
+                    if run_launch {
+                        AppStateInner::launch_app_async(
+                            Arc::clone(&pw.state),
+                            pkg.clone(),
+                            act.clone(),
+                        );
                     }
-                    drop(st);
                     pw.center_stack.set_visible_child_name("guest");
                     pw.rebuild_tabs();
                 });
@@ -2836,13 +3025,19 @@ impl PlayerWindow {
             let pkg = app.package_id.clone();
             let act = app.launch_activity.clone();
             open_btn.connect_clicked(move |_| {
-                let mut st = pw.state.lock();
-                st.active_tab_pkg = Some(pkg.clone());
-                st.load_scheme_for_package(&pkg);
-                if st.active_instance_running() {
-                    st.launch_app_async(pkg.clone(), act.clone());
+                let run_launch = {
+                    let mut st = pw.state.lock();
+                    st.active_tab_pkg = Some(pkg.clone());
+                    st.load_scheme_for_package(&pkg);
+                    st.active_instance_running()
+                };
+                if run_launch {
+                    AppStateInner::launch_app_async(
+                        Arc::clone(&pw.state),
+                        pkg.clone(),
+                        act.clone(),
+                    );
                 }
-                drop(st);
                 pw.center_stack.set_visible_child_name("guest");
                 pw.rebuild_tabs();
             });
@@ -2854,6 +3049,7 @@ impl PlayerWindow {
             let pw = self.clone();
             let pkg = app.package_id.clone();
             close_btn.connect_clicked(move |_| {
+                let mut launch_next: Option<(String, Option<String>)> = None;
                 let mut st = pw.state.lock();
                 st.recently_closed_pkg = Some((pkg.clone(), Instant::now()));
                 st.active_app_tabs.retain(|t| t.package_id != pkg);
@@ -2863,7 +3059,7 @@ impl PlayerWindow {
                         st.active_tab_pkg = Some(next_tab.package_id.clone());
                         st.load_scheme_for_package(&next_tab.package_id);
                         if st.active_instance_running() {
-                            st.launch_app_async(next_tab.package_id, next_tab.launch_activity);
+                            launch_next = Some((next_tab.package_id, next_tab.launch_activity));
                         }
                     } else {
                         st.active_tab_pkg = None;
@@ -2874,6 +3070,9 @@ impl PlayerWindow {
                         st.load_scheme_for_package("com.android.launcher3");
                     }
                     drop(st);
+                    if let Some((npkg, nact)) = launch_next {
+                        AppStateInner::launch_app_async(Arc::clone(&pw.state), npkg, nact);
+                    }
                     pw.center_stack.set_visible_child_name("guest");
                 } else {
                     drop(st);
@@ -2944,13 +3143,18 @@ impl PlayerWindow {
                 let pw = self.clone();
                 let entry = app.clone();
                 tile.connect_clicked(move |_| {
-                    let mut st = pw.state.lock();
-                    if !st.active_app_tabs.iter().any(|t| t.package_id == entry.package_id) {
-                        st.active_app_tabs.push(entry.clone());
+                    {
+                        let mut st = pw.state.lock();
+                        if !st.active_app_tabs.iter().any(|t| t.package_id == entry.package_id) {
+                            st.active_app_tabs.push(entry.clone());
+                        }
+                        st.active_tab_pkg = Some(entry.package_id.clone());
                     }
-                    st.active_tab_pkg = Some(entry.package_id.clone());
-                    st.launch_app_async(entry.package_id.clone(), entry.launch_activity.clone());
-                    drop(st);
+                    AppStateInner::launch_app_async(
+                        Arc::clone(&pw.state),
+                        entry.package_id.clone(),
+                        entry.launch_activity.clone(),
+                    );
                     pw.center_stack.set_visible_child_name("guest");
                     pw.rebuild_tabs();
                 });
@@ -3092,13 +3296,15 @@ impl PlayerWindow {
     }
 
     fn refresh_controls_quick_popover(&self) {
+        self.drain_ui_events();
         while let Some(child) = self.controls_quick_schemes.first_child() {
             self.controls_quick_schemes.remove(&child);
         }
-        let (locale, schemes, active_id, ctrl_en) = {
+        let (locale, package_id, schemes, active_id, ctrl_en) = {
             let st = self.state.lock();
             (
                 st.locale(),
+                st.active_scheme_file.package_id.clone(),
                 st.active_scheme_file.schemes.clone(),
                 st.active_scheme_file.active_scheme_id.clone(),
                 st.controls_enabled,
@@ -3142,6 +3348,8 @@ impl PlayerWindow {
             })
             .collect();
         let preset_dd = DropDown::new(Some(StringList::new(&names)), gtk4::Expression::NONE);
+        let default_idx = qp_core::keymap::default_preset_catalog_index(&package_id, &active_id);
+        preset_dd.set_selected(default_idx as u32);
         preset_dd.set_hexpand(true);
         let apply_btn = Button::with_label(tr(locale, "editor.apply_preset"));
         apply_btn.add_css_class("qp-btn-secondary");
@@ -3433,9 +3641,66 @@ fn resolve_display_label(
     title_case_package_fallback(pkg)
 }
 
+fn should_ignore_foreground_for_closed(
+    recently_closed: &mut Option<(String, Instant)>,
+    incoming_pkg: &str,
+    now: Instant,
+) -> bool {
+    let Some((closed_pkg, closed_at)) = recently_closed.as_ref() else {
+        return false;
+    };
+    if closed_pkg == incoming_pkg {
+        if now.saturating_duration_since(*closed_at) < Duration::from_millis(1500) {
+            return true;
+        }
+        *recently_closed = None;
+        return false;
+    }
+    // Guest moved foreground to another package (e.g. launcher or another tab),
+    // so the closed app is gone and any subsequent focus for it is a fresh launch.
+    *recently_closed = None;
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recently_closed_suppression_clears_on_launcher_or_expiry() {
+        let t0 = Instant::now();
+        let mut closed = Some(("com.axlebolt.standoff2".to_string(), t0));
+
+        // Immediate duplicate within 1500 ms is suppressed.
+        assert!(should_ignore_foreground_for_closed(
+            &mut closed,
+            "com.axlebolt.standoff2",
+            t0 + Duration::from_millis(100),
+        ));
+        assert!(closed.is_some());
+
+        // Returning to launcher clears suppression so reopening 200 ms later works immediately.
+        assert!(!should_ignore_foreground_for_closed(
+            &mut closed,
+            "com.android.launcher3",
+            t0 + Duration::from_millis(150),
+        ));
+        assert!(closed.is_none());
+        assert!(!should_ignore_foreground_for_closed(
+            &mut closed,
+            "com.axlebolt.standoff2",
+            t0 + Duration::from_millis(200),
+        ));
+
+        // Without an intermediate switch, expiry at >= 1500 ms clears suppression.
+        let mut closed2 = Some(("com.axlebolt.standoff2".to_string(), t0));
+        assert!(!should_ignore_foreground_for_closed(
+            &mut closed2,
+            "com.axlebolt.standoff2",
+            t0 + Duration::from_millis(1500),
+        ));
+        assert!(closed2.is_none());
+    }
 
     #[test]
     fn launcher_and_transient_filters_work() {
@@ -3494,6 +3759,11 @@ mod tests {
         assert_eq!(pw, 428 + 62);
         assert_eq!(
             compute_window_size_for_guest(900, 1600, GuestOrientation::Deg0, true),
+            (428 + 62, 802)
+        );
+        // Already-swapped portrait dimensions must not double-swap back to landscape.
+        assert_eq!(
+            compute_window_size_for_guest(900, 1600, GuestOrientation::Deg90, true),
             (428 + 62, 802)
         );
     }

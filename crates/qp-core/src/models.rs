@@ -128,6 +128,48 @@ pub enum BootMilestone {
     BootCompleted,
 }
 
+/// The TOML representation remains the numeric API level for backwards compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AndroidVersion {
+    #[default]
+    Android13,
+    Android17,
+}
+
+impl AndroidVersion {
+    pub fn from_api_level(api: u32) -> Self {
+        match api {
+            37 => Self::Android17,
+            _ => Self::Android13,
+        }
+    }
+
+    pub fn api_level(self) -> u32 {
+        match self {
+            Self::Android13 => 33,
+            Self::Android17 => 37,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Android13 => "13",
+            Self::Android17 => "17",
+        }
+    }
+
+    pub fn supports_arm32(self) -> bool {
+        self == Self::Android13
+    }
+
+    pub fn default_renderer(self) -> RendererMode {
+        match self {
+            Self::Android13 => RendererMode::VirGl,
+            Self::Android17 => RendererMode::MesaVenus,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RendererMode {
@@ -207,6 +249,62 @@ pub enum NativeGamepadMode {
     ForceOff,
     #[default]
     Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioProfile {
+    #[default]
+    Standard,
+    Footsteps,
+    Gaming,
+    BassBoost,
+    Voice,
+    Night,
+}
+
+impl AudioProfile {
+    pub const ALL: [Self; 6] = [
+        Self::Standard,
+        Self::Footsteps,
+        Self::Gaming,
+        Self::BassBoost,
+        Self::Voice,
+        Self::Night,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Footsteps => "footsteps",
+            Self::Gaming => "gaming",
+            Self::BassBoost => "bass_boost",
+            Self::Voice => "voice",
+            Self::Night => "night",
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Standard => "audio.profile_standard",
+            Self::Footsteps => "audio.profile_footsteps",
+            Self::Gaming => "audio.profile_gaming",
+            Self::BassBoost => "audio.profile_bass_boost",
+            Self::Voice => "audio.profile_voice",
+            Self::Night => "audio.profile_night",
+        }
+    }
+
+    pub fn desc_key(self) -> &'static str {
+        match self {
+            Self::Standard => "audio.profile_standard_desc",
+            Self::Footsteps => "audio.profile_footsteps_desc",
+            Self::Gaming => "audio.profile_gaming_desc",
+            Self::BassBoost => "audio.profile_bass_boost_desc",
+            Self::Voice => "audio.profile_voice_desc",
+            Self::Night => "audio.profile_night_desc",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -323,6 +421,7 @@ pub enum InstallErrorKind {
     VersionDowngrade,
     InsufficientGuestStorage,
     AbiIncompatible,
+    Arm32Unsupported,
     SdkIncompatible,
     MissingFeature,
     InvalidArchive,

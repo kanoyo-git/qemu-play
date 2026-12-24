@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::qkey::{canonical_name_to_qnum, normalize_binding_token};
-use crate::sink::{GuestInputEvent, TouchKind, ViewportGeometry, InputSink};
+use crate::sink::{GuestInputEvent, ViewportGeometry, InputSink};
 use crate::touch_pool::{SlotOwner, TouchPool};
 use crate::InputError;
 
@@ -711,24 +711,10 @@ fn dispatch_macro_event(
                 let shift = (delta.signum() * 12.0).clamp(-30.0, 30.0);
                 let (sx, sy) = viewport.norm_to_guest_px(cx, cy);
                 let (ex, ey) = viewport.norm_to_guest_px(cx, (cy - shift).clamp(0.0, 100.0));
-                sink.send(GuestInputEvent::Touch {
-                    kind: TouchKind::Begin,
-                    slot: 0,
-                    x_px: sx,
-                    y_px: sy,
-                })?;
-                sink.send(GuestInputEvent::Touch {
-                    kind: TouchKind::Update,
-                    slot: 0,
-                    x_px: ex,
-                    y_px: ey,
-                })?;
-                sink.send(GuestInputEvent::Touch {
-                    kind: TouchKind::End,
-                    slot: 0,
-                    x_px: ex,
-                    y_px: ey,
-                })?;
+                let owner = SlotOwner::Macro { slot_hint: 250 };
+                pool.begin(owner, sx, sy, sink)?;
+                pool.update(&owner, ex, ey, sink)?;
+                pool.end(&owner, sink)?;
             }
         }
         MacroEventKind::KeyDown => {

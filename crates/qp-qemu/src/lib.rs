@@ -102,6 +102,12 @@ pub enum QemuError {
     Guest(#[source] Box<qp_guest::GuestError>),
 }
 
+impl From<std::io::Error> for QemuError {
+    fn from(err: std::io::Error) -> Self {
+        Self::io(err)
+    }
+}
+
 impl From<qp_guest::GuestError> for QemuError {
     fn from(err: qp_guest::GuestError) -> Self {
         Self::Guest(Box::new(err))
@@ -167,14 +173,20 @@ pub use dbus_display::{
 };
 pub use gpu::{
     check_cpu_virtualization, check_kvm_accessible, check_qemu_available, probe_host_capabilities,
-    scan_drm_render_nodes, select_gpu, vendor_env_vars, HostCapabilities, IcdPaths, QemuVersion,
+    scan_drm_render_nodes, select_gpu, vendor_env_vars, vendor_env_vars_for_mode,
+    HostCapabilities, IcdPaths, QemuVersion,
 };
 pub use lifecycle::{
-    apply_host_thread_tuning, physical_core_count, AdbBootProbe, GuestCommandSender,
-    InstanceRunner, LifecycleEvent,
+    apply_host_process_tuning, apply_host_thread_tuning, apply_host_thread_tuning_role,
+    can_enable_cpu_pm, logical_cpu_count, physical_core_count, reset_host_process_affinity,
+    reset_host_thread_affinity, AdbBootProbe, GuestCommandSender, HostThreadRole, InstanceRunner,
+    LifecycleEvent,
 };
 pub use provision::{
-    backup_userdata_tar_zst, build_gki61_initrd, clone_instance_disk, compact_sparse_disk,
+    a17_runtime_ready, backup_userdata_tar_zst, build_gki61_initrd, clone_instance_disk,
+    compact_sparse_disk, ensure_a17_runtime, extract_bliss_from_iso, provision_bliss20_gki612,
+    BLISS20_ISO, EMU_API37_SYSIMG, GKI612_BZIMAGE, GKI612_INITRAMFS, INITRD_A17_SCHEMA_VERSION,
+    MTG_A17_ZIP, REQUIRED_GKI612_MODULES, TETO_A17_BUNDLE,
     create_sparse_userdata, ensure_artifact, ensure_initrd_current, ensure_teto_overlay,
     ensure_userdata_project_quota, extract_bliss16_from_iso, initrd_needs_rebuild,
     patch_bliss16_init_script, provision_bliss16_gki61, resolve_custom_qemu_lib_dir,

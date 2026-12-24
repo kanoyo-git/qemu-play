@@ -2,6 +2,7 @@
 
 pub mod eco;
 pub mod engine;
+pub mod evdev_mouse;
 pub mod gamepad;
 pub mod macro_engine;
 pub mod qkey;
@@ -62,7 +63,9 @@ pub enum InputError {
 pub use eco::{clamp_eco_fps, EcoController, InstanceEcoCaps, DEFAULT_ECO_FPS, MAX_ECO_FPS, MIN_ECO_FPS};
 pub use engine::{
     InputGateState, KeymapperEngine, OverlayControlSnapshot, OverlaySnapshot, SchemeStore,
+    PAN_STEP_INTERVAL_MS,
 };
+pub use evdev_mouse::EvdevMouseGrab;
 pub use gamepad::{
     apply_deadzone_and_curve, apply_stick_deadzone, button_short_name, format_gamepad_token,
     GamepadConfig, GamepadPollEvent, GamepadPoller, NativeGamepadEvent, MAX_CONTROLLERS,

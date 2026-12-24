@@ -21,7 +21,9 @@ use crate::{shell_quote, validate_package_id, GuestError, GuestResult};
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const OBB_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const KNOWN_ABIS: [&str; 4] = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"];
+pub const ANDROID17_ABIS: &[&str] = &["x86_64", "arm64-v8a", "x86"];
+pub const ANDROID13_ABIS: &[&str] = &["x86_64", "arm64-v8a", "x86", "armeabi-v7a"];
+const KNOWN_ABIS: [&str; 5] = ["arm64-v8a", "armeabi-v7a", "x86_64", "x86", "armeabi"];
 const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
 const UNIX_SYMLINK: u32 = 0o120000;
 
@@ -138,6 +140,43 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Check the combined APK set before split selection: a base APK can have
+/// no native libraries while all its libraries live in ABI-specific splits.
+fn check_arm32<'a>(
+    apks: impl IntoIterator<Item = &'a Path>,
+    target_abis: &[&str],
+) -> GuestResult<()> {
+    if target_abis != ANDROID17_ABIS {
+        return Ok(());
+    }
+    let mut arm32 = false;
+    for apk in apks {
+        let zip = ZipArchive::new(File::open(apk).map_err(|e| GuestError::io_path(apk, e))?)?;
+        for name in zip.file_names() {
+            let Some(("lib", path)) = name.split_once('/') else {
+                continue;
+            };
+            let Some((abi, lib)) = path.split_once('/') else {
+                continue;
+            };
+            if !lib.ends_with(".so") {
+                continue;
+            }
+            if target_abis.contains(&abi) {
+                return Ok(());
+            }
+            arm32 |= matches!(abi, "armeabi" | "armeabi-v7a");
+        }
+    }
+    if arm32 {
+        return Err(GuestError::Install {
+            kind: InstallErrorKind::Arm32Unsupported,
+            detail: "Android 17 requires ARM64 or x86 libraries".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Serialized package installer enforcing a single concurrent package mutation per instance.
 #[derive(Clone, Default)]
 pub struct PackageInstaller {
@@ -162,6 +201,18 @@ impl PackageInstaller {
         cancel: Option<&AtomicBool>,
         progress_tx: Option<&Sender<InstallProgress>>,
     ) -> GuestResult<InstallResult> {
+        self.install_if_ready(Some(adb), package_path, target_abis, cancel, progress_tx)
+    }
+
+    /// Check package compatibility even when developer ADB is disabled.
+    pub fn install_if_ready(
+        &self,
+        adb: Option<&AdbClient>,
+        package_path: &Path,
+        target_abis: &[&str],
+        cancel: Option<&AtomicBool>,
+        progress_tx: Option<&Sender<InstallProgress>>,
+    ) -> GuestResult<InstallResult> {
         let _guard = BusyGuard::try_acquire(&self.busy)?;
         check_cancelled(cancel)?;
 
@@ -179,23 +230,38 @@ impl PackageInstaller {
         ensure_regular_file(package_path)?;
 
         let uncompressed_bytes = validate_zip_archive(package_path)?;
+        if !format.is_bundle() {
+            check_arm32([package_path], target_abis)?;
+        }
         if format.is_bundle() {
             let temp_root = std::env::temp_dir();
             check_free_space(&temp_root, uncompressed_bytes)?;
         }
 
         check_cancelled(cancel)?;
+        let bundle = if format.is_bundle() {
+            emit_progress(
+                progress_tx,
+                &display_label,
+                InstallStage::ExtractingBundle,
+                0.15,
+            );
+            Some(extract_bundle(package_path, target_abis)?)
+        } else {
+            None
+        };
+        check_cancelled(cancel)?;
         emit_progress(
             progress_tx,
             &display_label,
             InstallStage::WaitingForInstance,
-            0.15,
+            0.25,
         );
-        if !adb.is_ready() {
-            return Err(GuestError::GuestNotReady);
-        }
+        let adb = adb
+            .filter(|client| client.is_ready())
+            .ok_or(GuestError::GuestNotReady)?;
 
-        if !format.is_bundle() {
+        let Some(bundle) = bundle else {
             emit_progress(
                 progress_tx,
                 &display_label,
@@ -211,15 +277,7 @@ impl PackageInstaller {
                 installed_obbs: 0,
                 verified_installed: true,
             });
-        }
-
-        emit_progress(
-            progress_tx,
-            &display_label,
-            InstallStage::ExtractingBundle,
-            0.25,
-        );
-        let bundle = extract_bundle(package_path, target_abis)?;
+        };
         let pkg_label = bundle
             .display_name
             .as_deref()
@@ -492,6 +550,7 @@ pub fn extract_bundle(bundle_path: &Path, target_abis: &[&str]) -> GuestResult<E
         }
     }
 
+    check_arm32(apk_candidates.iter().map(|(_, p)| p.as_path()), target_abis)?;
     let apk_files = select_compatible_apks(apk_candidates, target_abis)?;
     if apk_files.is_empty() {
         return Err(GuestError::Install {
@@ -932,6 +991,38 @@ mod tests {
             writer.write_all(bytes).expect("write entry");
         }
         writer.finish().expect("finish zip");
+    }
+
+    #[test]
+    fn rejects_only_arm32_on_android17_including_split_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base.apk");
+        let arm = tmp.path().join("config.armeabi_v7a.apk");
+        let bundle = tmp.path().join("game.xapk");
+        write_zip(&base, &[("classes.dex", b"dex")]);
+        write_zip(&arm, &[("lib/armeabi-v7a/game.so", b"elf")]);
+        let base_bytes = fs::read(&base).unwrap();
+        let arm_bytes = fs::read(&arm).unwrap();
+        write_zip(
+            &bundle,
+            &[
+                ("base.apk", &base_bytes),
+                ("config.armeabi_v7a.apk", &arm_bytes),
+            ],
+        );
+        assert!(extract_bundle(&bundle, ANDROID13_ABIS).is_ok());
+        let err = extract_bundle(&bundle, ANDROID17_ABIS).err().unwrap();
+        assert_eq!(err.i18n_key(), "install.err_arm32_a17");
+        for path in [&arm, &bundle] {
+            let result =
+                PackageInstaller::new().install_if_ready(None, path, ANDROID17_ABIS, None, None);
+            assert_eq!(result.unwrap_err().i18n_key(), "install.err_arm32_a17");
+        }
+        assert!(check_arm32([base.as_path()], ANDROID17_ABIS).is_ok());
+        for abi in ANDROID17_ABIS {
+            write_zip(&base, &[(&format!("lib/{abi}/game.so"), b"elf")]);
+            assert!(check_arm32([arm.as_path(), base.as_path()], ANDROID17_ABIS).is_ok());
+        }
     }
 
     #[test]

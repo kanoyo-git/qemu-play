@@ -13,6 +13,7 @@ use gtk4::glib;
 use gtk4::glib::translate::FromGlib;
 use qp_input::sink::HostInputEvent;
 use qp_input::worker::InputHandle;
+use qp_input::EvdevMouseGrab;
 use tracing::{debug, warn};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -37,6 +38,7 @@ struct DispatchState {
     accum_dx: f64,
     accum_dy: f64,
     input_handle: Option<InputHandle>,
+    evdev_grab: Option<EvdevMouseGrab>,
 }
 
 impl Dispatch<WlRegistry, ()> for DispatchState {
@@ -130,6 +132,9 @@ impl Dispatch<ZwpLockedPointerV1, ()> for DispatchState {
                 debug!("Wayland pointer lock activated by compositor");
             }
             zwp_locked_pointer_v1::Event::Unlocked => {
+                if state.evdev_grab.take().is_some() {
+                    debug!("released direct evdev mouse grab after compositor unlock");
+                }
                 state.compositor_locked = false;
                 state.lock_pending = false;
                 state.received_rel_motion = false;
@@ -151,6 +156,9 @@ impl Dispatch<ZwpRelativePointerV1, ()> for DispatchState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if state.evdev_grab.as_ref().is_some_and(EvdevMouseGrab::is_alive) {
+            return;
+        }
         if let zwp_relative_pointer_v1::Event::RelativeMotion {
             dx,
             dy,
@@ -200,6 +208,7 @@ impl WaylandPointerLockInner {
                 accum_dx: 0.0,
                 accum_dy: 0.0,
                 input_handle: None,
+                evdev_grab: None,
             },
             wl_pointer: None,
             locked_pointer: None,
@@ -267,6 +276,8 @@ impl WaylandPointerLockInner {
     }
 
     fn release_active_lock(&mut self) {
+        // Release exclusive evdev grab first so host cursor control returns immediately.
+        self.state.evdev_grab.take();
         if let Some(source) = self.poll_source.take() {
             source.remove();
         }
@@ -305,8 +316,35 @@ impl WaylandPointerLockInner {
         queue.prepare_read().is_none()
     }
 
+    fn check_evdev_liveness(&mut self) {
+        let detached = self.state.evdev_grab.as_ref().is_some_and(|g| !g.is_alive());
+        if detached {
+            self.state.evdev_grab = None;
+        }
+        let needs_wayland_rel_fallback = detached
+            || (self.state.compositor_locked && self.state.evdev_grab.is_none());
+        if needs_wayland_rel_fallback && self.relative_pointer.is_none() {
+            if let (Some(conn), Some(queue), Some(wl_pointer), Some(rel_manager)) = (
+                self.conn.as_ref(),
+                self.queue.as_ref(),
+                self.wl_pointer.as_ref(),
+                self.state.rel_manager.as_ref(),
+            ) {
+                let qh = queue.handle();
+                self.relative_pointer = Some(rel_manager.get_relative_pointer(wl_pointer, &qh, ()));
+                let _ = conn.flush();
+                if detached {
+                    warn!("direct evdev mouse detached while aim-locked; switched to Wayland relative pointer fallback");
+                } else {
+                    debug!("compositor re-locked pointer after unlock; attached Wayland relative pointer fallback");
+                }
+            }
+        }
+    }
+
     fn dispatch_pending(&mut self) -> Result<usize, ()> {
         let Some(ref mut queue) = self.queue else {
+            self.check_evdev_liveness();
             return Ok(0);
         };
         // GTK4 reads the Wayland socket on the main loop; calling dispatch_pending only drains
@@ -319,6 +357,7 @@ impl WaylandPointerLockInner {
                 return Err(());
             }
         };
+        self.check_evdev_liveness();
         // Coalesce all relative_motion events from this socket drain into a single channel send.
         if self.state.accum_dx != 0.0 || self.state.accum_dy != 0.0 {
             let dx = self.state.accum_dx;
@@ -389,7 +428,7 @@ unsafe extern "C" fn wl_source_prepare(
 unsafe extern "C" fn wl_source_check(source: *mut glib::ffi::GSource) -> glib::ffi::gboolean {
     let src = &mut *(source as *mut WaylandDispatchSource);
     let revents = glib::ffi::g_source_query_unix_fd(source, src.fd_tag);
-    if (revents & glib::ffi::G_IO_IN) != 0 {
+    if (revents & (glib::ffi::G_IO_IN | glib::ffi::G_IO_ERR | glib::ffi::G_IO_HUP)) != 0 {
         src.empty_dispatches = 0;
         return glib::ffi::GTRUE;
     }
@@ -421,6 +460,13 @@ unsafe extern "C" fn wl_source_dispatch(
         return glib::ffi::G_SOURCE_CONTINUE;
     };
     if inner.locked_pointer.is_none() || inner.unavailable {
+        inner.poll_source = None;
+        return glib::ffi::G_SOURCE_REMOVE;
+    }
+    let revents = glib::ffi::g_source_query_unix_fd(source, src.fd_tag);
+    if (revents & (glib::ffi::G_IO_ERR | glib::ffi::G_IO_HUP)) != 0 {
+        warn!("Wayland display fd reported ERR/HUP; disabling native pointer lock");
+        inner.unavailable = true;
         inner.poll_source = None;
         return glib::ffi::G_SOURCE_REMOVE;
     }
@@ -460,7 +506,11 @@ fn attach_wayland_dispatch_source(
         let src = raw as *mut WaylandDispatchSource;
         std::ptr::write(&mut (*src).inner, inner_weak);
         (*src).empty_dispatches = 0;
-        (*src).fd_tag = glib::ffi::g_source_add_unix_fd(raw, wl_fd, glib::ffi::G_IO_IN);
+        (*src).fd_tag = glib::ffi::g_source_add_unix_fd(
+            raw,
+            wl_fd,
+            glib::ffi::G_IO_IN | glib::ffi::G_IO_ERR | glib::ffi::G_IO_HUP,
+        );
         // Priority 1 runs right after GdkWaylandEventSource (0) reads wl_fd and strictly
         // before GDK_PRIORITY_REDRAW (120), avoiding frame-clock stalls.
         glib::ffi::g_source_set_priority(raw, WAYLAND_SOURCE_PRIORITY);
@@ -513,34 +563,63 @@ impl WaylandPointerLock {
     }
 
     /// Requests a persistent pointer lock on `surface` for `seat` and forwards hardware relative
-    /// motion directly into `input_handle`. Returns `false` if not on Wayland or unsupported.
+    /// motion directly into `input_handle`. Returns `false` if neither direct `evdev` nor Wayland
+    /// pointer lock is available.
+    #[allow(dead_code)]
     pub fn lock(
         &self,
         surface: &gdk4::Surface,
         seat: &gdk4::Seat,
         input_handle: InputHandle,
     ) -> bool {
-        let Some(wl_surface_gdk) = surface.downcast_ref::<WaylandSurface>() else {
-            return false;
+        self.lock_with_tuning(surface, seat, input_handle, true, None)
+    }
+
+    /// Like [`Self::lock`], with explicit control over direct `evdev` grab eligibility and
+    /// optional thread-tuning hook for the `qp-evdev-mouse` reader thread.
+    pub fn lock_with_tuning(
+        &self,
+        surface: &gdk4::Surface,
+        seat: &gdk4::Seat,
+        input_handle: InputHandle,
+        allow_evdev: bool,
+        on_evdev_thread_start: Option<Box<dyn FnOnce() + Send>>,
+    ) -> bool {
+        self.inner.borrow_mut().release_active_lock();
+
+        // Try direct Linux evdev grab first when foreground-active so high-polling mice
+        // (1000-8000 Hz) bypass kwin_wayland and GTK4 main-loop wakeups during aim-lock.
+        let evdev_grab = if allow_evdev {
+            EvdevMouseGrab::try_acquire(input_handle.clone(), on_evdev_thread_start)
+        } else {
+            None
         };
-        let Some(wl_seat_gdk) = seat.downcast_ref::<WaylandSeat>() else {
-            return false;
-        };
-        if seat.pointer().is_none() {
-            return false;
-        }
-        let Some(wl_surface) = wl_surface_gdk.wl_surface() else {
-            return false;
-        };
-        let Some(wl_seat) = wl_seat_gdk.wl_seat() else {
+
+        let wayland_handles = surface
+            .downcast_ref::<WaylandSurface>()
+            .zip(seat.downcast_ref::<WaylandSeat>())
+            .filter(|_| seat.pointer().is_some())
+            .and_then(|(ws, wseat)| ws.wl_surface().zip(wseat.wl_seat()));
+
+        let Some((wl_surface, wl_seat)) = wayland_handles else {
+            if let Some(grab) = evdev_grab {
+                let mut inner = self.inner.borrow_mut();
+                inner.state.input_handle = Some(input_handle);
+                inner.state.evdev_grab = Some(grab);
+                return true;
+            }
             return false;
         };
         let display = surface.display();
 
-        let started = {
+        let started_wayland = {
             let mut inner = self.inner.borrow_mut();
-            inner.release_active_lock();
             if !inner.ensure_initialized(&display) {
+                if let Some(grab) = evdev_grab {
+                    inner.state.input_handle = Some(input_handle);
+                    inner.state.evdev_grab = Some(grab);
+                    return true;
+                }
                 return false;
             }
             let (Some(conn), Some(queue), Some(constraints), Some(rel_manager)) = (
@@ -549,6 +628,11 @@ impl WaylandPointerLock {
                 inner.state.constraints.as_ref(),
                 inner.state.rel_manager.as_ref(),
             ) else {
+                if let Some(grab) = evdev_grab {
+                    inner.state.input_handle = Some(input_handle);
+                    inner.state.evdev_grab = Some(grab);
+                    return true;
+                }
                 return false;
             };
             let qh = queue.handle();
@@ -561,15 +645,22 @@ impl WaylandPointerLock {
                 &qh,
                 (),
             );
-            let relative_pointer = rel_manager.get_relative_pointer(&wl_pointer, &qh, ());
+            // Skip Wayland relative_pointer while direct evdev grab owns raw mouse deltas;
+            // zwp_locked_pointer_v1 still traps stray touchpad motion and signals compositor unlock.
+            let relative_pointer = if evdev_grab.is_none() {
+                Some(rel_manager.get_relative_pointer(&wl_pointer, &qh, ()))
+            } else {
+                None
+            };
             let flush_res = conn.flush();
             inner.state.input_handle = Some(input_handle);
+            inner.state.evdev_grab = evdev_grab;
             inner.state.compositor_locked = false;
             inner.state.lock_pending = true;
             inner.state.received_rel_motion = false;
             inner.wl_pointer = Some(wl_pointer);
             inner.locked_pointer = Some(locked_pointer);
-            inner.relative_pointer = Some(relative_pointer);
+            inner.relative_pointer = relative_pointer;
             if let Err(err) = flush_res {
                 warn!(?err, "failed to flush Wayland pointer lock request");
                 inner.release_active_lock();
@@ -578,7 +669,7 @@ impl WaylandPointerLock {
             true
         };
 
-        let wl_fd = if started {
+        let wl_fd = if started_wayland {
             self.inner
                 .borrow()
                 .conn
@@ -589,7 +680,7 @@ impl WaylandPointerLock {
             -1
         };
 
-        if started {
+        if started_wayland {
             let inner_weak = Rc::downgrade(&self.inner);
             let source_id = if wl_fd >= 0 {
                 attach_wayland_dispatch_source(wl_fd, inner_weak.clone())
@@ -621,7 +712,7 @@ impl WaylandPointerLock {
             self.inner.borrow_mut().poll_source = Some(source_id);
         }
 
-        started
+        started_wayland
     }
 
     /// Destroys active lock/relative-pointer objects and releases our auxiliary `wl_pointer`.
@@ -634,35 +725,53 @@ impl WaylandPointerLock {
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
             if inner.locked_pointer.is_some() && !inner.unavailable {
                 let _ = inner.dispatch_pending();
+            } else {
+                inner.check_evdev_liveness();
             }
         }
     }
 
-    /// Returns `true` when the compositor has delivered relative motion events during the active lock.
-    pub fn is_receiving_relative_motion(&self) -> bool {
+    /// Returns `true` when direct `evdev` mouse grab is actively streaming raw events.
+    #[allow(dead_code)]
+    pub fn is_evdev_active(&self) -> bool {
         self.inner
             .try_borrow()
-            .map(|i| i.state.compositor_locked && i.state.received_rel_motion)
+            .map(|i| i.state.evdev_grab.as_ref().is_some_and(EvdevMouseGrab::is_alive))
             .unwrap_or(false)
     }
 
-    /// Returns `true` when native Wayland pointer lock is requested and supported (suppresses cursor-delta fallback).
-    pub fn is_wayland_lock_active(&self) -> bool {
+    /// Returns `true` when direct `evdev` or the compositor is delivering relative motion during the active lock.
+    pub fn is_receiving_relative_motion(&self) -> bool {
         self.inner
             .try_borrow()
             .map(|i| {
-                i.locked_pointer.is_some()
-                    && !i.unavailable
-                    && (i.state.compositor_locked || i.state.lock_pending)
+                i.state.evdev_grab.as_ref().is_some_and(EvdevMouseGrab::is_alive)
+                    || (i.state.compositor_locked && i.state.received_rel_motion)
             })
             .unwrap_or(false)
     }
 
-    /// Returns `true` when a lock request is currently held (pending or active).
+    /// Returns `true` when direct `evdev` grab or native Wayland pointer lock is active (suppresses cursor-delta fallback).
+    pub fn is_wayland_lock_active(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|i| {
+                i.state.evdev_grab.as_ref().is_some_and(EvdevMouseGrab::is_alive)
+                    || (i.locked_pointer.is_some()
+                        && !i.unavailable
+                        && (i.state.compositor_locked || i.state.lock_pending))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when a lock request (direct `evdev` or Wayland) is currently held.
     pub fn has_lock_request(&self) -> bool {
         self.inner
             .try_borrow()
-            .map(|i| i.locked_pointer.is_some())
+            .map(|i| {
+                i.state.evdev_grab.as_ref().is_some_and(EvdevMouseGrab::is_alive)
+                    || i.locked_pointer.is_some()
+            })
             .unwrap_or(false)
     }
 }

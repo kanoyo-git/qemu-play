@@ -36,13 +36,29 @@ pub struct QmpMouseInfo {
 pub struct QmpClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    read_timeout: Duration,
 }
 
 impl QmpClient {
     /// Connects to `sock_path` (retrying while QEMU starts up) and negotiates `qmp_capabilities`.
     pub fn connect_with_retry(sock_path: &Path, timeout: Duration) -> QemuResult<Self> {
+        Self::connect_with_retry_checked(sock_path, timeout, || true)
+    }
+
+    /// Connects to `sock_path`, aborting immediately if `is_alive()` returns `false`.
+    pub fn connect_with_retry_checked<F: FnMut() -> bool>(
+        sock_path: &Path,
+        timeout: Duration,
+        mut is_alive: F,
+    ) -> QemuResult<Self> {
         let deadline = Instant::now() + timeout;
         let stream = loop {
+            if !is_alive() {
+                return Err(QemuError::QmpConnect {
+                    path: sock_path.to_path_buf(),
+                    detail: "QEMU exited before opening QMP socket".to_string(),
+                });
+            }
             match UnixStream::connect(sock_path) {
                 Ok(stream) => break stream,
                 Err(err) => {
@@ -71,9 +87,10 @@ impl QmpClient {
         let mut client = Self {
             reader: BufReader::new(reader_stream),
             writer: stream,
+            read_timeout,
         };
 
-        let greeting = read_json_line(&mut client.reader)?;
+        let greeting = read_json_line(&mut client.reader, read_timeout)?;
         if greeting.get("QMP").is_none() {
             return Err(QemuError::QmpProtocol(format!(
                 "expected QMP greeting, got: {greeting}"
@@ -96,13 +113,19 @@ impl QmpClient {
         let cmsgs = [ControlMessage::ScmRights(&raw_fds)];
         let iov = [IoSlice::new(payload.as_bytes())];
 
-        let sent = sendmsg::<nix::sys::socket::UnixAddr>(
-            self.writer.as_raw_fd(),
-            &iov,
-            &cmsgs,
-            MsgFlags::empty(),
-            None,
-        )?;
+        let sent = loop {
+            match sendmsg::<nix::sys::socket::UnixAddr>(
+                self.writer.as_raw_fd(),
+                &iov,
+                &cmsgs,
+                MsgFlags::empty(),
+                None,
+            ) {
+                Ok(n) => break n,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        };
         if sent != payload.len() {
             return Err(QemuError::QmpProtocol(format!(
                 "short SCM_RIGHTS sendmsg: sent {sent}/{} bytes",
@@ -110,7 +133,7 @@ impl QmpClient {
             )));
         }
 
-        read_command_response(&mut self.reader, "getfd")?;
+        read_command_response(&mut self.reader, "getfd", self.read_timeout)?;
         Ok(())
     }
 
@@ -157,6 +180,24 @@ impl QmpClient {
         parse_vcpu_tids(&ret)
     }
 
+    /// Queries QEMU IOThread host thread IDs via `query-iothreads` for core-split pinning.
+    pub fn query_iothread_tids(&mut self) -> QemuResult<Vec<(String, u32)>> {
+        let ret = self.execute("query-iothreads", None)?;
+        parse_iothread_tids(&ret)
+    }
+
+    /// Pauses guest vCPU execution via QMP `stop`.
+    pub fn stop_vm(&mut self) -> QemuResult<()> {
+        self.execute("stop", None)?;
+        Ok(())
+    }
+
+    /// Resumes guest vCPU execution via QMP `cont`.
+    pub fn cont_vm(&mut self) -> QemuResult<()> {
+        self.execute("cont", None)?;
+        Ok(())
+    }
+
     /// Sends a raw QMP command and returns its `"return"` JSON object.
     pub fn execute(&mut self, command: &str, arguments: Option<Value>) -> QemuResult<Value> {
         let mut msg = json!({ "execute": command });
@@ -166,16 +207,16 @@ impl QmpClient {
         let line = format!("{}\r\n", serde_json::to_string(&msg)?);
         self.writer.write_all(line.as_bytes()).map_err(QemuError::io)?;
         self.writer.flush().map_err(QemuError::io)?;
-        read_command_response(&mut self.reader, command)
+        read_command_response(&mut self.reader, command, self.read_timeout)
     }
 }
 
-fn read_json_line<R: BufRead>(reader: &mut R) -> QemuResult<Value> {
+fn read_json_line<R: BufRead>(reader: &mut R, timeout: Duration) -> QemuResult<Value> {
     let mut buf = String::new();
     let bytes = reader.read_line(&mut buf).map_err(|err| match err.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-            QemuError::QmpTimeout { timeout_ms: 10_000 }
-        }
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => QemuError::QmpTimeout {
+            timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
+        },
         _ => QemuError::io(err),
     })?;
     if bytes == 0 {
@@ -206,13 +247,38 @@ pub(crate) fn parse_vcpu_tids(ret: &Value) -> QemuResult<Vec<u32>> {
     Ok(indexed.into_iter().map(|(_, tid)| tid).collect())
 }
 
+pub(crate) fn parse_iothread_tids(ret: &Value) -> QemuResult<Vec<(String, u32)>> {
+    let arr = ret.as_array().ok_or_else(|| {
+        QemuError::QmpProtocol("query-iothreads returned non-array value".to_string())
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(tid) = entry.get("thread-id").and_then(Value::as_u64) {
+            if let Ok(tid_u32) = u32::try_from(tid) {
+                out.push((id.to_string(), tid_u32));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Reads QMP JSON lines until a `"return"` or `"error"` reply arrives, skipping async `"event"` frames.
 pub(crate) fn read_command_response<R: BufRead>(
     reader: &mut R,
     command: &str,
+    timeout: Duration,
 ) -> QemuResult<Value> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let msg = read_json_line(reader)?;
+        if Instant::now() >= deadline {
+            return Err(QemuError::QmpTimeout {
+                timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
+            });
+        }
+        let msg = read_json_line(reader, timeout)?;
         if let Some(event) = msg.get("event").and_then(Value::as_str) {
             tracing::debug!(event, payload = %msg, "skipping async QMP event");
             continue;
@@ -254,7 +320,8 @@ mod tests {
             "{\"return\":{\"running\":true,\"singlestep\":false,\"status\":\"running\"}}\r\n"
         );
         let mut reader = Cursor::new(stream.as_bytes());
-        let ret = read_command_response(&mut reader, "query-status").expect("response");
+        let ret = read_command_response(&mut reader, "query-status", Duration::from_secs(5))
+            .expect("response");
         let status: VmStatus = serde_json::from_value(ret).expect("decode VmStatus");
         assert!(status.running);
         assert_eq!(status.status, "running");
@@ -267,7 +334,8 @@ mod tests {
             "{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"bad command\"}}\r\n"
         );
         let mut reader = Cursor::new(stream.as_bytes());
-        let err = read_command_response(&mut reader, "nope").expect_err("should fail");
+        let err = read_command_response(&mut reader, "nope", Duration::from_secs(5))
+            .expect_err("should fail");
         match err {
             QemuError::QmpCommand {
                 command,
@@ -291,5 +359,18 @@ mod tests {
         ]);
         let tids = parse_vcpu_tids(&payload).expect("parse tids");
         assert_eq!(tids, vec![1001, 1002, 1003]);
+    }
+
+    #[test]
+    fn parse_iothread_tids_extracts_id_and_tid() {
+        let payload = json!([
+            {"id": "io_data", "thread-id": 2001},
+            {"id": "io_ro", "thread-id": 2002}
+        ]);
+        let tids = parse_iothread_tids(&payload).expect("parse iothreads");
+        assert_eq!(
+            tids,
+            vec![("io_data".to_string(), 2001), ("io_ro".to_string(), 2002)]
+        );
     }
 }

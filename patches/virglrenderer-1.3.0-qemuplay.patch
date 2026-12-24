@@ -1,5 +1,5 @@
 diff --git a/src/virglrenderer.c b/src/virglrenderer.c
-index 79717fc..d7aaad9 100644
+index 79717fc..573e6db 100644
 --- a/src/virglrenderer.c
 +++ b/src/virglrenderer.c
 @@ -883,9 +883,14 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
@@ -63,7 +63,21 @@ index 79717fc..d7aaad9 100644
     if (*fd >= 0)
        return 0;
  
-@@ -1530,7 +1548,7 @@ int virgl_renderer_attach_fence(int ctx_id, int fence_fd)
+@@ -1500,7 +1518,12 @@ int virgl_renderer_export_signalled_fence(void)
+    TRACE_FUNC();
+ 
+    /* transfers FD ownership to caller, returns -1 on failure */
+-   return virgl_fence_get_last_signalled_fence_fd();
++   int fd = virgl_fence_get_last_signalled_fence_fd();
++   if (fd >= 0)
++      return fd;
++   if (vrend_renderer_export_signaled_ctx0_fence(&fd) == 0)
++      return fd;
++   return -1;
+ }
+ 
+ static int attach_in_fence_fd(struct virgl_context *ctx, int fence_fd)
+@@ -1530,7 +1553,7 @@ int virgl_renderer_attach_fence(int ctx_id, int fence_fd)
  
  int virgl_renderer_get_fence_fd(uint64_t fence_id)
  {
@@ -72,7 +86,7 @@ index 79717fc..d7aaad9 100644
  }
  
  static int virgl_renderer_context_attach_in_fence(struct virgl_context *ctx,
-@@ -1547,7 +1565,7 @@ static int virgl_renderer_context_attach_in_fence(struct virgl_context *ctx,
+@@ -1547,7 +1570,7 @@ static int virgl_renderer_context_attach_in_fence(struct virgl_context *ctx,
      *       IDs are always valid. It's caller's responsibility to validate
      *       fence IDs.
      */
@@ -82,21 +96,50 @@ index 79717fc..d7aaad9 100644
        return 0;
  
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 4bf88e0..ec6001e 100644
+index dc4eec4..2203c21 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -903,6 +903,10 @@ static inline bool vrend_format_can_sample(enum virgl_formats format)
-       return true;
+@@ -353,6 +353,9 @@ struct global_renderer_state {
+    struct list_head fence_list;
+    struct list_head fence_wait_list;
+    struct vrend_fence *fence_waiting;
++   uint64_t last_signalled_ctx0_fence_id;
++   void *transfer_buf;
++   size_t transfer_buf_size;
  
- #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
-+#if !defined(MINIGBM)
-+   if (!vrend_state.gbm_layout_feat)
-+      return false;
-+#endif
-    uint32_t gbm_format = 0;
-    if (virgl_gbm_convert_format(&format, &gbm_format))
+    int gl_major_ver;
+    int gl_minor_ver;
+@@ -1400,6 +1403,7 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+    shader->id = glCreateShader(conv_shader_type(shader->sel->type));
+    glShaderSource(shader->id, shader->glsl_strings.num_strings, shader_parts, NULL);
+    glCompileShader(shader->id);
++#ifdef CHECK_GL_ERRORS
+    glGetShaderiv(shader->id, GL_COMPILE_STATUS, &param);
+    if (param == GL_FALSE) {
+       char infolog[65536];
+@@ -1410,6 +1414,9 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+       vrend_shader_dump(shader);
        return false;
-@@ -7350,9 +7354,9 @@ static void wait_sync(struct vrend_fence *fence)
+    }
++#else
++   (void)param;
++#endif
+ 
+    if (shader->sel->sinfo.separable_program) {
+        shader->program_id = glCreateProgram();
+@@ -7214,6 +7221,11 @@ static void vrend_free_sync_thread(void)
+    cnd_signal(&vrend_state.fence_cond);
+    mtx_unlock(&vrend_state.fence_mutex);
+ 
++   mtx_lock(&vrend_state.poll_mutex);
++   vrend_state.polling = false;
++   cnd_broadcast(&vrend_state.poll_cond);
++   mtx_unlock(&vrend_state.poll_mutex);
++
+    thrd_join(vrend_state.sync_thread, NULL);
+    vrend_state.sync_thread = 0;
+ 
+@@ -7354,15 +7366,23 @@ static void wait_sync(struct vrend_fence *fence)
           assert(ret);
           ts.tv_sec += 5;
           ret = cnd_timedwait(&vrend_state.poll_cond, &vrend_state.poll_mutex, &ts);
@@ -104,11 +147,86 @@ index 4bf88e0..ec6001e 100644
 +         if (ret == thrd_timeout)
              virgl_warn("timeout (5s) waiting for renderer poll() to finish.");
 -      } while (vrend_state.polling && ret);
-+      } while (vrend_state.polling);
++         else if (ret == thrd_error) {
++            virgl_warn("cnd_timedwait error waiting for renderer poll().");
++            break;
++         }
++      } while (vrend_state.polling && !vrend_state.stop_sync_thread);
     }
  
     /* vrend_free_fences_for_context might have marked the fence invalid
-@@ -7516,6 +7520,10 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
+     * by setting fence->ctx to NULL
+     */
+    if (ctx) {
++      if (ctx == vrend_state.ctx0 &&
++          fence->fence_id > vrend_state.last_signalled_ctx0_fence_id) {
++         vrend_state.last_signalled_ctx0_fence_id = fence->fence_id;
++      }
+       ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
+    }
+ 
+@@ -7388,13 +7408,44 @@ static int thread_sync(UNUSED void *arg)
+          break;
+       }
+ 
+-      list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
++      while (!list_is_empty(&vrend_state.fence_wait_list)) {
+          if (vrend_state.stop_sync_thread)
+             break;
++         struct vrend_fence *fence = list_first_entry(&vrend_state.fence_wait_list,
++                                                      struct vrend_fence, fences);
+          list_del(&fence->fences);
+-         vrend_state.fence_waiting = fence;
++         struct list_head merged;
++         list_inithead(&merged);
++         struct vrend_fence *target = fence;
++         if (target->ctx && (target->flags & VIRGL_RENDERER_FENCE_FLAG_MERGEABLE)) {
++            while (!list_is_empty(&vrend_state.fence_wait_list)) {
++               struct vrend_fence *next = list_first_entry(&vrend_state.fence_wait_list,
++                                                           struct vrend_fence, fences);
++               if (next->ctx != target->ctx ||
++                   !(next->flags & VIRGL_RENDERER_FENCE_FLAG_MERGEABLE))
++                  break;
++               list_del(&next->fences);
++               list_addtail(&target->fences, &merged);
++               target = next;
++            }
++         }
++         vrend_state.fence_waiting = target;
+          mtx_unlock(&vrend_state.fence_mutex);
+-         wait_sync(fence);
++         wait_sync(target);
++         if (!list_is_empty(&merged)) {
++            list_for_each_entry_safe(struct vrend_fence, mf, &merged, fences) {
++               mtx_lock(&vrend_state.fence_mutex);
++               struct vrend_context *mctx = mf->ctx;
++               if (mctx && mctx == vrend_state.ctx0 &&
++                   mf->fence_id > vrend_state.last_signalled_ctx0_fence_id) {
++                  vrend_state.last_signalled_ctx0_fence_id = mf->fence_id;
++               }
++               mtx_unlock(&vrend_state.fence_mutex);
++               if (mctx)
++                  mctx->fence_retire(mf->fence_id, mctx->fence_retire_data);
++               free_fence_locked(mf);
++            }
++         }
+          mtx_lock(&vrend_state.fence_mutex);
+       }
+    }
+@@ -7513,6 +7564,12 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
+       if (!ret)
+          return VIRGL_RESOURCE_FD_DMABUF;
+    }
++
++   if ((res->storage_bits & VREND_STORAGE_GL_TEXTURE) && res->gl_id && egl) {
++      vrend_renderer_force_ctx_0();
++      if (virgl_egl_get_fd_for_texture(egl, res->gl_id, fd) == 0)
++         return VIRGL_RESOURCE_FD_DMABUF;
++   }
+ #endif
+ 
+    return VIRGL_RESOURCE_FD_INVALID;
+@@ -7520,6 +7577,10 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
  
  bool vrend_check_no_error(struct vrend_context *ctx)
  {
@@ -119,7 +237,7 @@ index 4bf88e0..ec6001e 100644
     GLenum err;
  
     err = glGetError();
-@@ -7523,18 +7531,11 @@ bool vrend_check_no_error(struct vrend_context *ctx)
+@@ -7527,18 +7588,11 @@ bool vrend_check_no_error(struct vrend_context *ctx)
        return true;
  
     while (err != GL_NO_ERROR) {
@@ -138,7 +256,18 @@ index 4bf88e0..ec6001e 100644
  #endif
  }
  
-@@ -8930,6 +8931,10 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+@@ -7801,6 +7855,10 @@ vrend_renderer_fini(void)
+    vrend_state.current_ctx = NULL;
+    vrend_state.current_hw_ctx = NULL;
+ 
++   free(vrend_state.transfer_buf);
++   vrend_state.transfer_buf = NULL;
++   vrend_state.transfer_buf_size = 0;
++
+    vrend_state.finishing = false;
+ }
+ 
+@@ -8934,6 +8992,10 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
     }
  #endif
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
@@ -149,7 +278,42 @@ index 4bf88e0..ec6001e 100644
     if (res->gbm_bo)
        gbm_bo_destroy(res->gbm_bo);
  #endif
-@@ -10001,7 +10006,8 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+@@ -9375,11 +9437,16 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+             return EINVAL;
+          }
+ 
+-         data = malloc(send_size);
+-         if (!data) {
+-            virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
+-            return ENOMEM;
++         if (send_size > vrend_state.transfer_buf_size) {
++            void *nb = realloc(vrend_state.transfer_buf, send_size);
++            if (!nb) {
++               virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
++               return ENOMEM;
++            }
++            vrend_state.transfer_buf = nb;
++            vrend_state.transfer_buf_size = send_size;
+          }
++         data = vrend_state.transfer_buf;
+          read_transfer_data(iov, num_iovs, data, res->base.format, info->offset,
+                             stride, layer_stride, info->box, invert);
+       } else {
+@@ -9573,8 +9640,11 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
+ 
+       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+ 
+-      if (need_temp)
+-         free(data);
++      if (need_temp && vrend_state.transfer_buf_size > (32u * 1024u * 1024u)) {
++         free(vrend_state.transfer_buf);
++         vrend_state.transfer_buf = NULL;
++         vrend_state.transfer_buf_size = 0;
++      }
+    }
+    return 0;
+ }
+@@ -10005,7 +10075,8 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
     if (res->gbm_bo && (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
                         !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
@@ -159,7 +323,7 @@ index 4bf88e0..ec6001e 100644
        if (success)
           return 0;
        else
-@@ -10094,11 +10100,12 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
+@@ -10098,11 +10169,12 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
  #if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
     if (res->gbm_bo) {
        assert(!info->synchronized);
@@ -177,7 +341,7 @@ index 4bf88e0..ec6001e 100644
     }
  #endif
  
-@@ -10147,11 +10154,12 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
+@@ -10151,11 +10223,12 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
        }
  
        if (use_gbm) {
@@ -195,7 +359,7 @@ index 4bf88e0..ec6001e 100644
           if (success)
              return 0;
           virgl_warn("GBM copy transfer failed, try GL\n");
-@@ -10209,11 +10217,12 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
+@@ -10213,11 +10286,12 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
        }
  
        if (use_gbm) {
@@ -213,7 +377,20 @@ index 4bf88e0..ec6001e 100644
           if (success)
              return 0;
           virgl_warn("GBM read failed, try GL\n");
-@@ -11368,14 +11377,6 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+@@ -10606,10 +10680,12 @@ vrend_copy_sub_image(struct vrend_resource* src_res, struct vrend_resource * dst
+    // temporarily added to disable strict error checking and fix guests that are still using pre 20.x
+    // mesa/virgl drivers that generate an error here during window resizes:
+    //   "ERROR: GL_INVALID_VALUE in glCopyImageSubData(srcX or srcWidth exceeds image bounds)"
++#ifdef CHECK_GL_ERRORS
+    if (has_bit(src_res->storage_bits, VREND_STORAGE_GBM_BUFFER) &&
+        glGetError() != GL_NO_ERROR) {
+       virgl_warn("glCopyImageSubData maybe fail\n");
+    }
++#endif
+ }
+ 
+ static bool resource_dest_contains_box(struct vrend_resource *src_res,
+@@ -11372,14 +11448,6 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
        list_addtail(&fence->fences, &vrend_state.fence_list);
     }
  
@@ -228,7 +405,18 @@ index 4bf88e0..ec6001e 100644
     return 0;
  
   fail:
-@@ -12981,6 +12982,14 @@ void *vrend_renderer_get_cursor_contents(struct pipe_resource *pres,
+@@ -11463,6 +11531,10 @@ void vrend_renderer_check_fences(void)
+ 
+    list_for_each_entry_safe(struct vrend_fence, fence, &retired_fences, fences) {
+       struct vrend_context *ctx = fence->ctx;
++      if (ctx == vrend_state.ctx0 &&
++          fence->fence_id > vrend_state.last_signalled_ctx0_fence_id) {
++         vrend_state.last_signalled_ctx0_fence_id = fence->fence_id;
++      }
+       ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
+ 
+       free_fence_locked(fence);
+@@ -12985,6 +13057,14 @@ void *vrend_renderer_get_cursor_contents(struct pipe_resource *pres,
  void vrend_renderer_force_ctx_0(void)
  {
     TRACE_FUNC();
@@ -243,7 +431,7 @@ index 4bf88e0..ec6001e 100644
     vrend_state.current_ctx = NULL;
     vrend_state.current_hw_ctx = NULL;
     vrend_hw_switch_context(vrend_state.ctx0, true);
-@@ -13100,7 +13109,7 @@ void vrend_renderer_resource_get_info(struct pipe_resource *pres,
+@@ -13104,7 +13184,7 @@ void vrend_renderer_resource_get_info(struct pipe_resource *pres,
  
     elsize = util_format_get_blocksize(res->base.format);
  
@@ -252,8 +440,99 @@ index 4bf88e0..ec6001e 100644
     info->width = res->base.width0;
     info->height = res->base.height0;
     info->depth = res->base.depth0;
+@@ -13272,6 +13352,7 @@ void vrend_renderer_prepare_reset(void)
+ void vrend_renderer_reset(void)
+ {
+    vrend_free_fences();
++   vrend_state.last_signalled_ctx0_fence_id = 0;
+    vrend_blitter_fini();
+ 
+    vrend_destroy_context(vrend_state.ctx0);
+@@ -13568,6 +13649,17 @@ static bool find_ctx0_fence_locked(struct list_head *fence_list,
+ }
+ #endif
+ 
++int vrend_renderer_export_signaled_ctx0_fence(int *out_fd) {
++#ifdef HAVE_EPOXY_EGL_H
++   if (!vrend_state.use_egl_fence)
++      return -EINVAL;
++   return virgl_egl_export_signaled_fence(egl, out_fd) ? 0 : -EINVAL;
++#else
++   (void)out_fd;
++   return -EINVAL;
++#endif
++}
++
+ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd) {
+ #ifdef HAVE_EPOXY_EGL_H
+    int ret = 0;
+@@ -13585,14 +13677,19 @@ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd) {
+                                        fence_id,
+                                        &seen_first,
+                                        &fence);
++   if (!found && vrend_state.fence_waiting &&
++       vrend_state.fence_waiting->ctx == vrend_state.ctx0) {
++      seen_first = true;
++      if (vrend_state.fence_waiting->fence_id == fence_id) {
++         fence = vrend_state.fence_waiting;
++         found = true;
++      }
++   }
+    if (!found) {
+       found = find_ctx0_fence_locked(&vrend_state.fence_wait_list,
+                                      fence_id,
+                                      &seen_first,
+                                      &fence);
+-      /* consider signaled when no active ctx0 fence at all */
+-      if (!found && !seen_first)
+-         found = true;
+    }
+ 
+    if (found) {
+@@ -13600,6 +13697,10 @@ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd) {
+          ret = virgl_egl_export_fence(egl, fence->eglsyncobj, out_fd) ? 0 : -EINVAL;
+       else
+          ret = virgl_egl_export_signaled_fence(egl, out_fd) ? 0 : -EINVAL;
++   } else if (fence_id > 0 && fence_id <= vrend_state.last_signalled_ctx0_fence_id) {
++      ret = virgl_egl_export_signaled_fence(egl, out_fd) ? 0 : -EINVAL;
++   } else {
++      ret = -EINVAL;
+    }
+ 
+    if (vrend_state.sync_thread)
+@@ -13765,6 +13866,30 @@ vrend_renderer_pipe_resource_get_layout(struct vrend_context *ctx,
+          }
+       }
+    }
++#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM)
++   else if ((res->storage_bits & VREND_STORAGE_GL_TEXTURE) && res->gl_id && egl) {
++      int fourcc = 0, planes = 0, fd = -1, stride = 0, offset = 0;
++      bool has_dmabuf = false;
++      uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++
++      vrend_renderer_force_ctx_0();
++      if (virgl_egl_get_attrs_for_texture(egl, res->gl_id, res->base.format,
++                                          &fourcc, &has_dmabuf, &planes, &modifier) == 0 &&
++          has_dmabuf && planes == 1 &&
++          virgl_egl_get_fd_for_texture2(egl, res->gl_id, &fd, &stride, &offset) == 0 &&
++          fd >= 0) {
++         off_t size = lseek(fd, 0, SEEK_END);
++         close(fd);
++         if (size > 0) {
++            layout.num_planes = 1;
++            layout.modifier = modifier;
++            layout.planes[0].offset = (uint64_t)offset;
++            layout.planes[0].stride = (uint32_t)stride;
++            layout.planes[0].size = (uint32_t)size;
++         }
++      }
++   }
++#endif
+ 
+    if (out_res->iov) {
+       if (vrend_write_to_iovec(out_res->iov, out_res->num_iovs, 0,
 diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
-index adb1213..c429440 100644
+index adb1213..5bff4f1 100644
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
 @@ -104,6 +104,9 @@ struct vrend_resource {
@@ -266,6 +545,14 @@ index adb1213..c429440 100644
  #ifdef WIN32
     ID3D11Texture2D *d3d_tex2d;
  #endif
+@@ -462,6 +465,7 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+ void vrend_renderer_check_fences(void);
+ 
+ int vrend_renderer_create_ctx0_fence(uint32_t fence_id);
++int vrend_renderer_export_signaled_ctx0_fence(int *out_fd);
+ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd);
+ 
+ bool vrend_hw_switch_context(struct vrend_context *ctx, bool now);
 diff --git a/src/vrend/vrend_winsys.c b/src/vrend/vrend_winsys.c
 index d4c9b9e..31c1836 100644
 --- a/src/vrend/vrend_winsys.c
@@ -315,7 +602,7 @@ index 215649c..1544ccf 100644
  virgl_renderer_gl_context vrend_winsys_create_context(struct virgl_gl_ctx_param *param);
  void vrend_winsys_destroy_context(virgl_renderer_gl_context ctx);
 diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
-index 4ddcd0d..639ab00 100644
+index 4ddcd0d..2cd753a 100644
 --- a/src/vrend/vrend_winsys_egl.c
 +++ b/src/vrend/vrend_winsys_egl.c
 @@ -575,7 +575,7 @@ virgl_egl_win32_init(UNUSED struct virgl_egl *egl)
@@ -327,7 +614,7 @@ index 4ddcd0d..639ab00 100644
  {
     const char *extensions;
     struct virgl_egl *egl;
-@@ -605,8 +605,12 @@ struct virgl_egl *virgl_egl_init_external(EGLDisplay egl_display)
+@@ -605,8 +605,13 @@ struct virgl_egl *virgl_egl_init_external(EGLDisplay egl_display)
        goto fail;
  
  #ifdef ENABLE_GBM
@@ -337,7 +624,8 @@ index 4ddcd0d..639ab00 100644
 +      goto fail;
     egl->gbm = gbm;
 +#else
-+   (void)drm_fd;
++   if (drm_fd >= 0)
++      close(drm_fd);
  #endif
  
     virgl_egl_win32_init(egl);
@@ -355,20 +643,18 @@ index 4af897b..1155c29 100644
  virgl_renderer_gl_context virgl_egl_create_context(struct virgl_egl *egl,
                                                     struct virgl_gl_ctx_param *vparams);
 diff --git a/src/vrend/vrend_winsys_gbm.c b/src/vrend/vrend_winsys_gbm.c
-index 67f55b1..94319b7 100644
+index 5dbe527..70e3986 100644
 --- a/src/vrend/vrend_winsys_gbm.c
 +++ b/src/vrend/vrend_winsys_gbm.c
-@@ -34,6 +34,9 @@
+@@ -33,6 +33,7 @@
+ #include <string.h>
  #include <xf86drm.h>
  #include <unistd.h>
++#include <errno.h>
  #include <sys/mman.h>
-+#include <sys/ioctl.h>
-+#include <sys/stat.h>
-+#include <linux/dma-buf.h>
- 
- #include "util/u_math.h"
- #include "util/u_memory.h"
-@@ -335,10 +338,44 @@ int virgl_gbm_convert_format(uint32_t *virgl_format, uint32_t *gbm_format)
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+@@ -338,27 +339,50 @@ int virgl_gbm_convert_format(uint32_t *virgl_format, uint32_t *gbm_format)
  }
  
  #ifdef ENABLE_GBM_ALLOCATION
@@ -393,8 +679,12 @@ index 67f55b1..94319b7 100644
 +{
 +   struct dma_buf_sync sync = { .flags = flags };
 +   for (int p = 0; p < cache->plane_count && p < VIRGL_GBM_MAX_PLANES; p++) {
-+      if (cache->plane_owns_map[p] && cache->plane_fds[p] >= 0)
-+         (void)ioctl(cache->plane_fds[p], DMA_BUF_IOCTL_SYNC, &sync);
++      if (cache->plane_owns_map[p] && cache->plane_fds[p] >= 0) {
++         int src;
++         do {
++            src = ioctl(cache->plane_fds[p], DMA_BUF_IOCTL_SYNC, &sync);
++         } while (src == -1 && (errno == EINTR || errno == EAGAIN));
++      }
 +   }
 +}
 +
@@ -406,21 +696,31 @@ index 67f55b1..94319b7 100644
 +                              const struct vrend_transfer_info *info)
  {
     void *map_data = NULL;
-+   void *addr = NULL;
-+   bool use_dmabuf_mmap = false;
+    void *addr = NULL;
+    bool use_dmabuf_mmap = false;
+-   int plane_fds[VIRGL_GBM_MAX_PLANES];
+-   void *plane_maps[VIRGL_GBM_MAX_PLANES];
+-   size_t plane_sizes[VIRGL_GBM_MAX_PLANES];
+-   struct stat plane_stats[VIRGL_GBM_MAX_PLANES];
+-   bool plane_owns_map[VIRGL_GBM_MAX_PLANES];
 +   bool sync_started = false;
 +   bool cache_is_temp = false;
 +   struct virgl_gbm_transfer_cache *cache = NULL;
-+   int ret = -1;
+    int ret = -1;
     uint32_t guest_plane_offset, guest_stride0, host_map_stride0;
  
+-   for (int i = 0; i < VIRGL_GBM_MAX_PLANES; i++) {
+-      plane_fds[i] = -1;
+-      plane_maps[i] = NULL;
+-      plane_sizes[i] = 0;
+-      plane_owns_map[i] = false;
+-   }
+-
     uint32_t width = gbm_bo_get_width(bo);
-@@ -346,21 +383,110 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
+    uint32_t height = gbm_bo_get_height(bo);
     uint32_t format = gbm_bo_get_format(bo);
-    int plane_count = gbm_bo_get_plane_count(bo);
-    const struct planar_layout *layout = layout_from_format(format);
--   if (!layout)
-+   if (!layout || plane_count <= 0 || plane_count > VIRGL_GBM_MAX_PLANES)
+@@ -367,74 +391,105 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
+    if (!layout || plane_count <= 0 || plane_count > VIRGL_GBM_MAX_PLANES)
        return -1;
  
 +   bool full_overwrite = (info->box->x == 0 && info->box->y == 0 &&
@@ -438,9 +738,34 @@ index 67f55b1..94319b7 100644
 -         info->box->width == (int)width && info->box->height == (int)height))
 -      map_flags |= GBM_BO_TRANSFER_READ;
 -
--   void *addr = gbm_bo_map(bo, 0, 0, width, height, map_flags, &host_map_stride0, &map_data);
--   if (!addr || addr == MAP_FAILED)
--      return -1;
+-   addr = gbm_bo_map(bo, 0, 0, width, height, map_flags, &host_map_stride0, &map_data);
+-   if (!addr || addr == MAP_FAILED) {
+-      /* NVIDIA proprietary GBM fails gbm_bo_map() on linear multi-plane YUV BOs even though
+-       * mmap() + DMA_BUF_IOCTL_SYNC on the exported dma_buf fd succeeds. */
+-      addr = NULL;
+-      uint64_t mod = gbm_bo_get_modifier(bo);
+-      if (mod != 0 && mod != 0x00ffffffffffffffULL)
+-         return -1;
+-      use_dmabuf_mmap = true;
+-      uint64_t sync_flags = (direction == VIRGL_TRANSFER_TO_HOST)
+-         ? (DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW)
+-         : (DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+-      for (int p = 0; p < plane_count; p++) {
+-         int pfd = gbm_bo_get_fd_for_plane(bo, p);
+-         if (pfd < 0)
+-            goto out_unmap;
+-         struct stat st;
+-         if (fstat(pfd, &st) != 0) {
+-            close(pfd);
+-            goto out_unmap;
+-         }
+-         int reuse = -1;
+-         for (int prev = 0; prev < p; prev++) {
+-            if (plane_owns_map[prev] &&
+-                plane_stats[prev].st_dev == st.st_dev &&
+-                plane_stats[prev].st_ino == st.st_ino) {
+-               reuse = prev;
+-               break;
 +   if (cache_ptr && *cache_ptr) {
 +      if (direction == VIRGL_TRANSFER_TO_HOST && !(*cache_ptr)->writable) {
 +         virgl_gbm_transfer_cache_destroy(*cache_ptr);
@@ -470,7 +795,8 @@ index 67f55b1..94319b7 100644
 +          * mmap() + DMA_BUF_IOCTL_SYNC on the exported dma_buf fd succeeds. */
 +         addr = NULL;
 +         uint64_t mod = gbm_bo_get_modifier(bo);
-+         if (mod != 0 && mod != 0x00ffffffffffffffULL)
++         /* Only allow DRM_FORMAT_MOD_INVALID for multi-plane YUV linear buffers (NVIDIA GBM). */
++         if (mod != 0 && !(mod == 0x00ffffffffffffffULL && plane_count > 1))
 +            return -1;
 +         cache = calloc(1, sizeof(*cache));
 +         if (!cache)
@@ -491,7 +817,7 @@ index 67f55b1..94319b7 100644
 +            if (fstat(pfd, &st) != 0) {
 +               close(pfd);
 +               goto out_unmap;
-+            }
+             }
 +            int reuse = -1;
 +            for (int prev = 0; prev < p; prev++) {
 +               if (cache->plane_owns_map[prev] &&
@@ -526,85 +852,101 @@ index 67f55b1..94319b7 100644
 +            cache->plane_sizes[p] = (size_t)sz;
 +            plane_stats[p] = st;
 +            cache->plane_owns_map[p] = true;
-+         }
+          }
+-         if (reuse >= 0) {
+-            close(pfd);
+-            plane_maps[p] = plane_maps[reuse];
+-            plane_sizes[p] = plane_sizes[reuse];
+-            plane_stats[p] = plane_stats[reuse];
+-            plane_owns_map[p] = false;
+-            continue;
+-         }
+-         off_t sz = lseek(pfd, 0, SEEK_END);
+-         if (sz <= 0) {
+-            close(pfd);
+-            goto out_unmap;
+-         }
+-         void *m = mmap(NULL, (size_t)sz,
+-                        (direction == VIRGL_TRANSFER_TO_HOST) ? (PROT_READ | PROT_WRITE) : PROT_READ,
+-                        MAP_SHARED, pfd, 0);
+-         if (m == MAP_FAILED) {
+-            close(pfd);
+-            goto out_unmap;
+-         }
+-         struct dma_buf_sync sync = { .flags = sync_flags };
+-         (void)ioctl(pfd, DMA_BUF_IOCTL_SYNC, &sync);
+-         plane_fds[p] = pfd;
+-         plane_maps[p] = m;
+-         plane_sizes[p] = (size_t)sz;
+-         plane_stats[p] = st;
+-         plane_owns_map[p] = true;
 +         host_map_stride0 = gbm_bo_get_stride_for_plane(bo, 0);
 +         cache->host_map_stride0 = host_map_stride0;
-+         if (cache_ptr)
-+            *cache_ptr = cache;
 +         virgl_gbm_sync_planes(cache, DMA_BUF_SYNC_START | sync_rw);
 +         sync_started = true;
-+      }
-+   }
- 
-    guest_plane_offset = info->offset;
-    guest_stride0 = 0;
-@@ -373,13 +499,13 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
-    if (info->stride || info->level) {
-       guest_stride0 = info->stride ? info->stride : info->level;
-       if (guest_stride0 < (uint32_t)info->box->width * layout->bytes_per_pixel[0])
--         return -1;
-+         goto out_unmap;
-    } else {
-       guest_stride0 = width * layout->bytes_per_pixel[0];
+       }
+-      host_map_stride0 = gbm_bo_get_stride_for_plane(bo, 0);
     }
  
-    if (guest_stride0 > host_map_stride0)
--      return -1;
-+      goto out_unmap;
- 
-    for (int plane = 0; plane < plane_count; plane++) {
-       uint32_t host_plane_offset = gbm_bo_get_offset(bo, plane);
-@@ -397,10 +523,20 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
-             ? host_map_stride0 : gbm_bo_get_stride_for_plane(bo, plane);
- 
+    guest_plane_offset = info->offset;
+@@ -474,13 +529,14 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
        uint32_t guest_resource_offset = guest_plane_offset;
--      uint32_t host_resource_offset = host_plane_offset + (subsampled_y * host_plane_stride)
--                                       + subsampled_x * layout->bytes_per_pixel[plane];
-+      size_t host_resource_offset = (size_t)host_plane_offset + ((size_t)subsampled_y * host_plane_stride)
-+                                    + (size_t)subsampled_x * layout->bytes_per_pixel[plane];
+       size_t host_resource_offset = (size_t)host_plane_offset + ((size_t)subsampled_y * host_plane_stride)
+                                     + (size_t)subsampled_x * layout->bytes_per_pixel[plane];
+-      uint8_t *base = use_dmabuf_mmap ? (uint8_t *)plane_maps[plane] : (uint8_t *)addr;
 +      uint8_t *base = use_dmabuf_mmap ? (uint8_t *)cache->plane_maps[plane] : (uint8_t *)addr;
-+      if (use_dmabuf_mmap) {
-+         size_t row_bytes = (size_t)subsampled_width * layout->bytes_per_pixel[plane];
-+         size_t span = subsampled_height > 0
-+            ? ((size_t)(subsampled_height - 1) * host_plane_stride + row_bytes)
-+            : 0;
+       if (use_dmabuf_mmap) {
+          size_t row_bytes = (size_t)subsampled_width * layout->bytes_per_pixel[plane];
+          size_t span = subsampled_height > 0
+             ? ((size_t)(subsampled_height - 1) * host_plane_stride + row_bytes)
+             : 0;
+-         if (host_resource_offset > plane_sizes[plane] || span > plane_sizes[plane] - host_resource_offset)
 +         if (host_resource_offset > cache->plane_sizes[plane] ||
 +             span > cache->plane_sizes[plane] - host_resource_offset)
-+            goto out_unmap;
-+      }
+             goto out_unmap;
+       }
  
--      uint8_t *host_address = (uint8_t*)addr + host_resource_offset;
-+      uint8_t *host_address = base + host_resource_offset;
- 
-       /*
-        * Here we apply another hack. info->offset does not account for
-@@ -423,8 +559,24 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
+@@ -507,27 +563,28 @@ int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec
        }
     }
  
--   gbm_bo_unmap(bo, map_data);
--   return 0;
-+   ret = 0;
-+
-+out_unmap:
++   if (use_dmabuf_mmap && cache && cache_ptr && !cache_is_temp)
++      *cache_ptr = cache;
+    ret = 0;
+ 
+ out_unmap:
+-   if (use_dmabuf_mmap) {
+-      uint64_t end_flags = (direction == VIRGL_TRANSFER_TO_HOST)
+-         ? (DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW)
+-         : (DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+-      for (int p = 0; p < plane_count; p++) {
+-         if (plane_owns_map[p]) {
+-            struct dma_buf_sync sync = { .flags = end_flags };
+-            (void)ioctl(plane_fds[p], DMA_BUF_IOCTL_SYNC, &sync);
+-            munmap(plane_maps[p], plane_sizes[p]);
+-            close(plane_fds[p]);
+-         }
+-      }
 +   if (use_dmabuf_mmap && cache) {
 +      if (sync_started)
 +         virgl_gbm_sync_planes(cache, DMA_BUF_SYNC_END | sync_rw);
 +      if (cache_is_temp || !cache_ptr || *cache_ptr != cache)
 +         virgl_gbm_transfer_cache_destroy(cache);
-+   } else if (addr) {
-+      gbm_bo_unmap(bo, map_data);
-+   }
-+   return ret;
-+}
-+
+    } else if (addr) {
+       gbm_bo_unmap(bo, map_data);
+    }
+    return ret;
+ }
+ 
 +int virgl_gbm_transfer(struct gbm_bo *bo, uint32_t direction, const struct iovec *iovecs,
 +                       uint32_t num_iovecs, const struct vrend_transfer_info *info)
 +{
 +   return virgl_gbm_transfer_cached(bo, NULL, direction, iovecs, num_iovecs, info);
- }
- 
++}
++
  uint32_t virgl_gbm_convert_flags(uint32_t virgl_bind_flags)
+ {
+    uint32_t flags = 0;
 diff --git a/src/vrend/vrend_winsys_gbm.h b/src/vrend/vrend_winsys_gbm.h
 index c80db43..01ac56c 100644
 --- a/src/vrend/vrend_winsys_gbm.h

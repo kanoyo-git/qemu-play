@@ -5,7 +5,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
@@ -18,12 +17,16 @@ use gtk4::{
     Grid, Label, Orientation, Popover, Scale, ScrolledWindow, Separator, SpinButton, StringList,
     Switch, Window,
 };
-use qp_core::config::{validate_resolution, InstanceSettings, MAX_HIGH_FPS, MIN_RAM_MB};
+use qp_core::config::{
+    validate_resolution, InstanceSettings, MAX_HIGH_FPS, MAX_STANDARD_FPS, MAX_ULTRA_HIGH_FPS,
+    MIN_RAM_MB,
+};
 use qp_core::i18n::{tr, tr_fmt};
 use qp_core::models::{
-    AbiMode, CpuPreset, InstanceId, InstanceState, OrientationMode, RamPreset, WindowArrangeLayout,
+    AbiMode, AndroidVersion, CpuPreset, InstanceId, InstanceState, OrientationMode, RamPreset,
+    WindowArrangeLayout,
 };
-use qp_guest::apps::{default_applications_dir, write_desktop_shortcut, DesktopShortcutOptions};
+use qp_guest::apps::write_instance_shortcut;
 use qp_input::eco::{MAX_ECO_FPS, MIN_ECO_FPS};
 use qp_qemu::provision::{
     backup_userdata_tar_zst, clone_instance_disk, compact_sparse_disk, create_sparse_userdata,
@@ -37,7 +40,7 @@ use crate::dialogs::{
     show_text_prompt_dialog, RebuildSlot,
 };
 use crate::settings_window;
-use crate::state::{AppState, UiEvent};
+use crate::state::{AppState, AppStateInner, UiEvent};
 
 pub fn show(parent: &ApplicationWindow, state: AppState) {
     let locale = state.lock().locale();
@@ -115,6 +118,11 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
     scroll.set_child(Some(&list_box));
     root.append(&scroll);
 
+    let shortcut_status = Label::new(None);
+    shortcut_status.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    shortcut_status.set_visible(false);
+    root.append(&shortcut_status);
+
     // Footer bar: Eco Mode toggle + FPS cap (1..30) + running count badge + Stop all.
     root.append(&Separator::new(Orientation::Horizontal));
     let footer = GtkBox::new(Orientation::Horizontal, 12);
@@ -172,13 +180,14 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
             while let Some(c) = list_box.first_child() {
                 list_box.remove(&c);
             }
-            let (instances, states_map, running_count, paths) = {
+            let (instances, states_map, running_count, paths, active_id) = {
                 let st = state.lock();
                 (
                     st.instances.values().cloned().collect::<Vec<_>>(),
                     st.instance_states.clone(),
                     st.running.len(),
                     st.paths.clone(),
+                    st.active_instance_id.clone(),
                 )
             };
             running_badge.set_text(&format!(
@@ -251,6 +260,11 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                 status_pill.add_css_class("qp-key-badge");
                 top.append(&name_lbl);
                 top.append(&status_pill);
+                if inst.instance_id == active_id {
+                    let active = Label::new(Some(tr(locale, "mim.active")));
+                    active.add_css_class("qp-pill");
+                    top.append(&active);
+                }
 
                 let android_ver = api_to_android_version(inst.android_api_level);
                 let summary_lbl = Label::new(Some(&format!(
@@ -261,11 +275,37 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                     inst.display.height,
                     inst.fps_cap
                 )));
+                if matches!(
+                    istate,
+                    InstanceState::Downloading | InstanceState::Installing
+                ) {
+                    if let Some(label) = state.lock().provisioning.get(&inst.instance_id) {
+                        summary_lbl.set_text(&format!("Android {android_ver} · {label}"));
+                    }
+                }
                 summary_lbl.add_css_class("qp-muted");
                 summary_lbl.add_css_class("qp-tabular");
                 summary_lbl.set_halign(Align::Start);
                 info_col.append(&top);
                 info_col.append(&summary_lbl);
+
+                // Keep selection for batch operations separate from opening a profile.
+                let open_btn = Button::new();
+                open_btn.add_css_class("qp-btn-ghost");
+                open_btn.set_child(Some(&info_col));
+                open_btn.set_hexpand(true);
+                open_btn.set_cursor_from_name(Some("pointer"));
+                open_btn.set_tooltip_text(Some(tr(locale, "mim.switch")));
+                open_btn.set_sensitive(!matches!(istate, InstanceState::Creating | InstanceState::Deleting));
+                {
+                    let st = Arc::clone(&state);
+                    let id = inst.instance_id.clone();
+                    let win = win_w.clone();
+                    open_btn.connect_clicked(move |_| {
+                        st.lock().activate_instance(&id);
+                        win.close();
+                    });
+                }
 
                 // Start / Stop button.
                 let toggle_btn = Button::with_label(tr(
@@ -303,17 +343,18 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                                 tr(locale, "common.stop"),
                                 true,
                                 move || {
-                                    st_s.lock().stop_instance(&id_s);
+                                    AppStateInner::stop_instance_async(
+                                        Arc::clone(&st_s),
+                                        id_s.clone(),
+                                        None,
+                                    );
                                     rf_s();
                                 },
                             );
                         } else {
-                            let mut st = st_t.lock();
-                            if let Err(err) = st.start_instance(&id) {
-                                st.toast(err, true);
-                            }
-                            drop(st);
-                            rf();
+                            st_t.lock().activate_instance(&id);
+                            AppStateInner::start_instance_async(Arc::clone(&st_t), id.clone());
+                            win_t.close();
                         }
                     });
                 }
@@ -367,6 +408,8 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                 let more_pop = Popover::new();
                 more_pop.add_css_class("qp-popover");
                 more_pop.set_parent(&more_btn);
+                let popover = more_pop.clone();
+                more_btn.connect_destroy(move |_| popover.unparent());
                 let menu = GtkBox::new(Orientation::Vertical, 2);
 
                 let m_ren = Button::with_label(tr(locale, "common.rename"));
@@ -438,28 +481,26 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                 // Desktop shortcut action.
                 {
                     let mp = more_pop.clone();
-                    let st_sc = Arc::clone(&state);
+                    let status = shortcut_status.clone();
                     let id = inst.instance_id.clone();
                     let name = inst.display_name.clone();
                     m_sc.connect_clicked(move |_| {
                         mp.popdown();
-                        let exe = std::env::current_exe()
-                            .unwrap_or_else(|_| PathBuf::from("qemuplay"));
-                        let opts = DesktopShortcutOptions {
-                            package_id: format!("io.github.qemuplay.inst.{}", id.as_str().replace('-', "_")),
-                            label: format!("QemuPlay — {name}"),
-                            instance_id: id.clone(),
-                            icon_path: None,
-                            executable: exe,
+                        let desktop = glib::user_special_dir(glib::UserDirectory::Desktop)
+                            .unwrap_or_else(|| glib::home_dir().join("Desktop"));
+                        let result = std::env::current_exe()
+                            .and_then(|exe| write_instance_shortcut(&desktop, &exe, &id, &name));
+                        let (style, message) = match result {
+                            Ok(path) => (
+                                "qp-banner-success",
+                                format!("{} · {}", tr(locale, "mim.shortcut_created"), path.display()),
+                            ),
+                            Err(err) => ("qp-banner-error", format!("{} — {err}", desktop.display())),
                         };
-                        let res = match default_applications_dir() {
-                            Ok(dir) => write_desktop_shortcut(&dir, &opts),
-                            Err(err) => Err(err),
-                        };
-                        match res {
-                            Ok(_) => st_sc.lock().toast(tr(locale, "mim.shortcut_created"), false),
-                            Err(err) => st_sc.lock().toast(err.to_string(), true),
-                        }
+                        status.set_css_classes(&[style]);
+                        status.set_text(&message);
+                        status.set_tooltip_text(Some(&message));
+                        status.set_visible(true);
                     });
                 }
 
@@ -476,23 +517,17 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                             st_cl.lock().toast(tr(locale, "userdata.disk_cleanup_done"), false);
                             return;
                         }
-                        if lock_path.exists() {
+                        let Some(lock_guard) = settings_window::CompactionLockGuard::acquire(&lock_path) else {
                             st_cl.lock().toast(tr(locale, "mim.disk_cleanup_busy"), true);
                             return;
-                        }
+                        };
                         let tx = st_cl.lock().ui_tx.clone();
-                        let lock_c = lock_path.clone();
                         let disk_c = disk.clone();
                         thread::Builder::new()
                             .name(format!("qp-compact-{id}"))
                             .spawn(move || {
-                                if let Err(err) = std::fs::write(&lock_c, b"compacting") {
-                                    warn!(?err, path = %lock_c.display(), "failed to write compaction lock");
-                                }
+                                let _guard = lock_guard;
                                 let res = compact_sparse_disk(&disk_c);
-                                if let Err(err) = std::fs::remove_file(&lock_c) {
-                                    warn!(?err, path = %lock_c.display(), "failed to remove compaction lock");
-                                }
                                 match res {
                                     Ok(freed) => {
                                         let _ = tx.send(UiEvent::Toast {
@@ -588,7 +623,7 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                 }
 
                 row.append(&cb);
-                row.append(&info_col);
+                row.append(&open_btn);
                 row.append(&toggle_btn);
                 row.append(&set_btn);
                 row.append(&clone_btn);
@@ -650,20 +685,14 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                     continue;
                 }
                 if i == 0 || stagger == 0 {
-                    let mut st = st_bg.lock();
-                    if let Err(err) = st.start_instance(&id) {
-                        st.toast(err, true);
-                    }
+                    AppStateInner::start_instance_async(Arc::clone(&st_bg), id);
                     started_any = true;
                 } else {
                     let st_later = Arc::clone(&st_bg);
                     let delay_ms = (stagger as u64).saturating_mul(1000).saturating_mul(i as u64);
                     let id_later = id.clone();
                     glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
-                        let mut st = st_later.lock();
-                        if let Err(err) = st.start_instance(&id_later) {
-                            st.toast(err, true);
-                        }
+                        AppStateInner::start_instance_async(st_later, id_later);
                     });
                 }
             }
@@ -681,11 +710,8 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
         b_stop.connect_clicked(move |_| {
             pop.popdown();
             let ids: Vec<InstanceId> = sel.borrow().iter().cloned().collect();
-            {
-                let mut st = st_bs.lock();
-                for id in ids {
-                    st.stop_instance(&id);
-                }
+            for id in ids {
+                AppStateInner::stop_instance_async(Arc::clone(&st_bs), id, None);
             }
             sel.borrow_mut().clear();
             rb();
@@ -766,10 +792,7 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
         eco_sw.connect_active_notify(move |sw| {
             let mut st = st_e.lock();
             st.eco_controller.set_global_enabled(sw.is_active());
-            let eco_state = st.eco_controller.to_state();
-            st.global.eco_mode = eco_state;
-            st.persist_global();
-            st.emit(UiEvent::EcoStateChanged(eco_state));
+            st.apply_eco_state();
         });
     }
     {
@@ -777,10 +800,7 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
         eco_spin.connect_value_changed(move |sb| {
             let mut st = st_f.lock();
             st.eco_controller.set_global_target_fps(sb.value() as u32);
-            let eco_state = st.eco_controller.to_state();
-            st.global.eco_mode = eco_state;
-            st.persist_global();
-            st.emit(UiEvent::EcoStateChanged(eco_state));
+            st.apply_eco_state();
         });
     }
     {
@@ -798,7 +818,13 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                 tr(locale, "mim.stop_all"),
                 true,
                 move || {
-                    st_sub.lock().stop_all_running();
+                    let ids: Vec<InstanceId> = {
+                        let st = st_sub.lock();
+                        st.running.keys().chain(st.starting.iter()).cloned().collect()
+                    };
+                    for id in ids {
+                        AppStateInner::stop_instance_async(Arc::clone(&st_sub), id, None);
+                    }
                     rb_sub();
                 },
             );
@@ -808,8 +834,10 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
     // Keep status badges fresh while MIM is open.
     {
         let alive_c = Rc::clone(&alive);
+        let rs = Rc::clone(&rebuild_slot);
         win.connect_close_request(move |_| {
             alive_c.set(false);
+            rs.borrow_mut().take();
             glib::Propagation::Proceed
         });
     }
@@ -825,8 +853,9 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
             let sig = {
                 let st = st_t.lock();
                 format!(
-                    "{}:{}",
-                    st.instances.len(),
+                    "{:?}:{:?}:{}",
+                    st.instance_states,
+                    st.provisioning,
                     st.running.len()
                 )
             };
@@ -871,17 +900,41 @@ fn show_manager_preferences_modal(parent: &Window, state: AppState) {
     fps_scale.set_hexpand(true);
     fps_scale.set_draw_value(false);
     fps_scale.set_sensitive(!eco_active);
-    let fps_val_lbl = Label::new(Some(&format!("{} FPS", prefs.common_fps_cap)));
-    fps_val_lbl.add_css_class("qp-tabular");
-    fps_val_lbl.set_width_chars(7);
-    fps_val_lbl.set_halign(Align::End);
+    let fps_spin = SpinButton::with_range(1.0, 60.0, 1.0);
+    fps_spin.set_numeric(true);
+    fps_spin.set_value(prefs.common_fps_cap as f64);
+    fps_spin.set_width_chars(3);
+    fps_spin.add_css_class("qp-tabular");
+    fps_spin.set_sensitive(!eco_active);
+    let fps_unit_lbl = Label::new(Some("FPS"));
+    fps_unit_lbl.add_css_class("qp-muted");
     let fps_row = GtkBox::new(Orientation::Horizontal, 10);
     fps_row.append(&fps_scale);
-    fps_row.append(&fps_val_lbl);
+    fps_row.append(&fps_spin);
+    fps_row.append(&fps_unit_lbl);
+    let fps_guard = Rc::new(Cell::new(false));
     {
-        let fv = fps_val_lbl;
+        let sp = fps_spin.clone();
+        let g = Rc::clone(&fps_guard);
         fps_scale.connect_value_changed(move |sc| {
-            fv.set_text(&format!("{} FPS", sc.value().round() as u32));
+            if g.get() {
+                return;
+            }
+            g.set(true);
+            sp.set_value(sc.value().round());
+            g.set(false);
+        });
+    }
+    {
+        let fs = fps_scale.clone();
+        let g = Rc::clone(&fps_guard);
+        fps_spin.connect_value_changed(move |sp| {
+            if g.get() {
+                return;
+            }
+            g.set(true);
+            fs.set_value(sp.value().round());
+            g.set(false);
         });
     }
 
@@ -949,8 +1002,10 @@ fn show_manager_preferences_modal(parent: &Window, state: AppState) {
     cancel_btn.connect_clicked(move |_| win_c.close());
     let win_s = win.clone();
     save_btn.connect_clicked(move |_| {
+        fps_spin.update();
         let mut st = state.lock();
-        let common_fps = fps_scale.value().round() as u32;
+        let old_common_fps = st.global.manager.common_fps_cap;
+        let common_fps = fps_spin.value().round() as u32;
         let mute_all = mute_cb.is_active();
         st.global.manager.common_fps_cap = common_fps;
         st.global.manager.batch_start_interval_sec = stagger_spin.value() as u32;
@@ -965,14 +1020,16 @@ fn show_manager_preferences_modal(parent: &Window, state: AppState) {
         st.global.manager.suppress_controls_guide = guide_cb.is_active();
         st.persist_global();
 
-        let ids: Vec<InstanceId> = st.instances.keys().cloned().collect();
-        for id in ids {
-            if let Some(inst) = st.instances.get_mut(&id) {
-                inst.fps_cap = common_fps;
-                let clone = inst.clone();
-                st.persist_instance(&clone);
+        if common_fps != old_common_fps {
+            let ids: Vec<InstanceId> = st.instances.keys().cloned().collect();
+            for id in ids {
+                if let Some(inst) = st.instances.get_mut(&id) {
+                    inst.fps_cap = common_fps;
+                    let clone = inst.clone();
+                    st.persist_instance(&clone);
+                }
+                st.eco_controller.set_configured_fps(&id, common_fps);
             }
-            st.eco_controller.set_configured_fps(&id, common_fps);
         }
         let (vol, muted) = (st.volume, st.muted);
         st.apply_volume(vol, muted, mute_all);
@@ -1054,7 +1111,8 @@ fn show_create_clone_modal(
     let cpu_spin = SpinButton::with_range(1.0, max_vcpu as f64, 1.0);
     cpu_spin.set_value(2.0_f64.min(max_vcpu as f64));
 
-    let ram_spin = SpinButton::with_range(MIN_RAM_MB as f64, max_ram as f64, 256.0);
+    let min_ram = MIN_RAM_MB.max(1024).min(max_ram);
+    let ram_spin = SpinButton::with_range(min_ram as f64, max_ram as f64, 256.0);
     ram_spin.set_value(2048.0_f64.min(max_ram as f64));
 
     let w_entry = Entry::new();
@@ -1076,21 +1134,94 @@ fn show_create_clone_modal(
     );
     dpi_dd.set_selected(1);
 
-    let fps_spin = SpinButton::with_range(1.0, MAX_HIGH_FPS as f64, 1.0);
+    let fps_spin = SpinButton::with_range(1.0, MAX_ULTRA_HIGH_FPS as f64, 1.0);
+    fps_spin.set_numeric(true);
     fps_spin.set_value(60.0);
 
-    let abi_items = [
-        tr(locale, "graphics.abi_auto64"),
-        tr(locale, "graphics.abi_arm64"),
-        tr(locale, "graphics.abi_auto"),
-        tr(locale, "graphics.abi_arm"),
-        tr(locale, "common.custom"),
-    ];
-    let abi_dd = DropDown::new(Some(StringList::new(&abi_items)), gtk4::Expression::NONE);
-    abi_dd.set_selected(0);
+    let os = crate::setup_wizard::version_dropdown(locale, AndroidVersion::Android13);
+    let abi_dd = DropDown::from_strings(&[]);
+    let hint = Label::new(Some(tr(locale, "android.arm64")));
+    hint.add_css_class("qp-muted");
+    hint.set_wrap(true);
+    hint.set_max_width_chars(55);
+    hint.set_halign(Align::Start);
+    let fresh_index = Rc::new(Cell::new(0));
+    {
+        let abi = abi_dd.clone();
+        let cpu = cpu_spin.clone();
+        let ram = ram_spin.clone();
+        let fps = fps_spin.clone();
+        let hint = hint.clone();
+        let fresh = Rc::clone(&fresh_index);
+        let update = move |os: &DropDown| {
+            let a17 = os.selected() == 1;
+            abi.set_model(Some(&crate::settings_window::abi_options(locale, a17)));
+            abi.set_selected(0);
+            hint.set_visible(a17);
+            if os.is_sensitive() {
+                fresh.set(os.selected());
+                cpu.set_value(if a17 { 4.0 } else { 2.0 });
+                ram.set_value(if a17 { 6144.0 } else { 2048.0 });
+                fps.set_value(if a17 { 240.0 } else { 60.0 });
+            }
+        };
+        update(&os);
+        os.connect_selected_notify(update);
+    }
+    {
+        let sources = all_instances.clone();
+        let os = os.clone();
+        let src = src_dd.clone();
+        let cpu = cpu_spin.clone();
+        let ram = ram_spin.clone();
+        let fps = fps_spin.clone();
+        let width = w_entry.clone();
+        let height = h_entry.clone();
+        let dpi = dpi_dd.clone();
+        let abi = abi_dd.clone();
+        let sync = move |clone: bool| {
+            os.set_sensitive(!clone);
+            if let Some(inst) = sources.get(src.selected() as usize).filter(|_| clone) {
+                os.set_selected(u32::from(inst.android_api_level == 37));
+                cpu.set_value(inst.vcpu_count as f64);
+                ram.set_value(inst.ram_mb as f64);
+                fps.set_value(inst.fps_cap as f64);
+                width.set_text(&inst.display.width.to_string());
+                height.set_text(&inst.display.height.to_string());
+                dpi.set_selected(match inst.display.dpi {
+                    160 => 0,
+                    320 => 2,
+                    _ => 1,
+                });
+                abi.set_selected(match inst.abi_mode {
+                    AbiMode::Arm64 => 1,
+                    _ if inst.android_api_level == 37 => 0,
+                    AbiMode::Auto => 2,
+                    AbiMode::Arm => 3,
+                    AbiMode::Custom => 4,
+                    _ => 0,
+                });
+            } else {
+                os.set_selected(fresh_index.get());
+                let a17 = os.selected() == 1;
+                cpu.set_value(if a17 { 4.0 } else { 2.0 });
+                ram.set_value(if a17 { 6144.0 } else { 2048.0 });
+                fps.set_value(if a17 { 240.0 } else { 60.0 });
+                width.set_text("1280");
+                height.set_text("720");
+                dpi.set_selected(1);
+                abi.set_selected(0);
+            }
+        };
+        sync(r_clone.is_active());
+        let sync_src = sync.clone();
+        src_dd.connect_selected_notify(move |_| sync_src(true));
+        r_clone.connect_toggled(move |button| sync(button.is_active()));
+    }
 
     for (row_i, (label_key, widget)) in [
-        ("mim.instance_count", count_spin.upcast_ref::<gtk4::Widget>()),
+        ("android.version", os.upcast_ref::<gtk4::Widget>()),
+        ("mim.instance_count", count_spin.upcast_ref()),
         ("engine.cpu_cores", cpu_spin.upcast_ref()),
         ("engine.ram", ram_spin.upcast_ref()),
         ("display.resolution", res_box.upcast_ref()),
@@ -1108,6 +1239,7 @@ fn show_create_clone_modal(
         grid.attach(widget, 1, row_i as i32, 1, 1);
     }
     root.append(&grid);
+    root.append(&hint);
 
     let err_lbl = Label::new(None);
     err_lbl.add_css_class("qp-banner-error");
@@ -1154,7 +1286,7 @@ fn show_create_clone_modal(
             let Some(s) = all_instances.get(src_dd.selected() as usize).cloned() else {
                 return;
             };
-            if state.lock().running.contains_key(&s.instance_id) {
+            if state.lock().instance_states.get(&s.instance_id) != Some(&InstanceState::Stopped) {
                 err_lbl.set_text(tr(locale, "mim.clone_running_err"));
                 err_lbl.set_visible(true);
                 return;
@@ -1173,6 +1305,7 @@ fn show_create_clone_modal(
             _ => 240,
         };
         let fps = fps_spin.value() as u32;
+        let version = crate::setup_wizard::selected_version(&os);
         let abi = match abi_dd.selected() {
             1 => AbiMode::Arm64,
             2 => AbiMode::Auto,
@@ -1184,21 +1317,25 @@ fn show_create_clone_modal(
         let mut created_specs = Vec::new();
         {
             let mut st = state.lock();
+            if let Some(src) = &src_inst {
+                st.instance_states.insert(src.instance_id.clone(), InstanceState::Creating);
+            }
             for _ in 0..count {
-                let mut next_idx = st.instances.len() + created_specs.len() + 1;
+                let mut next_idx = st.instances.len() + 1;
                 let id = loop {
                     let cand = InstanceId::new(format!("inst-{next_idx}"))
                         .expect("valid generated instance id");
                     if !st.instances.contains_key(&cand)
-                        && !created_specs
-                            .iter()
-                            .any(|(existing, _): &(InstanceSettings, _)| existing.instance_id == cand)
+                        && !paths.instance_data_dir(&cand).exists()
+                        && !paths.instance_config_dir(&cand).exists()
                     {
                         break cand;
                     }
                     next_idx += 1;
                 };
-                let mut inst = src_inst.clone().unwrap_or_default();
+                let mut inst = src_inst.clone().unwrap_or_else(|| {
+                    InstanceSettings::default().for_android_version(version, st.selected_gpu.is_some())
+                });
                 inst.instance_id = id.clone();
                 inst.display_name = format!("Instance {next_idx}");
                 inst.is_default = false;
@@ -1215,7 +1352,8 @@ fn show_create_clone_modal(
                     OrientationMode::Portrait
                 };
                 inst.fps_cap = fps;
-                inst.high_fps_enabled = fps > 60;
+                inst.high_fps_enabled = fps > MAX_STANDARD_FPS;
+                inst.ultra_high_fps_enabled = fps > MAX_HIGH_FPS;
                 inst.abi_mode = abi;
                 inst.adb.host_port = 5555 + (next_idx as u16).min(1000);
                 inst.guest_rpc_host_port = 9999 + (next_idx as u16).min(1000);
@@ -1224,6 +1362,7 @@ fn show_create_clone_modal(
                     .as_ref()
                     .map(|s| paths.instance_userdata_file(&s.instance_id));
                 st.add_instance_to_map(inst.clone());
+                st.instance_states.insert(id, InstanceState::Creating);
                 created_specs.push((inst, src_disk));
             }
         }
@@ -1231,7 +1370,10 @@ fn show_create_clone_modal(
         // Provision/clone disk images off the UI thread.
         let paths_bg = paths.clone();
         let tx = state.lock().ui_tx.clone();
-        thread::Builder::new()
+        let creating = Arc::clone(&state);
+        let new_ids: Vec<_> = created_specs.iter().map(|(inst, _)| inst.instance_id.clone()).collect();
+        let source_id = src_inst.as_ref().map(|inst| inst.instance_id.clone());
+        if let Err(err) = thread::Builder::new()
             .name("qp-create-inst".to_string())
             .spawn(move || {
                 for (inst, src_disk) in created_specs {
@@ -1240,7 +1382,10 @@ fn show_create_clone_modal(
                         Some(ref s) if s.is_file() => clone_instance_disk(s, &dst_disk),
                         _ => create_sparse_userdata(&dst_disk, DEFAULT_USERDATA_SIZE_GB),
                     };
+                    let mut st = creating.lock();
+                    st.instance_states.insert(inst.instance_id.clone(), InstanceState::Stopped);
                     if let Err(err) = res {
+                        st.remove_instance_from_map(&inst.instance_id);
                         warn!(?err, instance = %inst.instance_id, "instance disk provisioning failed");
                         let _ = tx.send(UiEvent::Toast {
                             message: err.to_string(),
@@ -1248,8 +1393,23 @@ fn show_create_clone_modal(
                         });
                     }
                 }
+                if let Some(source) = src_inst {
+                    creating.lock().instance_states.insert(source.instance_id, InstanceState::Stopped);
+                }
             })
-            .ok();
+        {
+            let mut st = state.lock();
+            if let Some(id) = source_id {
+                st.instance_states.insert(id, InstanceState::Stopped);
+            }
+            for id in new_ids {
+                st.instance_states.insert(id.clone(), InstanceState::Stopped);
+                st.remove_instance_from_map(&id);
+            }
+            err_lbl.set_text(&err.to_string());
+            err_lbl.set_visible(true);
+            return;
+        }
 
         on_created();
         win_ok.close();
@@ -1273,6 +1433,9 @@ fn status_i18n_key(state: InstanceState) -> &'static str {
 
 fn api_to_android_version(api: u32) -> &'static str {
     match api {
+        37 => "17",
+        36 => "16",
+        35 => "15",
         34 => "14",
         33 => "13",
         32 => "12L",

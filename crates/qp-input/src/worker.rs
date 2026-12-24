@@ -1,7 +1,7 @@
 //! Dedicated ultra-low-latency input runtime thread using `crossbeam-channel`
 //! and monotonic next-deadline waits (`recv` / `recv_timeout`, zero sleep polling).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -17,13 +17,14 @@ use crate::engine::{InputGateState, KeymapperEngine, OverlaySnapshot, SchemeStor
 use crate::gamepad::{GamepadConfig, GamepadPollEvent, GamepadPoller, NativeGamepadEvent};
 use crate::macro_engine::{MacroPlaybackStatus, MacroPlayer, MacroRecorder, RecorderState};
 use crate::qkey::qnum_to_canonical;
-use crate::sink::{GuestInputEvent, HostInputEvent, HostMouseButton, InputSink, ViewportGeometry};
+use crate::sink::{GuestInputEvent, HostInputEvent, HostMouseButton, InputSink, TouchKind, ViewportGeometry};
 use crate::sync::{MirroredInputEvent, SyncController, SyncRegistry, SyncTarget, SyncVisualState};
-use crate::touch_pool::QEMU_MULTITOUCH_MAX_SLOTS;
+use crate::touch_pool::{SlotOwner, QEMU_MULTITOUCH_MAX_SLOTS};
 use crate::InputError;
 
 const GAMEPAD_POLL_CONNECTED: Duration = Duration::from_millis(4);
 const GAMEPAD_POLL_IDLE: Duration = Duration::from_millis(250);
+const MAX_NATIVE_GAMEPAD_EVENTS: usize = 256;
 
 fn is_pan_barrier(cmd: &RuntimeCommand) -> bool {
     matches!(
@@ -135,7 +136,7 @@ struct SharedState {
     macro_status: RwLock<MacroPlaybackStatus>,
     sync_state: RwLock<SyncVisualState>,
     connected_gamepads: RwLock<Vec<(u8, String)>>,
-    native_gamepad_events: Mutex<Vec<NativeGamepadEvent>>,
+    native_gamepad_events: Mutex<VecDeque<NativeGamepadEvent>>,
 }
 
 impl SharedState {
@@ -222,7 +223,7 @@ impl InputHandle {
 
     /// Drains any pending raw controller events emitted while `GamepadMode::Native` is active.
     pub fn drain_native_gamepad_events(&self) -> Vec<NativeGamepadEvent> {
-        std::mem::take(&mut *self.shared.native_gamepad_events.lock())
+        self.shared.native_gamepad_events.lock().drain(..).collect()
     }
 
     pub fn set_scheme(&self, file: ControlSchemeFile) -> Result<(), InputError> {
@@ -432,7 +433,7 @@ impl InputRuntime {
             macro_status: RwLock::new(MacroPlaybackStatus::default()),
             sync_state: RwLock::new(initial_sync),
             connected_gamepads: RwLock::new(Vec::new()),
-            native_gamepad_events: Mutex::new(Vec::new()),
+            native_gamepad_events: Mutex::new(VecDeque::with_capacity(MAX_NATIVE_GAMEPAD_EVENTS)),
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -573,6 +574,7 @@ fn run_worker_loop<S: InputSink>(
 
         let batch_now = Instant::now();
         let mut batch_pan: Option<(f64, f64)> = None;
+        let mut batch_abs: Option<(f64, f64)> = None;
         let debug_pan = tracing::enabled!(tracing::Level::DEBUG);
         for cmd in batch.drain(..) {
             if let RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx, dy }) = cmd {
@@ -582,6 +584,24 @@ fn run_worker_loop<S: InputSink>(
                     pan_stat_rel_in = pan_stat_rel_in.saturating_add(1);
                 }
                 continue;
+            }
+            if let RuntimeCommand::Host(HostInputEvent::MouseMoveAbs { x, y }) = cmd {
+                batch_abs = Some((x, y));
+                continue;
+            }
+            if let Some((ax, ay)) = batch_abs.take() {
+                let _ = handle_command(
+                    RuntimeCommand::Host(HostInputEvent::MouseMoveAbs { x: ax, y: ay }),
+                    batch_now,
+                    &mut engine,
+                    &mut recorder,
+                    &mut macro_player,
+                    &mut gamepad,
+                    &mut msink,
+                    &shared,
+                    &mut last_published_locked,
+                    &mut last_published_gate,
+                );
             }
             if is_pan_barrier(&cmd) {
                 if let Some((bx, by)) = batch_pan.take() {
@@ -633,6 +653,21 @@ fn run_worker_loop<S: InputSink>(
 
         if !running {
             break;
+        }
+
+        if let Some((ax, ay)) = batch_abs.take() {
+            let _ = handle_command(
+                RuntimeCommand::Host(HostInputEvent::MouseMoveAbs { x: ax, y: ay }),
+                Instant::now(),
+                &mut engine,
+                &mut recorder,
+                &mut macro_player,
+                &mut gamepad,
+                &mut msink,
+                &shared,
+                &mut last_published_locked,
+                &mut last_published_gate,
+            );
         }
 
         if let Some((bx, by)) = batch_pan.take() {
@@ -715,7 +750,11 @@ fn run_worker_loop<S: InputSink>(
                             }
                         }
                         GamepadPollEvent::Native(native_ev) => {
-                            shared.native_gamepad_events.lock().push(native_ev);
+                            let mut queue = shared.native_gamepad_events.lock();
+                            if queue.len() >= MAX_NATIVE_GAMEPAD_EVENTS {
+                                queue.pop_front();
+                            }
+                            queue.push_back(native_ev);
                         }
                     }
                 }
@@ -817,8 +856,14 @@ fn handle_command<S: InputSink>(
             let _ = reply.send(res);
         }
         RuntimeCommand::SetSchemeAsync(file) => {
-            if let Err(err) = engine.replace_scheme_file(file, msink) {
-                tracing::warn!(?err, "failed to apply preloaded control scheme");
+            match engine.replace_scheme_file(file, msink) {
+                Ok(()) => {
+                    shared.publish_overlay(engine.overlay_snapshot());
+                    publish_dirty_shared(engine, shared, last_locked, last_gate);
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "failed to apply preloaded control scheme");
+                }
             }
         }
         RuntimeCommand::SetAppPackage { package, reply } => {
@@ -925,7 +970,23 @@ fn handle_command<S: InputSink>(
             let vp = engine.viewport();
             if let Some(guest_ev) = packet.to_guest_event(&vp) {
                 msink.suppress_mirror = true;
-                let res = msink.send(guest_ev);
+                let res = match guest_ev {
+                    GuestInputEvent::Touch {
+                        kind,
+                        slot,
+                        x_px,
+                        y_px,
+                    } => {
+                        let owner = SlotOwner::Sync { slot_hint: slot };
+                        let pool = engine.touch_pool_mut();
+                        match kind {
+                            TouchKind::Begin => pool.begin(owner, x_px, y_px, msink).map(|_| ()),
+                            TouchKind::Update => pool.update(&owner, x_px, y_px, msink).map(|_| ()),
+                            TouchKind::End | TouchKind::Cancel => pool.end(&owner, msink).map(|_| ()),
+                        }
+                    }
+                    other => msink.send(other),
+                };
                 msink.suppress_mirror = false;
                 if let Err(err) = res {
                     tracing::warn!(?err, "failed to inject mirrored sync event");
@@ -989,5 +1050,112 @@ fn capture_macro_event(
         }
         HostInputEvent::Text(text) => recorder.record_text(now, text),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qp_core::macro_model::{MacroEventKind, MacroKind, MacroSettings};
+
+    struct RecordingSink(Arc<Mutex<Vec<GuestInputEvent>>>);
+
+    impl InputSink for RecordingSink {
+        fn send(&mut self, event: GuestInputEvent) -> Result<(), InputError> {
+            self.0.lock().push(event);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mirrored_touch_and_macro_wheel_use_disjoint_touch_pool_slots() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let vp = ViewportGeometry {
+            guest_width: 1000,
+            guest_height: 1000,
+            surface_x: 0.0,
+            surface_y: 0.0,
+            surface_width: 1000.0,
+            surface_height: 1000.0,
+            ..ViewportGeometry::default()
+        };
+        let cfg = InputRuntimeConfig::new(
+            InstanceId::default_instance(),
+            qp_core::keymap::empty_passthrough_scheme_file("com.test.app"),
+            vp,
+        );
+        let rt = InputRuntime::spawn(cfg, RecordingSink(Arc::clone(&recorded))).expect("spawn");
+        let h = rt.handle();
+
+        // Grant focus so DirectTouch is accepted alongside mirrored touch and wheel macro.
+        h.send(HostInputEvent::FocusChanged(true)).expect("focus");
+        // Occupy slot 0 with a direct touch contact.
+        h.send(HostInputEvent::DirectTouch {
+            kind: TouchKind::Begin,
+            id: 0,
+            x: 100.0,
+            y: 100.0,
+        })
+        .expect("direct touch");
+        // Inject a mirrored touch claiming slot 0; TouchPool must assign a distinct slot.
+        h.inject_mirrored(MirroredInputEvent::Touch {
+            kind: TouchKind::Begin,
+            slot: 0,
+            x_norm: 50.0,
+            y_norm: 50.0,
+        })
+        .expect("mirrored touch");
+        // Run a one-shot wheel macro; TouchPool must allocate a distinct slot as well.
+        let wheel_macro = MacroScript {
+            id: "w1".to_string(),
+            name: "wheel".to_string(),
+            file_stem: "wheel".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            kind: MacroKind::Single,
+            events: vec![MacroEvent {
+                timestamp_ms: 0,
+                delta_ms: 0,
+                event_type: MacroEventKind::Wheel,
+                x_norm: Some(60.0),
+                y_norm: Some(60.0),
+                button: None,
+                slot_id: None,
+                wheel_delta: Some(120),
+                key_name: None,
+                text_payload: None,
+            }],
+            segments: Vec::new(),
+            embedded_sources: Vec::new(),
+            settings: MacroSettings::default(),
+            shortcut_key: None,
+            bookmarked: false,
+        };
+        h.start_macro_playback(wheel_macro, HashMap::new())
+            .expect("start wheel macro");
+        h.flush().expect("flush start");
+        // Allow the worker loop iteration to tick the due macro event after processing Flush.
+        thread::sleep(Duration::from_millis(15));
+        h.flush().expect("flush tick");
+        rt.shutdown();
+
+        let events = recorded.lock();
+        let begin_slots: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                GuestInputEvent::Touch {
+                    kind: TouchKind::Begin,
+                    slot,
+                    ..
+                } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert!(begin_slots.len() >= 3, "expected 3 touch begins, got {begin_slots:?}");
+        let direct_slot = begin_slots[0];
+        let mirrored_slot = begin_slots[1];
+        let wheel_slot = begin_slots[2];
+        assert_ne!(mirrored_slot, direct_slot);
+        assert_ne!(wheel_slot, direct_slot);
+        assert_ne!(wheel_slot, mirrored_slot);
     }
 }

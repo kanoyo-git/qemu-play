@@ -5,6 +5,8 @@
 extern int open(const char *path, int flags, ...);
 extern long read(int fd, void *buf, size_t count);
 extern int close(int fd);
+extern int *__errno(void);
+#define QP_EINTR 4
 extern void *memcpy(void *dst, const void *src, size_t n);
 extern void *memset(void *dst, int c, size_t n);
 extern size_t strlen(const char *s);
@@ -13,6 +15,7 @@ extern int strncmp(const char *a, const char *b, size_t n);
 extern char *strchr(const char *s, int c);
 extern void *dlopen(const char *filename, int flags);
 extern int dlclose(void *handle);
+extern const char *dlerror(void);
 extern void *dlsym(void *handle, const char *symbol);
 extern int __android_log_print(int prio, const char *tag, const char *fmt, ...);
 
@@ -257,10 +260,13 @@ static bool qp_read_rules(const char *pkg, char *mode_out, size_t mode_cap) {
     if (fd < 0) {
         return false;
     }
-    char buf[4096];
+    char buf[16384];
     long total = 0;
     while (total < (long)sizeof(buf) - 1) {
         long r = read(fd, buf + total, (sizeof(buf) - 1) - (size_t)total);
+        if (r < 0 && *__errno() == QP_EINTR) {
+            continue;
+        }
         if (r <= 0) {
             break;
         }
@@ -315,8 +321,11 @@ static bool qp_read_rules(const char *pkg, char *mode_out, size_t mode_cap) {
 }
 
 static size_t qp_struct_size_for_version(uint32_t ver) {
-    if (ver >= 6) {
+    if (ver >= 7) {
         return 168;
+    }
+    if (ver == 6) {
+        return 160;
     }
     if (ver == 5) {
         return 144;
@@ -338,11 +347,17 @@ static bool qp_try_load_backend(const char *path,
                                 void **out_handle) {
     void *handle = dlopen(path, QP_RTLD_NOW_GLOBAL);
     if (!handle) {
+        const char *err = dlerror();
+        __android_log_print(QP_LOG_ERROR, "QPBridge", "dlopen(%s) failed: %s",
+                            path, err ? err : "unknown");
         return false;
     }
     const NativeBridgeCallbacks *itf =
         (const NativeBridgeCallbacks *)dlsym(handle, "NativeBridgeItf");
     if (!itf || !itf->initialize) {
+        const char *err = dlerror();
+        __android_log_print(QP_LOG_ERROR, "QPBridge", "dlsym(NativeBridgeItf in %s) failed: %s",
+                            path, err ? err : "null");
         dlclose(handle);
         return false;
     }
@@ -384,8 +399,13 @@ static bool qp_initialize(const void *runtime_cbs, const char *private_dir,
 
     g_backend_handle = handle;
     size_t copy_bytes = qp_struct_size_for_version(backend->version);
-    memset(&NativeBridgeItf, 0, sizeof(NativeBridgeItf));
-    memcpy(&NativeBridgeItf, backend, copy_bytes);
+    if (copy_bytes > sizeof(NativeBridgeItf)) {
+        copy_bytes = sizeof(NativeBridgeItf);
+    }
+    NativeBridgeCallbacks staged;
+    memset(&staged, 0, sizeof(staged));
+    memcpy(&staged, backend, copy_bytes);
+    memcpy(&NativeBridgeItf, &staged, sizeof(NativeBridgeItf));
 
     __android_log_print(QP_LOG_INFO, "QPBridge",
                         "pkg=%s mode=%s lib=%s ver=%u",

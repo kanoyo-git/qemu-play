@@ -187,6 +187,36 @@ impl AppPaths {
         self.cache_dir.join("runtime")
     }
 
+    pub fn a17_system(&self) -> PathBuf {
+        self.runtime_cache_dir().join("system_a17.efs")
+    }
+
+    pub fn a17_base_initrd(&self) -> PathBuf {
+        self.runtime_cache_dir().join("initrd-a17-base.img")
+    }
+
+    pub fn a17_initrd(&self) -> PathBuf {
+        self.runtime_cache_dir().join("initrd-a17-gki612.img")
+    }
+
+    pub fn a17_bridge(&self) -> PathBuf {
+        self.runtime_cache_dir().join("a17-dual-bridge.img")
+    }
+
+    pub fn a17_gapps(&self) -> PathBuf {
+        self.runtime_cache_dir().join("a17-gapps.img")
+    }
+
+    pub fn a17_kernel(&self) -> PathBuf {
+        self.kernels_dir()
+            .join("gki-android16-6.12-17292244-bzImage")
+    }
+
+    pub fn a17_modules(&self) -> PathBuf {
+        self.kernels_dir()
+            .join("gki-android16-6.12-17292244-initramfs.img")
+    }
+
     // Runtime files
     pub fn instance_runtime_dir(&self, id: &InstanceId) -> PathBuf {
         self.runtime_dir.join(id.as_str())
@@ -206,6 +236,14 @@ impl AppPaths {
 
     pub fn serial_sock(&self, id: &InstanceId) -> PathBuf {
         self.instance_runtime_dir(id).join("serial.sock")
+    }
+
+    pub fn ctrl_sock(&self, id: &InstanceId) -> PathBuf {
+        self.instance_runtime_dir(id).join("ctrl.sock")
+    }
+
+    pub fn audio_profile_file(&self, id: &InstanceId) -> PathBuf {
+        self.instance_runtime_dir(id).join("audio_profile")
     }
 
     pub fn qemu_stderr_log(&self, id: &InstanceId) -> PathBuf {

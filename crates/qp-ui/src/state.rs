@@ -1,15 +1,15 @@
 //! Shared application state coordinating XDG config, QEMU runners, low-latency input,
 //! package installation, media capture, macros, sync, eco mode, and UI event forwarding.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
-use parking_lot::Mutex;
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use parking_lot::{Condvar, Mutex};
 use qp_core::config::{
     load_json, load_toml, save_json, save_toml, write_atomic, GlobalSettings, InstanceSettings,
     ShortcutConfig,
@@ -47,13 +47,137 @@ use qp_qemu::gpu::{probe_host_capabilities, select_gpu, HostCapabilities};
 use qp_qemu::lifecycle::{AdbBootProbe, InstanceRunner, LifecycleEvent};
 use qp_qemu::provision::{
     create_sparse_userdata, ensure_initrd_current, ensure_teto_overlay, resolve_kernel_bzimage,
-    resolve_qemu_binary, InitrdPatchConfig, DEFAULT_USERDATA_SIZE_GB, TETO_OVERLAY_FILENAME,
+    ensure_a17_runtime, resolve_qemu_binary, InitrdPatchConfig, ProvisionStage, DEFAULT_USERDATA_SIZE_GB, TETO_OVERLAY_FILENAME,
 };
 use qp_qemu::FrameMailbox;
 use tracing::{debug, error, info, warn};
 
 const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CLIPBOARD_DEDUP_WINDOW: Duration = Duration::from_millis(500);
+const RECORDING_CHANNEL_CAPACITY: usize = 4;
+const RECORDING_EXIT_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct AudioCommand {
+    instance_id: InstanceId,
+    volume: u8,
+    muted: bool,
+    mute_all: bool,
+    qemu_pid: Option<u32>,
+    hint: String,
+    all_instances: Vec<(InstanceId, Option<u32>)>,
+}
+
+type MuteAllRequest = (bool, Vec<(InstanceId, Option<u32>)>);
+
+struct AudioWorkerState {
+    pending: HashMap<InstanceId, AudioCommand>,
+    latest_mute_all: Option<MuteAllRequest>,
+    shutdown: bool,
+}
+
+#[derive(Clone)]
+pub struct AudioWorkerHandle {
+    state: Arc<(Mutex<AudioWorkerState>, Condvar)>,
+}
+
+impl AudioWorkerHandle {
+    fn spawn() -> Option<Self> {
+        let mut ctrl = match AudioController::discover() {
+            Ok(ctrl) => ctrl,
+            Err(e) => {
+                warn!("audio controller unavailable: {e}");
+                return None;
+            }
+        };
+        let state = Arc::new((
+            Mutex::new(AudioWorkerState {
+                pending: HashMap::new(),
+                latest_mute_all: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        if let Err(err) = thread::Builder::new()
+            .name("qp-audio-ctl".to_string())
+            .spawn(move || {
+                loop {
+                    let (cmds, mute_all_req) = {
+                        let (lock, cv) = &*worker_state;
+                        let mut guard = lock.lock();
+                        while guard.pending.is_empty()
+                            && guard.latest_mute_all.is_none()
+                            && !guard.shutdown
+                        {
+                            cv.wait(&mut guard);
+                        }
+                        if guard.shutdown
+                            && guard.pending.is_empty()
+                            && guard.latest_mute_all.is_none()
+                        {
+                            break;
+                        }
+                        let cmds: Vec<AudioCommand> = guard.pending.drain().map(|(_, v)| v).collect();
+                        let mute_all_req = guard.latest_mute_all.take();
+                        (cmds, mute_all_req)
+                    };
+                    for cmd in cmds {
+                        if let Err(err) =
+                            ctrl.set_volume(&cmd.instance_id, cmd.volume, cmd.qemu_pid, Some(&cmd.hint))
+                        {
+                            debug!(?err, "failed to apply stream volume");
+                        }
+                        if let Err(err) = ctrl.set_instance_muted(
+                            &cmd.instance_id,
+                            cmd.muted,
+                            cmd.qemu_pid,
+                            Some(&cmd.hint),
+                        ) {
+                            debug!(?err, "failed to apply stream mute");
+                        }
+                        let refs: Vec<(InstanceId, Option<u32>, Option<&str>)> = cmd
+                            .all_instances
+                            .iter()
+                            .map(|(rid, pid)| (rid.clone(), *pid, None))
+                            .collect();
+                        if let Err(err) = ctrl.set_mute_all(cmd.mute_all, &refs) {
+                            debug!(?err, "failed to apply mute_all");
+                        }
+                    }
+                    if let Some((mute_all, all_instances)) = mute_all_req {
+                        let refs: Vec<(InstanceId, Option<u32>, Option<&str>)> = all_instances
+                            .iter()
+                            .map(|(rid, pid)| (rid.clone(), *pid, None))
+                            .collect();
+                        if let Err(err) = ctrl.set_mute_all(mute_all, &refs) {
+                            debug!(?err, "failed to apply coalesced mute_all");
+                        }
+                    }
+                }
+            })
+        {
+            warn!(?err, "failed to spawn qp-audio-ctl thread");
+            return None;
+        }
+        Some(Self { state })
+    }
+
+    fn enqueue(&self, cmd: AudioCommand) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock();
+        guard.latest_mute_all = Some((cmd.mute_all, cmd.all_instances.clone()));
+        guard.pending.insert(cmd.instance_id.clone(), cmd);
+        cv.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock();
+        guard.shutdown = true;
+        cv.notify_all();
+    }
+}
 
 pub type RgbaFrame = (u32, u32, Vec<u8>);
 type LocaleListener = Box<dyn Fn(Locale) + Send + Sync + 'static>;
@@ -73,6 +197,11 @@ pub enum UiEvent {
     PlayerStateChanged {
         id: InstanceId,
         state: PlayerState,
+    },
+    Provisioning {
+        id: InstanceId,
+        label: String,
+        fraction: f32,
     },
     BootMilestone {
         id: InstanceId,
@@ -126,6 +255,10 @@ pub enum UiEvent {
         label: Option<String>,
         preloaded_scheme: Option<ControlSchemeFile>,
     },
+    AppStopped {
+        id: InstanceId,
+        package: String,
+    },
     ShortcutsChanged,
     AppIconReady {
         id: InstanceId,
@@ -145,6 +278,7 @@ pub enum UiEvent {
         id: InstanceId,
         reason: String,
     },
+    ActiveInstanceChanged,
     RefreshInstances,
     QuitRequested,
     ShutdownComplete,
@@ -169,6 +303,8 @@ pub struct RunningInstance {
     pub frame_mailbox: FrameMailbox,
     pub recording: Option<RecordingHandle>,
     pub latest_rgba: Arc<Mutex<Option<RgbaFrame>>>,
+    pub parked_frame: Option<(gdk4::Texture, bool)>,
+    parked_tabs: Vec<AppEntry>,
     pub foreground_pkg: Option<String>,
     pub boot_completed: bool,
     pub graphics_ready_notified: bool,
@@ -183,6 +319,7 @@ pub struct AppStateInner {
     pub shortcuts: ShortcutConfig,
     pub instances: BTreeMap<InstanceId, InstanceSettings>,
     pub instance_states: HashMap<InstanceId, InstanceState>,
+    pub provisioning: HashMap<InstanceId, String>,
     pub player_states: HashMap<InstanceId, PlayerState>,
     pub apps_by_instance: HashMap<InstanceId, Vec<AppEntry>>,
     pub notifications: Vec<NotificationItem>,
@@ -199,10 +336,14 @@ pub struct AppStateInner {
     pub sync_registry: Arc<Mutex<SyncRegistry>>,
     pub eco_controller: EcoController,
     pub location_store: LocationStore,
-    pub audio: Option<AudioController>,
+    pub audio_worker: Option<AudioWorkerHandle>,
     pub clipboard_guard: ClipboardSyncGuard,
     pub running: HashMap<InstanceId, RunningInstance>,
+    pub starting: HashSet<InstanceId>,
+    pub stopping: HashSet<InstanceId>,
+    pub pending_recording_joins: Vec<JoinHandle<()>>,
     pub active_scheme_file: ControlSchemeFile,
+    fallback_scheme: ControlScheme,
     pub has_active_app_profile: bool,
     pub active_app_tabs: Vec<AppEntry>,
     pub active_tab_pkg: Option<String>,
@@ -229,6 +370,8 @@ pub struct AppStateInner {
     pub latest_screenshot_path: Option<PathBuf>,
     pub ui_tx: Sender<UiEvent>,
     pub ui_rx: Receiver<UiEvent>,
+    pub dirty_instance_persist: bool,
+    pub dirty_global_persist: bool,
     locale_listeners: Vec<LocaleListener>,
 }
 
@@ -264,7 +407,22 @@ pub fn load_instance_settings(
     id: &InstanceId,
 ) -> Result<InstanceSettings, String> {
     let file = paths.instance_config_file(id);
-    load_toml(&file).map_err(|e| e.to_string())
+    let mut inst: InstanceSettings = load_toml(&file).map_err(|e| e.to_string())?;
+    if inst.android_api_level == 37 {
+        inst.device_profile.preset_id = inst.resolved_preset().id.to_string();
+        use qp_core::models::AbiMode;
+        if matches!(inst.abi_mode, AbiMode::Auto | AbiMode::Arm) {
+            inst.abi_mode = AbiMode::Auto64;
+        }
+    }
+    // Preserve legacy configs that stored fps_cap > 240 before the ultra-high tier existed.
+    if inst.high_fps_enabled
+        && inst.fps_cap > qp_core::config::MAX_HIGH_FPS
+        && !inst.ultra_high_fps_enabled
+    {
+        inst.ultra_high_fps_enabled = true;
+    }
+    Ok(inst)
 }
 
 pub fn save_instance_settings(
@@ -318,9 +476,7 @@ pub fn ensure_default_instance(paths: &AppPaths) -> Result<InstanceSettings, Str
     if cfg.is_file() {
         return load_instance_settings(paths, &default_id);
     }
-    let host_cpus = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4);
+    let host_cpus = qp_qemu::logical_cpu_count().max(1);
     let physical_cores = detect_physical_core_count(host_cpus);
     let host_ram_mb = std::fs::read_to_string("/proc/meminfo")
         .ok()
@@ -379,7 +535,13 @@ impl AppStateInner {
                     continue;
                 };
                 match load_instance_settings(&paths, &id) {
-                    Ok(inst) => {
+                    Ok(mut inst) => {
+                        if inst.adb.enabled && inst.adb.ephemeral_until_restart {
+                            inst.adb.enabled = false;
+                            if let Err(err) = save_instance_settings(&paths, &inst) {
+                                warn!(instance = %id, ?err, "failed to persist ephemeral ADB reset on startup");
+                            }
+                        }
                         instance_states.insert(id.clone(), InstanceState::Stopped);
                         player_states.insert(id.clone(), PlayerState::Stopped);
                         instances.insert(id, inst);
@@ -396,27 +558,26 @@ impl AppStateInner {
             instances.insert(default_inst.instance_id.clone(), default_inst);
         }
 
-        let active_instance_id = requested_instance
-            .filter(|id| instances.contains_key(id))
-            .or_else(|| {
-                let def = InstanceId::default_instance();
-                instances.contains_key(&def).then_some(def)
-            })
-            .or_else(|| instances.keys().next().cloned())
-            .unwrap_or_else(InstanceId::default_instance);
-
+        let active_instance_id = requested_instance.unwrap_or_default();
+        // A stale shortcut must never boot a different profile.
         let active_inst_snapshot = instances
             .get(&active_instance_id)
             .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| format!("instance '{active_instance_id}' not found"))?;
 
         let host_caps = probe_host_capabilities();
-        let selected_gpu = select_gpu(&host_caps.gpus, global.prefer_dedicated_gpu).cloned();
+        let selected_gpu =
+            select_gpu(&host_caps.gpus, active_inst_snapshot.graphics.prefer_dedicated_gpu)
+                .cloned();
 
         let scheme_store = SchemeStore::from_paths(&paths);
         // Never bind a saved "default" scheme onto Android Home/Launcher at startup;
         // controls remain hidden and passthrough until an app with a scheme enters foreground.
         let active_scheme_file = empty_passthrough_scheme_file("default");
+        let fallback_scheme = active_scheme_file
+            .active_scheme()
+            .cloned()
+            .expect("empty passthrough scheme has one entry");
         let has_active_app_profile = false;
 
         let mut macro_library = MacroLibrary::from_paths(&paths);
@@ -431,13 +592,7 @@ impl AppStateInner {
         let notifications: Vec<NotificationItem> =
             load_json(&paths.config_dir.join("notifications.json")).unwrap_or_default();
 
-        let audio = match AudioController::discover() {
-            Ok(ctrl) => Some(ctrl),
-            Err(e) => {
-                warn!("audio controller unavailable: {e}");
-                None
-            }
-        };
+        let audio_worker = AudioWorkerHandle::spawn();
 
         let mut eco_controller = EcoController::from_state(global.eco_mode);
         for inst in instances.values() {
@@ -463,6 +618,7 @@ impl AppStateInner {
             shortcuts,
             instances,
             instance_states,
+            provisioning: HashMap::new(),
             player_states,
             apps_by_instance: HashMap::new(),
             notifications,
@@ -479,10 +635,14 @@ impl AppStateInner {
             sync_registry: SyncRegistry::new(),
             eco_controller,
             location_store,
-            audio,
+            audio_worker,
             clipboard_guard: ClipboardSyncGuard::new(CLIPBOARD_DEDUP_WINDOW),
             running: HashMap::new(),
+            starting: HashSet::new(),
+            stopping: HashSet::new(),
+            pending_recording_joins: Vec::new(),
             active_scheme_file,
+            fallback_scheme,
             has_active_app_profile,
             active_app_tabs: Vec::new(),
             active_tab_pkg: None,
@@ -509,6 +669,8 @@ impl AppStateInner {
             latest_screenshot_path: None,
             ui_tx,
             ui_rx,
+            dirty_instance_persist: false,
+            dirty_global_persist: false,
             locale_listeners: Vec::new(),
         })
     }
@@ -539,13 +701,144 @@ impl AppStateInner {
             .expect("active instance exists in map")
     }
 
+    /// Select the player target without starting or stopping any VM.
+    pub fn activate_instance(&mut self, id: &InstanceId) {
+        if id == &self.active_instance_id {
+            return;
+        }
+        let Some(inst) = self.instances.get(id).cloned() else {
+            self.toast(format!("instance '{id}' not found"), true);
+            return;
+        };
+        self.flush_deferred_persist();
+        if let Some(run) = self.running.get_mut(&self.active_instance_id) {
+            if let Some(handle) = &run.input_handle {
+                let _ = handle.send(HostInputEvent::FocusChanged(false));
+            }
+            run.parked_tabs = std::mem::take(&mut self.active_app_tabs);
+        }
+
+        self.active_instance_id = id.clone();
+        self.reselect_gpu();
+        self.active_app_tabs = self
+            .running
+            .get_mut(id)
+            .map(|r| std::mem::take(&mut r.parked_tabs))
+            .unwrap_or_default();
+        self.active_tab_pkg = None;
+        self.recently_closed_pkg = None;
+        self.pending_launch_pkg = None;
+        self.uninstall_mode = false;
+        self.pointer_locked = false;
+        self.volume = inst.audio.volume;
+        self.muted = inst.audio.muted;
+        self.controls_enabled = inst.game_controls_enabled;
+        self.overlay_visible = inst.overlay_visible;
+        self.overlay_opacity = inst.overlay_opacity;
+        self.always_on_top = inst.pin_to_top;
+        if let Some(handle) = self.active_input_handle() {
+            let bypass = !self.controls_enabled || self.controls_editor_open || self.screen_locked;
+            let _ = handle.send(HostInputEvent::SetBypass(bypass));
+            let _ = handle.set_overlay_opacity(self.overlay_opacity);
+        }
+
+        self.emit(UiEvent::RefreshInstances);
+        self.emit(UiEvent::OrientationChanged {
+            id: id.clone(),
+            width: inst.display.width,
+            height: inst.display.height,
+            orientation: inst.display.orientation,
+        });
+        self.emit(UiEvent::ActiveInstanceChanged);
+        self.emit(UiEvent::VolumeChanged {
+            volume: self.volume,
+            muted: self.muted,
+            mute_all: self.mute_all,
+        });
+        self.emit(UiEvent::OverlayVisibilityChanged(self.overlay_visible));
+        self.emit(UiEvent::OverlayOpacityChanged(self.overlay_opacity));
+        self.apply_preloaded_scheme(empty_passthrough_scheme_file("default"), false);
+        // The guest may have changed apps while it was in the background.
+        if let Some(package) = self.running.get(id).and_then(|r| r.foreground_pkg.clone()) {
+            self.emit(UiEvent::ForegroundAppChanged {
+                id: id.clone(),
+                package: Some(package),
+                label: None,
+                preloaded_scheme: None,
+            });
+        }
+        info!(instance = %id, "switched active instance");
+    }
+
     pub fn active_scheme(&self) -> &ControlScheme {
         self.active_scheme_file
             .active_scheme()
-            .unwrap_or_else(|| &self.active_scheme_file.schemes[0])
+            .or_else(|| self.active_scheme_file.schemes.first())
+            .unwrap_or(&self.fallback_scheme)
+    }
+
+    pub fn reselect_gpu(&mut self) {
+        let prefer = self
+            .instances
+            .get(&self.active_instance_id)
+            .map(|inst| inst.graphics.prefer_dedicated_gpu)
+            .unwrap_or(self.global.prefer_dedicated_gpu);
+        self.selected_gpu = select_gpu(&self.host_caps.gpus, prefer).cloned();
+    }
+
+    pub fn is_instance_busy(&self, id: &InstanceId) -> bool {
+        self.starting.contains(id) || self.stopping.contains(id)
+    }
+
+    pub fn active_eco_frame_interval(&self) -> Option<Duration> {
+        self.eco_controller.frame_interval(&self.active_instance_id)
+    }
+
+    /// Persists the current Eco Mode state, broadcasts `EcoStateChanged`, and pushes effective
+    /// mute state to the async audio worker for every running instance.
+    pub fn apply_eco_state(&mut self) {
+        let eco_state = self.eco_controller.to_state();
+        self.global.eco_mode = eco_state;
+        self.persist_global();
+        if let Some(ref worker) = self.audio_worker {
+            let all_instances: Vec<(InstanceId, Option<u32>)> = self
+                .running
+                .iter()
+                .map(|(rid, r)| (rid.clone(), Some(r.runner.pid())))
+                .collect();
+            for (rid, run) in &self.running {
+                let effective_muted = self
+                    .eco_controller
+                    .effective_caps(rid)
+                    .map(|c| c.muted)
+                    .unwrap_or(self.muted);
+                let vol = self
+                    .instances
+                    .get(rid)
+                    .map(|i| i.audio.volume)
+                    .unwrap_or(self.volume);
+                worker.enqueue(AudioCommand {
+                    instance_id: rid.clone(),
+                    volume: vol,
+                    muted: effective_muted,
+                    mute_all: self.mute_all,
+                    qemu_pid: Some(run.runner.pid()),
+                    hint: format!("QemuPlay-{rid}"),
+                    all_instances: all_instances.clone(),
+                });
+            }
+        }
+        self.emit(UiEvent::EcoStateChanged(eco_state));
     }
 
     pub fn is_provisioned(&self) -> bool {
+        self.is_provisioned_for(self.active_instance().android_api_level)
+    }
+
+    pub fn is_provisioned_for(&self, api_level: u32) -> bool {
+        if api_level == 37 {
+            return qp_qemu::provision::a17_runtime_ready(&self.paths);
+        }
         let runtime = self.paths.runtime_cache_dir();
         let system_efs = runtime.join("system.efs");
         let gki_bz = resolve_kernel_bzimage(&self.paths);
@@ -626,24 +919,40 @@ impl AppStateInner {
 
     pub fn build_launch_spec(&self, inst: &InstanceSettings, adb_port: Option<u16>) -> VmLaunchSpec {
         let runtime = self.paths.runtime_cache_dir();
-        let system_efs = runtime.join("system.efs");
-        let kernel = resolve_kernel_bzimage(&self.paths);
-        let initrd = runtime.join("initrd-gki61.img");
-        let teto_overlay = runtime.join(TETO_OVERLAY_FILENAME);
+        let a17 = inst.android_api_level == 37;
+        let (system_efs, kernel, initrd, teto_overlay) = if a17 {
+            (
+                self.paths.a17_system(),
+                self.paths.a17_kernel(),
+                self.paths.a17_initrd(),
+                self.paths.a17_bridge(),
+            )
+        } else {
+            (
+                runtime.join("system.efs"),
+                resolve_kernel_bzimage(&self.paths),
+                runtime.join("initrd-gki61.img"),
+                runtime.join(TETO_OVERLAY_FILENAME),
+            )
+        };
         let iso = self
             .paths
             .images_dir()
             .join(qp_qemu::provision::BLISS16_ISO.filename);
 
-        let enable_cpu_pm = inst.vcpu_count as usize <= qp_qemu::physical_core_count().saturating_sub(2)
+        let enable_cpu_pm = qp_qemu::can_enable_cpu_pm(inst.vcpu_count.max(1) as usize)
             && !self.eco_controller.is_global_enabled();
+        let gpu = select_gpu(&self.host_caps.gpus, inst.graphics.prefer_dedicated_gpu)
+            .cloned()
+            .or_else(|| self.selected_gpu.clone());
         VmLaunchSpec {
             settings: inst.clone(),
             paths: self.paths.clone(),
-            gpu: self.selected_gpu.clone(),
+            gpu,
             userdata_path: self.paths.instance_userdata_file(&inst.instance_id),
             system_efs: system_efs.is_file().then_some(system_efs),
-            iso_fallback: iso.is_file().then_some(iso),
+            iso_fallback: (!a17 && iso.is_file()).then_some(iso),
+            gapps_image: a17.then(|| self.paths.a17_gapps()),
             kernel_path: kernel.is_file().then_some(kernel),
             initrd_path: initrd.is_file().then_some(initrd),
             teto_overlay: teto_overlay.is_file().then_some(teto_overlay),
@@ -656,331 +965,685 @@ impl AppStateInner {
         }
     }
 
-    /// Starts an instance VM, wires `InputRuntime` directly to `QemuInputSender`,
-    /// and spawns lifecycle & boot-complete background workers.
-    pub fn start_instance(&mut self, id: &InstanceId) -> Result<(), String> {
-        if self.running.contains_key(id) {
-            return Ok(());
-        }
-        let inst = self
-            .instances
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("instance '{id}' not found"))?;
-
-        self.paths
-            .ensure_instance_dirs(id)
-            .map_err(|e| e.to_string())?;
-        let _ = std::fs::create_dir_all(self.paths.cache_dir.join("shaders"));
-
-        let userdata_path = self.paths.instance_userdata_file(id);
-        if !userdata_path.is_file() {
-            info!(path = %userdata_path.display(), "creating sparse ext4 userdata image");
-            create_sparse_userdata(&userdata_path, DEFAULT_USERDATA_SIZE_GB)
-                .map_err(|e| e.to_string())?;
-        }
-
-        let adb_port = if inst.adb.enabled {
-            let port = self
-                .ports
-                .allocate_tcp(Some(id), inst.adb.host_port, DEFAULT_FORWARD_SCAN_RANGE)
-                .map_err(|e| e.to_string())?;
-            Some(port)
-        } else {
-            None
-        };
-
-        let adb_client = adb_port.and_then(|port| match AdbClient::discover(port) {
-            Ok(client) => Some(Arc::new(client)),
-            Err(err) => {
-                warn!(?err, port, "adb client unavailable");
-                None
+    /// Starts an instance asynchronously off the GTK4 main thread.
+    pub fn start_instance_async(state: AppState, id: InstanceId) {
+        let prep = {
+            let mut st = state.lock();
+            if st.running.contains_key(&id)
+                || st.starting.contains(&id)
+                || st.stopping.contains(&id)
+                || matches!(
+                    st.instance_states.get(&id),
+                    Some(InstanceState::Creating | InstanceState::Deleting)
+                )
+            {
+                return;
             }
-        });
-        let adb_probe = adb_client.as_ref().map(|c| AdbBootProbe {
-            adb_path: c.adb_path().to_path_buf(),
-            host_port: c.port(),
-        });
-
-        match ensure_initrd_current(&self.paths, &InitrdPatchConfig::default()) {
-            Ok(true) => info!("rebuilt initrd-gki61.img to latest schema before launch"),
-            Ok(false) => {}
-            Err(err) => warn!(
-                ?err,
-                "failed to refresh initrd-gki61.img schema; continuing with existing image"
-            ),
-        }
-
-        if let Err(err) = ensure_teto_overlay(&self.paths, &mut |_| {}) {
-            warn!(
-                ?err,
-                "failed to prepare dual ARM translation overlay; falling back to stock NDK translation"
-            );
-        }
-
-        let spec = self.build_launch_spec(&inst, adb_port);
-        let frame_mailbox = FrameMailbox::new();
-        let (event_tx, event_rx) = unbounded();
-
-        let runner = match InstanceRunner::start(&spec, frame_mailbox.clone(), event_tx, adb_probe) {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some(port) = adb_port {
-                    self.ports.release(qp_guest::PortProtocol::Tcp, port);
-                }
-                return Err(err.to_string());
-            }
-        };
-
-        let viewport = ViewportGeometry {
-            guest_width: inst.display.width,
-            guest_height: inst.display.height,
-            surface_x: 0.0,
-            surface_y: 0.0,
-            surface_width: inst.display.width as f64,
-            surface_height: inst.display.height as f64,
-            orientation: GuestOrientation::from_mode(inst.display.orientation),
-            ..ViewportGeometry::default()
-        };
-
-        let mut input_rt_cfg = InputRuntimeConfig::new(
-            id.clone(),
-            self.active_scheme_file.clone(),
-            viewport,
-        );
-        let vcpu_count_for_input = inst.vcpu_count.max(1) as usize;
-        input_rt_cfg.scheme_store = Some(self.scheme_store.clone());
-        input_rt_cfg.max_touch_slots = runner.max_slots().max(1) as usize;
-        input_rt_cfg.subpixel_touch = resolve_qemu_binary(&self.paths).1;
-        input_rt_cfg.sync_registry = Some(Arc::clone(&self.sync_registry));
-        input_rt_cfg.on_thread_start = Some(Box::new(move || {
-            qp_qemu::apply_host_thread_tuning(vcpu_count_for_input, false, true);
-        }));
-
-        let (input_runtime, input_handle) = match runner.input_sender() {
-            Some(sender) => match InputRuntime::spawn(input_rt_cfg, sender) {
-                Ok(rt) => {
-                    let h = rt.handle();
-                    (Some(rt), Some(h))
-                }
-                Err(err) => {
-                    warn!(?err, "failed to spawn input runtime thread");
-                    (None, None)
-                }
-            },
-            None => {
-                warn!("display client did not expose an input sender");
-                (None, None)
-            }
-        };
-
-        if let Some(ref handle) = input_handle {
-            let _ = handle.set_overlay_opacity(self.overlay_opacity);
-            if !self.controls_enabled {
-                let _ = handle.send(HostInputEvent::SetBypass(true));
-            }
-        }
-
-        self.eco_controller
-            .register_instance(id.clone(), inst.fps_cap, inst.audio.muted);
-
-        let poll_stop = Arc::new(AtomicBool::new(false));
-        let latest_rgba = Arc::new(Mutex::new(None));
-
-        let ui_tx = self.ui_tx.clone();
-        let inst_id_ev = id.clone();
-        let paths_ev = self.paths.clone();
-        let adb_ev = adb_client.clone();
-        let poll_stop_ev = Arc::clone(&poll_stop);
-        let pending_launch = if *id == self.active_instance_id {
-            self.pending_launch_pkg.take()
-        } else {
-            None
-        };
-        let input_handle_poller = input_handle.clone();
-        let cmd_tx_ev = runner.guest_cmd_sender();
-        let scheme_store_ev = self.scheme_store.clone();
-
-        let lifecycle_thread = thread::Builder::new()
-            .name(format!("qp-ui-lifecycle-{id}"))
-            .spawn(move || {
-                let mut boot_tasks_started = false;
-                let mut poller_handle: Option<JoinHandle<()>> = None;
-                let serial_fg_active = Arc::new(AtomicBool::new(false));
-                while let Ok(ev) = event_rx.recv() {
-                    match ev {
-                        LifecycleEvent::StateChanged(ps) => {
-                            let _ = ui_tx.send(UiEvent::PlayerStateChanged {
-                                id: inst_id_ev.clone(),
-                                state: ps,
-                            });
-                            if matches!(ps, PlayerState::Running) {
-                                let _ = ui_tx.send(UiEvent::InstanceStateChanged {
-                                    id: inst_id_ev.clone(),
-                                    state: InstanceState::Running,
-                                });
-                            } else if matches!(ps, PlayerState::Stopped | PlayerState::Error) {
-                                let _ = ui_tx.send(UiEvent::InstanceStateChanged {
-                                    id: inst_id_ev.clone(),
-                                    state: InstanceState::Stopped,
-                                });
-                            }
-                        }
-                        LifecycleEvent::Milestone(milestone) => {
-                            let _ = ui_tx.send(UiEvent::BootMilestone {
-                                id: inst_id_ev.clone(),
-                                milestone,
-                            });
-                            if milestone == BootMilestone::BootCompleted && !boot_tasks_started {
-                                boot_tasks_started = true;
-                                if let Some(adb) = adb_ev.clone() {
-                                    match spawn_post_boot_worker(PostBootWorkerArgs {
-                                        id: inst_id_ev.clone(),
-                                        adb,
-                                        paths: paths_ev.clone(),
-                                        scheme_store: scheme_store_ev.clone(),
-                                        ui_tx: ui_tx.clone(),
-                                        poll_stop: Arc::clone(&poll_stop_ev),
-                                        serial_fg_active: Arc::clone(&serial_fg_active),
-                                        pending_launch: pending_launch.clone(),
-                                        input_handle: input_handle_poller.clone(),
-                                    }) {
-                                        Ok(h) => poller_handle = Some(h),
-                                        Err(err) => {
-                                            warn!(?err, "failed to spawn post-boot worker");
-                                        }
-                                    }
-                                } else if let Some(pkg) = pending_launch.clone() {
-                                    if qp_guest::validate_package_id(&pkg).is_ok() {
-                                        let tx = cmd_tx_ev.clone();
-                                        let _ = thread::Builder::new()
-                                            .name(format!("qp-launch-{inst_id_ev}"))
-                                            .spawn(move || {
-                                                // Give qp_fg_watch --serial-rx a moment to open /dev/ttyS0.
-                                                thread::sleep(Duration::from_secs(2));
-                                                if let Err(err) =
-                                                    tx.send_command(&format!("QP_CMD:LAUNCH:{pkg}"))
-                                                {
-                                                    warn!(?err, package_id = %pkg, "failed to auto-launch app over serial");
-                                                }
-                                            });
-                                    }
-                                }
-                            }
-                        }
-                        LifecycleEvent::Crashed {
-                            exit_code,
-                            signal,
-                            serial_tail,
-                        } => {
-                            let reason = format!(
-                                "exit={exit_code:?} signal={signal:?}\n{}",
-                                serial_tail
-                                    .lines()
-                                    .rev()
-                                    .take(12)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            );
-                            let _ = ui_tx.send(UiEvent::BootFailed {
-                                id: inst_id_ev.clone(),
-                                reason,
-                            });
-                            break;
-                        }
-                        LifecycleEvent::ForegroundAppChanged { package, label } => {
-                            serial_fg_active.store(true, Ordering::Release);
-                            let preloaded = load_optional_scheme_file(&scheme_store_ev, &package);
-                            if let Some(ref handle) = input_handle_poller {
-                                let _ = handle.set_scheme_async(preloaded.clone());
-                            }
-                            let _ = ui_tx.send(UiEvent::ForegroundAppChanged {
-                                id: inst_id_ev.clone(),
-                                package: Some(package),
-                                label,
-                                preloaded_scheme: Some(preloaded),
-                            });
-                        }
-                        LifecycleEvent::AppIconReceived { package, data } => {
-                            let icon_path = paths_ev.app_icon_file(&package);
-                            match write_atomic(&icon_path, &data) {
-                                Ok(()) => {
-                                    let _ = ui_tx.send(UiEvent::AppIconReady {
-                                        id: inst_id_ev.clone(),
-                                        package,
-                                        path: icon_path,
-                                    });
-                                }
-                                Err(err) => {
-                                    warn!(?err, package, "failed to save guest app icon");
-                                }
-                            }
-                        }
-                        LifecycleEvent::AppStopped(package) => {
-                            debug!(package, "guest confirmed app force-stop");
-                        }
-                        LifecycleEvent::ImeStateChanged(active) => {
-                            if let Some(ref handle) = input_handle_poller {
-                                let _ = handle.send(HostInputEvent::ImeActive(active));
-                            }
-                        }
-                        LifecycleEvent::Stopped => break,
+            let Some(inst) = st.instances.get(&id).cloned() else {
+                st.toast(format!("instance '{id}' not found"), true);
+                return;
+            };
+            let adb_port = if inst.adb.enabled {
+                match st
+                    .ports
+                    .allocate_tcp(Some(&id), inst.adb.host_port, DEFAULT_FORWARD_SCAN_RANGE)
+                {
+                    Ok(port) => Some(port),
+                    Err(e) => {
+                        st.toast(e.to_string(), true);
+                        return;
                     }
                 }
-                poll_stop_ev.store(true, Ordering::SeqCst);
-                if let Some(h) = poller_handle {
-                    let _ = h.join();
+            } else {
+                None
+            };
+            let (pending_launch, scheme) = if id == st.active_instance_id {
+                st.boot_dismissed = false;
+                (st.pending_launch_pkg.take(), st.active_scheme_file.clone())
+            } else {
+                (None, empty_passthrough_scheme_file("default"))
+            };
+            st.starting.insert(id.clone());
+            st.instance_states.insert(id.clone(), InstanceState::Running);
+            st.player_states.insert(id.clone(), PlayerState::Starting);
+            st.emit(UiEvent::PlayerStateChanged {
+                id: id.clone(),
+                state: PlayerState::Starting,
+            });
+            (
+                inst,
+                adb_port,
+                st.paths.clone(),
+                scheme,
+                st.scheme_store.clone(),
+                Arc::clone(&st.sync_registry),
+                st.ui_tx.clone(),
+                pending_launch,
+            )
+        };
+
+        let (
+            inst,
+            adb_port,
+            paths,
+            active_scheme_file,
+            scheme_store,
+            sync_registry,
+            ui_tx,
+            pending_launch,
+        ) = prep;
+
+        let id_thr = id.clone();
+        let state_bg = Arc::clone(&state);
+        if let Err(err) = thread::Builder::new()
+            .name(format!("qp-start-{id_thr}"))
+            .spawn(move || {
+                qp_qemu::reset_host_thread_affinity();
+                let fail_start = |reason: String| {
+                    let mut st = state_bg.lock();
+                    st.starting.remove(&id_thr);
+                    st.stopping.remove(&id_thr);
+                    st.provisioning.remove(&id_thr);
+                    if let Some(port) = adb_port {
+                        st.ports.release(qp_guest::PortProtocol::Tcp, port);
+                    }
+                    st.instance_states.insert(id_thr.clone(), InstanceState::Stopped);
+                    st.player_states.insert(id_thr.clone(), PlayerState::Error);
+                    st.emit(UiEvent::InstanceStateChanged {
+                        id: id_thr.clone(),
+                        state: InstanceState::Stopped,
+                    });
+                    st.emit(UiEvent::PlayerStateChanged {
+                        id: id_thr.clone(),
+                        state: PlayerState::Error,
+                    });
+                    st.emit(UiEvent::Toast {
+                        message: reason.clone(),
+                        is_error: true,
+                    });
+                    st.emit(UiEvent::BootFailed {
+                        id: id_thr.clone(),
+                        reason,
+                    });
+                };
+
+                if let Err(e) = paths.ensure_instance_dirs(&id_thr) {
+                    fail_start(e.to_string());
+                    return;
+                }
+                let _ = std::fs::create_dir_all(paths.cache_dir.join("shaders"));
+
+                let userdata_path = paths.instance_userdata_file(&id_thr);
+                if !userdata_path.is_file() {
+                    info!(path = %userdata_path.display(), "creating sparse ext4 userdata image");
+                    if let Err(e) = create_sparse_userdata(&userdata_path, DEFAULT_USERDATA_SIZE_GB) {
+                        fail_start(e.to_string());
+                        return;
+                    }
+                }
+
+                let adb_client = adb_port.and_then(|port| match AdbClient::discover(port) {
+                    Ok(client) => Some(Arc::new(client)),
+                    Err(err) => {
+                        warn!(?err, port, "adb client unavailable");
+                        None
+                    }
+                });
+                let adb_probe = adb_client.as_ref().map(|c| AdbBootProbe {
+                    adb_path: c.adb_path().to_path_buf(),
+                    host_port: c.port(),
+                });
+
+                let a17 = inst.android_api_level == 37;
+                // The wizard may have provisioned only the other OS.
+                if a17 || !state_bg.lock().is_provisioned_for(inst.android_api_level) {
+                    let mut last_update = Instant::now() - Duration::from_secs(1);
+                    let mut progress = |p: qp_qemu::provision::ProvisionProgress| {
+                        if p.stage == ProvisionStage::Completed ||
+                            (p.stage == ProvisionStage::Downloading && last_update.elapsed() < Duration::from_millis(150)) {
+                            return;
+                        }
+                        last_update = Instant::now();
+                        let mut st = state_bg.lock();
+                        let status = match p.stage {
+                            ProvisionStage::Downloading | ProvisionStage::VerifyingCache => InstanceState::Downloading,
+                            _ => InstanceState::Installing,
+                        };
+                        st.instance_states.insert(id_thr.clone(), status);
+                        let label = if a17 {
+                            crate::setup_wizard::a17_progress_label(st.locale(), &p)
+                        } else {
+                            let key = if status == InstanceState::Downloading {
+                                "mim.status_downloading"
+                            } else {
+                                "mim.status_installing"
+                            };
+                            format!("{} · {:.0}%", st.tr(key), p.fraction * 100.0)
+                        };
+                        st.provisioning.insert(id_thr.clone(), label.clone());
+                        st.emit(UiEvent::Provisioning {
+                            id: id_thr.clone(),
+                            label,
+                            fraction: p.fraction,
+                        });
+                    };
+                    let result = if a17 {
+                        ensure_a17_runtime(&paths, &mut progress)
+                    } else {
+                        qp_qemu::provision::provision_bliss16_gki61(
+                            &paths,
+                            &InitrdPatchConfig::default(),
+                            &mut progress,
+                        ).map(|_| ())
+                    };
+                    if let Err(err) = result {
+                        fail_start(err.to_string());
+                        return;
+                    }
+                } else {
+                    match ensure_initrd_current(&paths, &InitrdPatchConfig::default()) {
+                        Ok(true) => info!("rebuilt initrd-gki61.img to latest schema before launch"),
+                        Ok(false) => {}
+                        Err(err) => warn!(
+                            ?err,
+                            "failed to refresh initrd-gki61.img schema; continuing with existing image"
+                        ),
+                    }
+
+                    if let Err(err) = ensure_teto_overlay(&paths, &mut |_| {}) {
+                        warn!(
+                            ?err,
+                            "failed to prepare dual ARM translation overlay; falling back to stock NDK translation"
+                        );
+                    }
+                }
+                state_bg.lock().provisioning.remove(&id_thr);
+                let cancelled = || {
+                    let mut st = state_bg.lock();
+                    if !st.stopping.remove(&id_thr) {
+                        return false;
+                    }
+                    st.starting.remove(&id_thr);
+                    if let Some(port) = adb_port {
+                        st.ports.release(qp_guest::PortProtocol::Tcp, port);
+                    }
+                    st.instance_states.insert(id_thr.clone(), InstanceState::Stopped);
+                    st.player_states.insert(id_thr.clone(), PlayerState::Stopped);
+                    st.emit(UiEvent::InstanceStateChanged {
+                        id: id_thr.clone(),
+                        state: InstanceState::Stopped,
+                    });
+                    st.emit(UiEvent::PlayerStateChanged {
+                        id: id_thr.clone(),
+                        state: PlayerState::Stopped,
+                    });
+                    true
+                };
+                if cancelled() {
+                    return;
+                }
+                // Files may have appeared during provisioning, especially on the first launch.
+                let spec = state_bg.lock().build_launch_spec(&inst, adb_port);
+
+                let frame_mailbox = FrameMailbox::new();
+                let (event_tx, event_rx) = unbounded();
+
+                let mut runner = match InstanceRunner::start(&spec, frame_mailbox.clone(), event_tx, adb_probe) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        fail_start(err.to_string());
+                        return;
+                    }
+                };
+
+                if state_bg.lock().stopping.contains(&id_thr) {
+                    runner.stop();
+                    cancelled();
+                    return;
+                }
+
+                let viewport = ViewportGeometry {
+                    guest_width: inst.display.width,
+                    guest_height: inst.display.height,
+                    surface_x: 0.0,
+                    surface_y: 0.0,
+                    surface_width: inst.display.width as f64,
+                    surface_height: inst.display.height as f64,
+                    orientation: GuestOrientation::from_mode(inst.display.orientation),
+                    ..ViewportGeometry::default()
+                };
+
+                let mut input_rt_cfg =
+                    InputRuntimeConfig::new(id_thr.clone(), active_scheme_file, viewport);
+                let vcpu_count_for_input = inst.vcpu_count.max(1) as usize;
+                input_rt_cfg.scheme_store = Some(scheme_store.clone());
+                input_rt_cfg.max_touch_slots = runner.max_slots().max(1) as usize;
+                input_rt_cfg.subpixel_touch = resolve_qemu_binary(&paths).1;
+                input_rt_cfg.sync_registry = Some(sync_registry);
+                input_rt_cfg.on_thread_start = Some(Box::new(move || {
+                    qp_qemu::apply_host_thread_tuning_role(
+                        vcpu_count_for_input,
+                        qp_qemu::HostThreadRole::Support,
+                        true,
+                    );
+                }));
+
+                let (input_runtime, input_handle) = match runner.input_sender() {
+                    Some(sender) => match InputRuntime::spawn(input_rt_cfg, sender) {
+                        Ok(rt) => {
+                            let h = rt.handle();
+                            (Some(rt), Some(h))
+                        }
+                        Err(err) => {
+                            warn!(?err, "failed to spawn input runtime thread");
+                            (None, None)
+                        }
+                    },
+                    None => {
+                        warn!("display client did not expose an input sender");
+                        (None, None)
+                    }
+                };
+
+                if let Some(ref handle) = input_handle {
+                    let _ = handle.set_overlay_opacity(inst.overlay_opacity);
+                    if !inst.game_controls_enabled {
+                        let _ = handle.send(HostInputEvent::SetBypass(true));
+                    }
+                }
+
+                let poll_stop = Arc::new(AtomicBool::new(false));
+                let latest_rgba = Arc::new(Mutex::new(None));
+                let inst_id_ev = id_thr.clone();
+                let paths_ev = paths.clone();
+                let adb_ev = adb_client.clone();
+                let poll_stop_ev = Arc::clone(&poll_stop);
+                let input_handle_poller = input_handle.clone();
+                let cmd_tx_ev = runner.guest_cmd_sender();
+                let scheme_store_ev = scheme_store;
+                let ui_tx_ev = ui_tx.clone();
+
+                let lifecycle_thread = thread::Builder::new()
+                    .name(format!("qp-ui-lifecycle-{id_thr}"))
+                    .spawn(move || {
+                        let mut boot_tasks_started = false;
+                        let mut poller_handle: Option<JoinHandle<()>> = None;
+                        let serial_fg_active = Arc::new(AtomicBool::new(false));
+                        while let Ok(ev) = event_rx.recv() {
+                            match ev {
+                                LifecycleEvent::StateChanged(ps) => {
+                                    let _ = ui_tx_ev.send(UiEvent::PlayerStateChanged {
+                                        id: inst_id_ev.clone(),
+                                        state: ps,
+                                    });
+                                    if matches!(ps, PlayerState::Running) {
+                                        let _ = ui_tx_ev.send(UiEvent::InstanceStateChanged {
+                                            id: inst_id_ev.clone(),
+                                            state: InstanceState::Running,
+                                        });
+                                    } else if matches!(ps, PlayerState::Stopped | PlayerState::Error) {
+                                        let _ = ui_tx_ev.send(UiEvent::InstanceStateChanged {
+                                            id: inst_id_ev.clone(),
+                                            state: InstanceState::Stopped,
+                                        });
+                                    }
+                                }
+                                LifecycleEvent::Milestone(milestone) => {
+                                    let _ = ui_tx_ev.send(UiEvent::BootMilestone {
+                                        id: inst_id_ev.clone(),
+                                        milestone,
+                                    });
+                                    if milestone == BootMilestone::BootCompleted && !boot_tasks_started {
+                                        boot_tasks_started = true;
+                                        if let Some(adb) = adb_ev.clone() {
+                                            match spawn_post_boot_worker(PostBootWorkerArgs {
+                                                id: inst_id_ev.clone(),
+                                                adb,
+                                                paths: paths_ev.clone(),
+                                                scheme_store: scheme_store_ev.clone(),
+                                                ui_tx: ui_tx_ev.clone(),
+                                                poll_stop: Arc::clone(&poll_stop_ev),
+                                                serial_fg_active: Arc::clone(&serial_fg_active),
+                                                pending_launch: pending_launch.clone(),
+                                                input_handle: input_handle_poller.clone(),
+                                            }) {
+                                                Ok(h) => poller_handle = Some(h),
+                                                Err(err) => {
+                                                    warn!(?err, "failed to spawn post-boot worker");
+                                                }
+                                            }
+                                        } else if let Some(pkg) = pending_launch.clone() {
+                                            if qp_guest::validate_package_id(&pkg).is_ok() {
+                                                let tx = cmd_tx_ev.clone();
+                                                let _ = thread::Builder::new()
+                                                    .name(format!("qp-launch-{inst_id_ev}"))
+                                                    .spawn(move || {
+                                                        // Give qp_fg_watch --serial-rx a moment to open the virtio-serial control port.
+                                                        thread::sleep(Duration::from_secs(2));
+                                                        if let Err(err) = tx.send_command(&format!("QP_CMD:LAUNCH:{pkg}")) {
+                                                            warn!(?err, package_id = %pkg, "failed to auto-launch app over ctrl");
+                                                        }
+                                                    });
+                                            }
+                                        }
+                                    }
+                                }
+                                LifecycleEvent::Crashed {
+                                    exit_code,
+                                    signal,
+                                    serial_tail,
+                                } => {
+                                    let reason = format!(
+                                        "exit={exit_code:?} signal={signal:?}\n{}",
+                                        serial_tail
+                                            .lines()
+                                            .rev()
+                                            .take(12)
+                                            .collect::<Vec<_>>()
+                                            .into_iter()
+                                            .rev()
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    );
+                                    let _ = ui_tx_ev.send(UiEvent::BootFailed {
+                                        id: inst_id_ev.clone(),
+                                        reason,
+                                    });
+                                    break;
+                                }
+                                LifecycleEvent::ForegroundAppChanged { package, label } => {
+                                    serial_fg_active.store(true, Ordering::Release);
+                                    let preloaded = load_optional_scheme_file(&scheme_store_ev, &package);
+                                    if let Some(ref handle) = input_handle_poller {
+                                        let _ = handle.set_scheme_async(preloaded.clone());
+                                    }
+                                    let _ = ui_tx_ev.send(UiEvent::ForegroundAppChanged {
+                                        id: inst_id_ev.clone(),
+                                        package: Some(package),
+                                        label,
+                                        preloaded_scheme: Some(preloaded),
+                                    });
+                                }
+                                LifecycleEvent::AppIconReceived { package, data } => {
+                                    let icon_path = paths_ev.app_icon_file(&package);
+                                    match write_atomic(&icon_path, &data) {
+                                        Ok(()) => {
+                                            let _ = ui_tx_ev.send(UiEvent::AppIconReady {
+                                                id: inst_id_ev.clone(),
+                                                package,
+                                                path: icon_path,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            warn!(?err, package, "failed to save guest app icon");
+                                        }
+                                    }
+                                }
+                                LifecycleEvent::AppStopped(package) => {
+                                    debug!(package, "guest confirmed app force-stop");
+                                    let _ = ui_tx_ev.send(UiEvent::AppStopped {
+                                        id: inst_id_ev.clone(),
+                                        package,
+                                    });
+                                }
+                                LifecycleEvent::ImeStateChanged(active) => {
+                                    if let Some(ref handle) = input_handle_poller {
+                                        let _ = handle.send(HostInputEvent::ImeActive(active));
+                                    }
+                                }
+                                LifecycleEvent::Stopped => break,
+                            }
+                        }
+                        poll_stop_ev.store(true, Ordering::SeqCst);
+                        if let Some(h) = poller_handle {
+                            let _ = h.join();
+                        }
+                    })
+                    .ok();
+
+                let mut st = state_bg.lock();
+                st.starting.remove(&id_thr);
+                st.eco_controller
+                    .register_instance(id_thr.clone(), inst.fps_cap, inst.audio.muted);
+                st.instance_states.insert(id_thr.clone(), InstanceState::Running);
+                st.player_states.insert(id_thr.clone(), PlayerState::Starting);
+                st.running.insert(
+                    id_thr.clone(),
+                    RunningInstance {
+                        id: id_thr.clone(),
+                        runner,
+                        input_runtime,
+                        input_handle,
+                        adb: adb_client,
+                        adb_port,
+                        frame_mailbox,
+                        recording: None,
+                        latest_rgba,
+                        parked_frame: None,
+                        parked_tabs: Vec::new(),
+                        foreground_pkg: None,
+                        boot_completed: false,
+                        graphics_ready_notified: false,
+                        poll_stop,
+                        lifecycle_thread,
+                    },
+                );
+                if st.eco_controller.is_global_enabled() {
+                    st.apply_eco_state();
+                }
+                st.emit(UiEvent::InstanceStateChanged {
+                    id: id_thr.clone(),
+                    state: InstanceState::Running,
+                });
+                st.emit(UiEvent::PlayerStateChanged {
+                    id: id_thr.clone(),
+                    state: PlayerState::Starting,
+                });
+                info!(instance = %id_thr, "instance started");
+            })
+        {
+            let mut st = state.lock();
+            st.starting.remove(&id);
+            if let Some(port) = adb_port {
+                st.ports.release(qp_guest::PortProtocol::Tcp, port);
+            }
+            st.toast(err.to_string(), true);
+        }
+    }
+
+    /// Stops a single instance asynchronously off the GTK4 main thread and runs `after` once stopped.
+    pub fn stop_instance_async(
+        state: AppState,
+        id: InstanceId,
+        after: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        let taken = {
+            let mut st = state.lock();
+            st.flush_deferred_persist();
+            if st.stopping.contains(&id) {
+                return;
+            }
+            // Enforce ephemeral ADB flag on stop whether running or already stopped.
+            let reset_adb = st
+                .instances
+                .get_mut(&id)
+                .and_then(|inst| {
+                    if inst.adb.enabled && inst.adb.ephemeral_until_restart {
+                        inst.adb.enabled = false;
+                        Some(inst.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(clone) = reset_adb {
+                st.persist_instance(&clone);
+            }
+
+            let Some(mut run) = st.running.remove(&id) else {
+                if st.starting.contains(&id) {
+                    st.stopping.insert(id);
+                    return;
+                }
+                drop(st);
+                if let Some(cb) = after {
+                    let _ = thread::Builder::new()
+                        .name(format!("qp-after-{id}"))
+                        .spawn(cb);
+                }
+                return;
+            };
+            info!(instance = %id, "stopping instance asynchronously");
+            st.stopping.insert(id.clone());
+            run.poll_stop.store(true, Ordering::SeqCst);
+            if let Some(rec) = run.recording.take() {
+                if let Some(jh) = finish_recording_handle(rec, id.clone(), st.ui_tx.clone()) {
+                    st.push_recording_join(jh);
+                }
+            }
+            st.eco_controller.unregister_instance(&id);
+            st.player_states.insert(id.clone(), PlayerState::ShuttingDown);
+            st.emit(UiEvent::PlayerStateChanged {
+                id: id.clone(),
+                state: PlayerState::ShuttingDown,
+            });
+            run
+        };
+
+        let id_thr = id.clone();
+        let state_bg = Arc::clone(&state);
+        let taken_slot = Arc::new(Mutex::new(Some(taken)));
+        let after_slot = Arc::new(Mutex::new(after));
+        let taken_bg = Arc::clone(&taken_slot);
+        let after_bg = Arc::clone(&after_slot);
+        if let Err(err) = thread::Builder::new()
+            .name(format!("qp-stop-{id_thr}"))
+            .spawn(move || {
+                let Some(taken) = taken_bg.lock().take() else {
+                    return;
+                };
+                let adb_port = taken.adb_port;
+                Self::stop_running_instances_blocking(vec![taken]);
+                {
+                    let mut st = state_bg.lock();
+                    st.stopping.remove(&id_thr);
+                    if let Some(port) = adb_port {
+                        st.ports.release(qp_guest::PortProtocol::Tcp, port);
+                    }
+                    st.instance_states.insert(id_thr.clone(), InstanceState::Stopped);
+                    st.player_states.insert(id_thr.clone(), PlayerState::Stopped);
+                    if id_thr == st.active_instance_id {
+                        st.pointer_locked = false;
+                        st.active_app_tabs.clear();
+                        st.active_tab_pkg = None;
+                        st.emit(UiEvent::PointerLockChanged(false));
+                    }
+                    st.emit(UiEvent::InstanceStateChanged {
+                        id: id_thr.clone(),
+                        state: InstanceState::Stopped,
+                    });
+                    st.emit(UiEvent::PlayerStateChanged {
+                        id: id_thr.clone(),
+                        state: PlayerState::Stopped,
+                    });
+                    st.emit(UiEvent::RefreshInstances);
+                }
+                if let Some(cb) = after_bg.lock().take() {
+                    cb();
                 }
             })
-            .ok();
+        {
+            warn!(?err, "failed to spawn qp-stop thread; stopping inline");
+            if let Some(taken) = taken_slot.lock().take() {
+                let adb_port = taken.adb_port;
+                Self::stop_running_instances_blocking(vec![taken]);
+                let mut st = state.lock();
+                if let Some(port) = adb_port {
+                    st.ports.release(qp_guest::PortProtocol::Tcp, port);
+                }
+                st.stopping.remove(&id);
+                st.instance_states.insert(id.clone(), InstanceState::Stopped);
+                st.player_states.insert(id.clone(), PlayerState::Stopped);
+                st.emit(UiEvent::InstanceStateChanged {
+                    id: id.clone(),
+                    state: InstanceState::Stopped,
+                });
+                st.emit(UiEvent::PlayerStateChanged {
+                    id,
+                    state: PlayerState::Stopped,
+                });
+            }
+            if let Some(cb) = after_slot.lock().take() {
+                cb();
+            }
+        }
+    }
 
-        self.instance_states.insert(id.clone(), InstanceState::Running);
-        self.player_states.insert(id.clone(), PlayerState::Starting);
-        self.boot_dismissed = false;
-
-        self.running.insert(
-            id.clone(),
-            RunningInstance {
-                id: id.clone(),
-                runner,
-                input_runtime,
-                input_handle,
-                adb: adb_client,
-                adb_port,
-                frame_mailbox,
-                recording: None,
-                latest_rgba,
-                foreground_pkg: None,
-                boot_completed: false,
-                graphics_ready_notified: false,
-                poll_stop,
-                lifecycle_thread,
-            },
+    pub fn restart_instance_async(state: AppState, id: InstanceId) {
+        let st_after = Arc::clone(&state);
+        let id_after = id.clone();
+        Self::stop_instance_async(
+            state,
+            id,
+            Some(Box::new(move || {
+                Self::start_instance_async(st_after, id_after);
+            })),
         );
+    }
 
-        self.emit(UiEvent::InstanceStateChanged {
-            id: id.clone(),
-            state: InstanceState::Running,
-        });
-        self.emit(UiEvent::PlayerStateChanged {
-            id: id.clone(),
-            state: PlayerState::Starting,
-        });
-        info!(instance = %id, "instance started");
-        Ok(())
+    fn push_recording_join(&mut self, jh: JoinHandle<()>) {
+        self.pending_recording_joins.retain(|h| !h.is_finished());
+        self.pending_recording_joins.push(jh);
+    }
+
+    pub fn drain_recording_joins_bounded(&mut self, timeout: Duration) {
+        let handles = std::mem::take(&mut self.pending_recording_joins);
+        let deadline = Instant::now() + timeout;
+        for h in handles {
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                warn!("recording finalizer still running past exit timeout");
+            }
+        }
+    }
+
+    pub fn flush_deferred_persist(&mut self) {
+        if self.dirty_instance_persist {
+            self.dirty_instance_persist = false;
+            let clone = self.active_instance().clone();
+            self.persist_instance(&clone);
+        }
+        if self.dirty_global_persist {
+            self.dirty_global_persist = false;
+            self.persist_global();
+        }
     }
 
     pub fn stop_instance(&mut self, id: &InstanceId) {
+        self.flush_deferred_persist();
         let Some(mut run) = self.running.remove(id) else {
             return;
         };
         info!(instance = %id, "stopping instance");
         run.poll_stop.store(true, Ordering::SeqCst);
         if let Some(rec) = run.recording.take() {
-            finish_recording_handle(rec, id.clone(), self.ui_tx.clone());
+            if let Some(jh) = finish_recording_handle(rec, id.clone(), self.ui_tx.clone()) {
+                self.push_recording_join(jh);
+            }
+        }
+        let reset_adb = self.instances.get_mut(id).and_then(|inst| {
+            if inst.adb.enabled && inst.adb.ephemeral_until_restart {
+                inst.adb.enabled = false;
+                Some(inst.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(clone) = reset_adb {
+            self.persist_instance(&clone);
         }
         // Drop input runtime before QEMU so held touch contacts emit clean UP events.
         run.input_handle = None;
@@ -997,10 +1660,11 @@ impl AppStateInner {
         self.eco_controller.unregister_instance(id);
         self.instance_states.insert(id.clone(), InstanceState::Stopped);
         self.player_states.insert(id.clone(), PlayerState::Stopped);
-        self.pointer_locked = false;
         if *id == self.active_instance_id {
+            self.pointer_locked = false;
             self.active_app_tabs.clear();
             self.active_tab_pkg = None;
+            self.emit(UiEvent::PointerLockChanged(false));
         }
         self.emit(UiEvent::InstanceStateChanged {
             id: id.clone(),
@@ -1010,10 +1674,10 @@ impl AppStateInner {
             id: id.clone(),
             state: PlayerState::Stopped,
         });
-        self.emit(UiEvent::PointerLockChanged(false));
     }
 
     pub fn take_all_running(&mut self) -> Vec<RunningInstance> {
+        self.flush_deferred_persist();
         let ids: Vec<InstanceId> = self.running.keys().cloned().collect();
         let mut taken = Vec::with_capacity(ids.len());
         for id in ids {
@@ -1021,7 +1685,20 @@ impl AppStateInner {
                 info!(instance = %id, "taking running instance for shutdown");
                 run.poll_stop.store(true, Ordering::SeqCst);
                 if let Some(rec) = run.recording.take() {
-                    finish_recording_handle(rec, id.clone(), self.ui_tx.clone());
+                    if let Some(jh) = finish_recording_handle(rec, id.clone(), self.ui_tx.clone()) {
+                        self.push_recording_join(jh);
+                    }
+                }
+                let reset_adb = self.instances.get_mut(&id).and_then(|inst| {
+                    if inst.adb.enabled && inst.adb.ephemeral_until_restart {
+                        inst.adb.enabled = false;
+                        Some(inst.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(clone) = reset_adb {
+                    self.persist_instance(&clone);
                 }
                 if let Some(port) = run.adb_port {
                     self.ports.release(qp_guest::PortProtocol::Tcp, port);
@@ -1068,12 +1745,20 @@ impl AppStateInner {
     }
 
     pub fn stop_all_running(&mut self) {
+        for starting_id in self.starting.iter().cloned().collect::<Vec<_>>() {
+            self.stopping.insert(starting_id);
+        }
         let taken = self.take_all_running();
         Self::stop_running_instances_blocking(taken);
+        self.drain_recording_joins_bounded(RECORDING_EXIT_JOIN_TIMEOUT);
+        if let Some(ref worker) = self.audio_worker {
+            worker.shutdown();
+        }
     }
 
     pub fn install_package_async(&self, path: PathBuf) {
-        let Some(adb) = self.active_adb() else {
+        let adb = self.active_adb();
+        if adb.is_none() && self.active_instance().android_version().supports_arm32() {
             self.toast(self.tr("install.err_guest_not_ready"), true);
             return;
         };
@@ -1081,6 +1766,11 @@ impl AppStateInner {
             self.toast(self.tr("install.err_busy"), true);
             return;
         }
+        let abis = if self.active_instance().android_version().supports_arm32() {
+            qp_guest::installer::ANDROID13_ABIS
+        } else {
+            qp_guest::installer::ANDROID17_ABIS
+        };
         let installer = Arc::clone(&self.installer);
         let ui_tx = self.ui_tx.clone();
         let paths = self.paths.clone();
@@ -1098,8 +1788,7 @@ impl AppStateInner {
                     }
                 });
 
-                let abis = ["x86_64", "arm64-v8a", "x86", "armeabi-v7a"];
-                let res = installer.install_package(&adb, &path, &abis, None, Some(&ptx));
+                let res = installer.install_if_ready(adb.as_deref(), &path, abis, None, Some(&ptx));
                 drop(ptx);
                 let _ = prog_thread.join();
 
@@ -1118,7 +1807,9 @@ impl AppStateInner {
                             message: tr_fmt(locale, "install.success_toast", &[("app", &app_name)]),
                             is_error: false,
                         });
-                        if let Ok(apps) = list_installed_apps(&adb, &paths, false) {
+                        if let Some(apps) =
+                            adb.and_then(|client| list_installed_apps(&client, &paths, false).ok())
+                        {
                             let _ = ui_tx.send(UiEvent::AppsRefreshed { id, apps });
                         }
                     }
@@ -1240,18 +1931,29 @@ impl AppStateInner {
             .to_string();
         let ui_tx = self.ui_tx.clone();
 
-        let Some(run) = self.running.get_mut(&id) else {
+        if !self.running.contains_key(&id) {
             self.toast(tr(locale, "install.err_guest_not_ready"), true);
             return;
-        };
-        if let Some(handle) = run.recording.take() {
-            finish_recording_handle(handle, id, ui_tx);
+        }
+        let existing = self
+            .running
+            .get_mut(&id)
+            .and_then(|run| run.recording.take());
+        if let Some(handle) = existing {
+            if let Some(jh) = finish_recording_handle(handle, id, ui_tx) {
+                self.push_recording_join(jh);
+            }
             return;
         }
+        let Some(run) = self.running.get_mut(&id) else {
+            return;
+        };
 
+        let rec_w = inst.display.width.max(320);
+        let rec_h = inst.display.height.max(240);
         let cfg = RecordingConfig {
-            width: inst.display.width.max(320),
-            height: inst.display.height.max(240),
+            width: rec_w,
+            height: rec_h,
             fps: inst.fps_cap.clamp(15, 60),
             output_dir,
             app_name,
@@ -1261,7 +1963,23 @@ impl AppStateInner {
             audio_source: None,
         };
 
-        let mut recorder = match ScreenRecorder::start(cfg) {
+        let rec_res: Result<ScreenRecorder, Box<qp_guest::GuestError>> = match thread::Builder::new()
+            .name(format!("qp-rec-start-{id}"))
+            .spawn(move || {
+                qp_qemu::reset_host_thread_affinity();
+                ScreenRecorder::start(cfg).map_err(Box::new)
+            }) {
+            Ok(h) => match h.join() {
+                Ok(res) => res,
+                Err(_) => Err(Box::new(qp_guest::GuestError::RecorderFailed {
+                    detail: "recording thread panicked".to_string(),
+                })),
+            },
+            Err(err) => Err(Box::new(qp_guest::GuestError::RecorderFailed {
+                detail: err.to_string(),
+            })),
+        };
+        let mut recorder = match rec_res {
             Ok(rec) => rec,
             Err(err) => {
                 warn!(?err, "failed to start screen recording");
@@ -1271,16 +1989,23 @@ impl AppStateInner {
         };
 
         let output_path = recorder.output_path().to_path_buf();
-        let (frame_tx, frame_rx) = unbounded::<(u32, u32, Vec<u8>)>();
+        let (frame_tx, frame_rx) = bounded::<(u32, u32, Vec<u8>)>(RECORDING_CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
+        let id_rec = id.clone();
+        let path_rec = output_path.clone();
 
         let thread = thread::Builder::new()
             .name(format!("qp-rec-{id}"))
             .spawn(move || {
+                qp_qemu::reset_host_thread_affinity();
                 while !stop_worker.load(Ordering::Relaxed) {
                     match frame_rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok((_w, _h, rgba)) => {
+                        Ok((w, h, rgba)) => {
+                            if w != rec_w || h != rec_h {
+                                debug!(w, h, rec_w, rec_h, "skipping mismatched recording frame");
+                                continue;
+                            }
                             if let Err(err) = recorder.push_frame_rgba(&rgba) {
                                 warn!(?err, "recording frame push failed");
                                 let _ = ui_tx.send(UiEvent::Toast {
@@ -1309,6 +2034,11 @@ impl AppStateInner {
                         });
                     }
                 }
+                let _ = ui_tx.send(UiEvent::RecordingChanged {
+                    id: id_rec,
+                    active: false,
+                    path: Some(path_rec),
+                });
             })
             .ok();
 
@@ -1327,8 +2057,51 @@ impl AppStateInner {
         });
     }
 
+    pub fn apply_audio_profile(
+        &self,
+        id: &InstanceId,
+        profile: qp_core::models::AudioProfile,
+    ) {
+        let path = self.paths.audio_profile_file(id);
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            warn!(?err, path = %parent.display(), "failed to create audio profile dir");
+            return;
+        }
+        let tmp = parent.join("audio_profile.tmp");
+        let payload = format!("{}\n", profile.as_str());
+        if let Err(err) = std::fs::write(&tmp, payload.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp, &path))
+        {
+            warn!(?err, path = %path.display(), "failed to update live audio profile");
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
     pub fn apply_volume(&mut self, vol: u8, muted: bool, mute_all: bool) {
+        self.apply_volume_inner(vol, muted, mute_all, true);
+        if self.dirty_instance_persist || self.dirty_global_persist {
+            self.flush_deferred_persist();
+        }
+    }
+
+    pub fn apply_volume_live(&mut self, vol: u8, muted: bool, mute_all: bool) -> bool {
+        self.apply_volume_inner(vol, muted, mute_all, false)
+    }
+
+    fn apply_volume_inner(
+        &mut self,
+        vol: u8,
+        muted: bool,
+        mute_all: bool,
+        persist_now: bool,
+    ) -> bool {
         let clamped = vol.min(100);
+        if self.volume == clamped && self.muted == muted && self.mute_all == mute_all {
+            return false;
+        }
         self.volume = clamped;
         self.muted = muted;
         self.mute_all = mute_all;
@@ -1337,32 +2110,49 @@ impl AppStateInner {
         let qemu_pid = self.running.get(&id).map(|r| r.runner.pid());
         let hint = format!("QemuPlay-{id}");
 
-        if let Some(inst) = self.instances.get_mut(&id) {
+        let inst_clone = if let Some(inst) = self.instances.get_mut(&id) {
             inst.audio.volume = clamped;
             inst.audio.muted = muted;
-            let inst_clone = inst.clone();
-            self.persist_instance(&inst_clone);
-        }
+            Some(inst.clone())
+        } else {
+            None
+        };
         self.global.manager.mute_all = mute_all;
-        self.persist_global();
+
+        if persist_now {
+            if let Some(inst_clone) = inst_clone {
+                self.dirty_instance_persist = false;
+                self.persist_instance(&inst_clone);
+            }
+            self.dirty_global_persist = false;
+            self.persist_global();
+        } else {
+            self.dirty_instance_persist = true;
+            self.dirty_global_persist = true;
+        }
 
         self.eco_controller.set_explicit_mute(&id, muted);
+        let effective_muted = self
+            .eco_controller
+            .effective_caps(&id)
+            .map(|c| c.muted)
+            .unwrap_or(muted);
 
-        if let Some(ref mut audio) = self.audio {
-            if let Err(err) = audio.set_volume(&id, clamped, qemu_pid, Some(&hint)) {
-                debug!(?err, "failed to apply stream volume");
-            }
-            if let Err(err) = audio.set_instance_muted(&id, muted, qemu_pid, Some(&hint)) {
-                debug!(?err, "failed to apply stream mute");
-            }
-            let all_insts: Vec<(InstanceId, Option<u32>, Option<&str>)> = self
+        if let Some(ref worker) = self.audio_worker {
+            let all_instances: Vec<(InstanceId, Option<u32>)> = self
                 .running
                 .iter()
-                .map(|(rid, r)| (rid.clone(), Some(r.runner.pid()), None))
+                .map(|(rid, r)| (rid.clone(), Some(r.runner.pid())))
                 .collect();
-            if let Err(err) = audio.set_mute_all(mute_all, &all_insts) {
-                debug!(?err, "failed to apply mute_all");
-            }
+            worker.enqueue(AudioCommand {
+                instance_id: id,
+                volume: clamped,
+                muted: effective_muted,
+                mute_all,
+                qemu_pid,
+                hint,
+                all_instances,
+            });
         }
 
         self.emit(UiEvent::VolumeChanged {
@@ -1370,6 +2160,7 @@ impl AppStateInner {
             muted,
             mute_all,
         });
+        true
     }
 
     pub fn rotate_active(&mut self) {
@@ -1562,39 +2353,85 @@ impl AppStateInner {
     }
 
     pub fn send_unicode_text_async(&self, text: String) {
-        if let Some(handle) = self.active_input_handle() {
-            if handle.send(HostInputEvent::Text(text.clone())).is_ok() {
-                return;
-            }
-        }
-        if let Some(adb) = self.active_adb() {
-            thread::spawn(move || {
-                if let Err(err) = type_unicode_text(&adb, &text) {
-                    warn!(?err, "unicode text send failed");
-                }
-            });
-        }
-    }
-
-    pub fn launch_app_async(&mut self, package_id: String, activity: Option<String>) {
-        if self
-            .recently_closed_pkg
-            .as_ref()
-            .is_some_and(|(pkg, _)| pkg == &package_id)
-        {
-            self.recently_closed_pkg = None;
-        }
-        let id = self.active_instance_id.clone();
-        if !self.running.contains_key(&id) {
-            self.pending_launch_pkg = Some(package_id);
-            if let Err(err) = self.start_instance(&id) {
-                self.toast(err, true);
-            }
-            return;
-        }
+        // The native Display1 keyboard transport has no text events.
         if let Some(adb) = self.active_adb() {
             let ui_tx = self.ui_tx.clone();
             let locale = self.locale();
+            thread::spawn(move || {
+                if let Err(err) = type_unicode_text(&adb, &text) {
+                    warn!(?err, "unicode text send failed");
+                    let _ = ui_tx.send(UiEvent::Toast {
+                        message: tr(locale, err.i18n_key()).to_string(),
+                        is_error: true,
+                    });
+                }
+            });
+        } else if let Some(run) = self
+            .running
+            .get(&self.active_instance_id)
+            .filter(|_| self.active_instance().android_api_level == 37)
+        {
+            let tx = run.runner.guest_cmd_sender();
+            let commands = match qp_guest::clipboard::encode_input_text_commands(&text) {
+                Ok(commands) => commands,
+                Err(err) => return self.toast(self.tr(err.i18n_key()), true),
+            };
+            let ui = self.ui_tx.clone();
+            thread::spawn(move || {
+                for cmd in commands {
+                    let mut rest = cmd[2].as_str();
+                    while !rest.is_empty() {
+                        // Each encoded line must fit qp_apk_label's 512 byte buffer.
+                        let mut end = rest.floor_char_boundary(360);
+                        if rest[..end].ends_with('%') && rest[end..].starts_with('s') {
+                            end -= 1;
+                        }
+                        let payload = if cmd[1] == "keyevent" {
+                            format!("key:{rest}")
+                        } else {
+                            format!("text:{}", glib::base64_encode(&rest.as_bytes()[..end]))
+                        };
+                        if let Err(e) = tx.send_command(&format!("QP_CMD:CLIP:{payload}")) {
+                            let _ = ui.send(UiEvent::Toast {
+                                message: e.to_string(),
+                                is_error: true,
+                            });
+                            return;
+                        }
+                        rest = &rest[end..];
+                    }
+                }
+            });
+        } else {
+            self.toast(self.tr("install.err_runtime_unreachable"), true);
+        }
+    }
+
+    pub fn launch_app_async(state: AppState, package_id: String, activity: Option<String>) {
+        let (id, already_running, adb, cmd_tx, ui_tx, locale) = {
+            let mut st = state.lock();
+            if st
+                .recently_closed_pkg
+                .as_ref()
+                .is_some_and(|(pkg, _)| pkg == &package_id)
+            {
+                st.recently_closed_pkg = None;
+            }
+            let id = st.active_instance_id.clone();
+            let running = st.running.contains_key(&id);
+            if !running {
+                st.pending_launch_pkg = Some(package_id);
+                drop(st);
+                Self::start_instance_async(state, id);
+                return;
+            }
+            let adb = st.active_adb();
+            let cmd_tx = st.running.get(&id).map(|r| r.runner.guest_cmd_sender());
+            st.load_scheme_for_package(&package_id);
+            (id, running, adb, cmd_tx, st.ui_tx.clone(), st.locale())
+        };
+        let _ = (id, already_running);
+        if let Some(adb) = adb {
             let pkg = package_id.clone();
             thread::spawn(move || {
                 if let Err(err) = launch_app(&adb, &pkg, activity.as_deref()) {
@@ -1605,19 +2442,14 @@ impl AppStateInner {
                     });
                 }
             });
-        } else if let Some(cmd_tx) = self
-            .running
-            .get(&id)
-            .map(|r| r.runner.guest_cmd_sender())
-        {
-            let pkg = package_id.clone();
+        } else if let Some(cmd_tx) = cmd_tx {
+            let pkg = package_id;
             thread::spawn(move || {
                 if let Err(err) = cmd_tx.send_command(&format!("QP_CMD:LAUNCH:{pkg}")) {
-                    warn!(?err, package_id = %pkg, "failed to launch guest app over serial");
+                    warn!(?err, package_id = %pkg, "failed to launch guest app over ctrl");
                 }
             });
         }
-        self.load_scheme_for_package(&package_id);
     }
 
     pub fn stop_app_async(&self, package_id: String) {
@@ -1746,17 +2578,21 @@ impl AppStateInner {
         self.emit(UiEvent::OverlayVisibilityChanged(visible));
     }
 
-    pub fn set_overlay_opacity(&mut self, opacity: f32) {
-        let clamped = opacity.clamp(0.0, 1.0);
+    pub fn set_overlay_opacity_live(&mut self, opacity: f32) -> bool {
+        let clamped = quantize_opacity(opacity);
+        if (self.overlay_opacity - clamped).abs() < 1e-4
+            && (self.active_instance().overlay_opacity - clamped).abs() < 1e-4
+        {
+            return false;
+        }
         self.overlay_opacity = clamped;
-        let inst = self.active_instance_mut();
-        inst.overlay_opacity = clamped;
-        let clone = inst.clone();
-        self.persist_instance(&clone);
+        self.active_instance_mut().overlay_opacity = clamped;
+        self.dirty_instance_persist = true;
         if let Some(handle) = self.active_input_handle() {
             let _ = handle.set_overlay_opacity(clamped);
         }
         self.emit(UiEvent::OverlayOpacityChanged(clamped));
+        true
     }
 
     pub fn set_controls_enabled(&mut self, enabled: bool) {
@@ -1827,6 +2663,9 @@ impl AppStateInner {
 
     #[allow(dead_code)]
     pub fn remove_instance_from_map(&mut self, id: &InstanceId) {
+        if self.instance_states.get(id) != Some(&InstanceState::Stopped) {
+            return;
+        }
         self.stop_instance(id);
         self.instances.remove(id);
         self.instance_states.remove(id);
@@ -1846,7 +2685,7 @@ impl AppStateInner {
         }
         if self.active_instance_id == *id {
             if let Some(first) = self.instances.keys().next().cloned() {
-                self.active_instance_id = first;
+                self.activate_instance(&first);
             }
         }
         self.emit(UiEvent::RefreshInstances);
@@ -1863,20 +2702,28 @@ impl AppStateInner {
     }
 }
 
-fn finish_recording_handle(mut rec: RecordingHandle, id: InstanceId, ui_tx: Sender<UiEvent>) {
+pub fn quantize_opacity(opacity: f32) -> f32 {
+    if !opacity.is_finite() {
+        return 0.0;
+    }
+    (opacity.clamp(0.0, 1.0) * 100.0).round() / 100.0
+}
+
+fn finish_recording_handle(
+    mut rec: RecordingHandle,
+    id: InstanceId,
+    ui_tx: Sender<UiEvent>,
+) -> Option<JoinHandle<()>> {
     rec.stop_flag.store(true, Ordering::SeqCst);
     let path = rec.output_path.clone();
     drop(rec.frame_tx);
-    if let Some(h) = rec.thread.take() {
-        thread::spawn(move || {
-            let _ = h.join();
-        });
-    }
+    let handle = rec.thread.take();
     let _ = ui_tx.send(UiEvent::RecordingChanged {
         id,
         active: false,
         path: Some(path),
     });
+    handle
 }
 
 fn load_optional_scheme_file(store: &SchemeStore, package_id: &str) -> ControlSchemeFile {
@@ -1960,7 +2807,7 @@ fn spawn_post_boot_worker(args: PostBootWorkerArgs) -> std::io::Result<JoinHandl
                     break;
                 }
                 if Instant::now() >= next_poll_at {
-                    if let Ok(current) = adb.foreground_package() {
+                    if let Ok(current) = adb.foreground_package_cancellable(&poll_stop) {
                         if current != last_pkg {
                             let preloaded = current
                                 .as_deref()
@@ -1982,4 +2829,253 @@ fn spawn_post_boot_worker(args: PostBootWorkerArgs) -> std::io::Result<JoinHandl
                 thread::sleep(sleep_step);
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_state(base: &std::path::Path) -> AppStateInner {
+        let paths = AppPaths {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
+            runtime_dir: base.join("runtime"),
+            documents_dir: base.join("documents"),
+            pictures_dir: base.join("pictures"),
+        };
+        let id = InstanceId::default_instance();
+        paths.ensure_dirs().expect("ensure dirs");
+        paths.ensure_instance_dirs(&id).expect("ensure inst dirs");
+        let mut inst = InstanceSettings {
+            instance_id: id.clone(),
+            overlay_opacity: 0.65,
+            ..Default::default()
+        };
+        inst.audio.volume = 80;
+        inst.audio.muted = false;
+        let mut instances = BTreeMap::new();
+        instances.insert(id.clone(), inst);
+        let (ui_tx, ui_rx) = unbounded();
+        let scheme_store = SchemeStore::from_paths(&paths);
+        let macro_library = MacroLibrary::from_paths(&paths);
+        AppStateInner {
+            paths,
+            global: GlobalSettings::default(),
+            shortcuts: ShortcutConfig::default(),
+            instances,
+            instance_states: HashMap::new(),
+            provisioning: HashMap::new(),
+            player_states: HashMap::new(),
+            apps_by_instance: HashMap::new(),
+            notifications: Vec::new(),
+            notification_mute: NotificationMute::NotMuted,
+            notification_snoozed_until: None,
+            active_instance_id: id,
+            host_caps: HostCapabilities {
+                kvm_accessible: false,
+                cpu_virtualization: false,
+                qemu_version: None,
+                gpus: Vec::new(),
+            },
+            host_refresh_hz: None,
+            selected_gpu: None,
+            ports: PortAllocator::new(),
+            installer: Arc::new(PackageInstaller::new()),
+            scheme_store,
+            macro_library,
+            sync_registry: SyncRegistry::new(),
+            eco_controller: EcoController::new(15),
+            location_store: LocationStore::default(),
+            audio_worker: None,
+            clipboard_guard: ClipboardSyncGuard::new(CLIPBOARD_DEDUP_WINDOW),
+            running: HashMap::new(),
+            starting: HashSet::new(),
+            stopping: HashSet::new(),
+            pending_recording_joins: Vec::new(),
+            active_scheme_file: empty_passthrough_scheme_file("default"),
+            fallback_scheme: empty_passthrough_scheme_file("default")
+                .active_scheme()
+                .cloned()
+                .expect("fallback scheme"),
+            has_active_app_profile: false,
+            active_app_tabs: Vec::new(),
+            active_tab_pkg: None,
+            install_progress: None,
+            controls_enabled: true,
+            overlay_visible: true,
+            overlay_opacity: 0.65,
+            volume: 80,
+            muted: false,
+            mute_all: false,
+            always_on_top: false,
+            sidebar_expanded: true,
+            pointer_locked: false,
+            boot_dismissed: false,
+            uninstall_mode: false,
+            controls_editor_open: false,
+            guide_drawer_open: false,
+            screen_locked: false,
+            fullscreen: false,
+            force_setup: false,
+            start_manager: false,
+            pending_launch_pkg: None,
+            recently_closed_pkg: None,
+            latest_screenshot_path: None,
+            ui_tx,
+            ui_rx,
+            dirty_instance_persist: false,
+            dirty_global_persist: false,
+            locale_listeners: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn switching_profiles_flushes_the_old_settings_and_restores_the_new_ones() {
+        let dir = std::env::temp_dir().join(format!("qp-switch-test-{}", uuid::Uuid::new_v4()));
+        let mut st = make_test_state(&dir);
+        let first = st.active_instance_id.clone();
+        let second = InstanceId::new("inst-2").unwrap();
+        let mut next = InstanceSettings {
+            instance_id: second.clone(),
+            is_default: false,
+            overlay_opacity: 0.25,
+            overlay_visible: false,
+            game_controls_enabled: false,
+            ..Default::default()
+        };
+        next.audio.volume = 17;
+        next.audio.muted = true;
+        st.add_instance_to_map(next);
+        st.apply_volume_live(55, false, false);
+        st.set_overlay_opacity_live(0.42);
+        st.pointer_locked = true;
+        st.active_tab_pkg = Some("com.example.test".to_string());
+
+        st.activate_instance(&second);
+        assert_eq!(st.active_instance_id, second);
+        assert!(st.starting.is_empty() && st.running.is_empty());
+        assert!(!st.dirty_instance_persist);
+        assert_eq!(load_instance_settings(&st.paths, &first).unwrap().audio.volume, 55);
+        assert_eq!(st.volume, 17);
+        assert!(st.muted && !st.overlay_visible && !st.controls_enabled);
+        assert_eq!(st.overlay_opacity, 0.25);
+        assert!(st.active_tab_pkg.is_none() && !st.pointer_locked);
+        assert!(st.ui_rx.try_iter().any(|e| matches!(e, UiEvent::ActiveInstanceChanged)));
+
+        st.activate_instance(&second);
+        assert!(st.ui_rx.try_iter().all(|e| !matches!(e, UiEvent::ActiveInstanceChanged)));
+        st.activate_instance(&InstanceId::new("unknown").unwrap());
+        assert_eq!(st.active_instance_id, second);
+        st.remove_instance_from_map(&second);
+        assert_eq!(st.active_instance_id, first);
+        assert_eq!(st.volume, 55);
+        assert!((st.overlay_opacity - 0.42).abs() < 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn versioned_launch_paths_do_not_mix_runtime_images() {
+        let dir = std::env::temp_dir().join(format!("qp-launch-test-{}", uuid::Uuid::new_v4()));
+        let st = make_test_state(&dir);
+        let paths = &st.paths;
+        let runtime = paths.runtime_cache_dir();
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(paths.kernels_dir()).unwrap();
+        let a13 = st.active_instance().clone();
+        let a17 = a13
+            .clone()
+            .for_android_version(qp_core::models::AndroidVersion::Android17, true);
+        let kernel = resolve_kernel_bzimage(paths);
+        for image in [
+            runtime.join("system.efs"),
+            runtime.join("initrd-gki61.img"),
+            runtime.join(TETO_OVERLAY_FILENAME),
+            kernel.clone(),
+            paths.a17_system(),
+            paths.a17_kernel(),
+            paths.a17_initrd(),
+            paths.a17_bridge(),
+            paths.a17_gapps(),
+        ] {
+            std::fs::write(image, b"test").unwrap();
+        }
+        let legacy = st.build_launch_spec(&a13, None);
+        assert!(st.is_provisioned_for(33));
+        assert_eq!(legacy.kernel_path, Some(kernel));
+        assert_eq!(legacy.system_efs, Some(runtime.join("system.efs")));
+        assert_eq!(legacy.initrd_path, Some(runtime.join("initrd-gki61.img")));
+        assert_eq!(
+            legacy.teto_overlay,
+            Some(runtime.join(TETO_OVERLAY_FILENAME))
+        );
+        assert!(legacy.gapps_image.is_none());
+        let next = st.build_launch_spec(&a17, None);
+        assert!(!st.is_provisioned_for(37), "unstamped images are not ready");
+        assert_eq!(next.kernel_path, Some(paths.a17_kernel()));
+        assert_eq!(next.system_efs, Some(paths.a17_system()));
+        assert_eq!(next.initrd_path, Some(paths.a17_initrd()));
+        assert_eq!(next.teto_overlay, Some(paths.a17_bridge()));
+        assert_eq!(next.gapps_image, Some(paths.a17_gapps()));
+        assert!(next.iso_fallback.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quantize_opacity_snaps_to_percent_and_clamps() {
+        assert!((quantize_opacity(0.903_225_8) - 0.90).abs() < 1e-6);
+        assert!((quantize_opacity(0.446) - 0.45).abs() < 1e-6);
+        assert_eq!(quantize_opacity(-0.5), 0.0);
+        assert_eq!(quantize_opacity(1.5), 1.0);
+        assert_eq!(quantize_opacity(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn live_opacity_and_volume_deduplicate_and_defer_persistence() {
+        let dir = std::env::temp_dir().join(format!("qp-state-test-{}", uuid::Uuid::new_v4()));
+        let mut st = make_test_state(&dir);
+        let inst_file = st.paths.instance_config_file(&st.active_instance_id);
+        let global_file = st.paths.settings_file();
+
+        assert!(st.set_overlay_opacity_live(0.444));
+        assert!(st.dirty_instance_persist);
+        assert!(!inst_file.exists(), "live opacity must not write disk synchronously");
+        assert!((st.overlay_opacity - 0.44).abs() < 1e-6);
+        assert!(matches!(
+            st.ui_rx.try_recv(),
+            Ok(UiEvent::OverlayOpacityChanged(v)) if (v - 0.44).abs() < 1e-6
+        ));
+
+        // Same quantized value must not re-emit or flag dirty again.
+        assert!(!st.set_overlay_opacity_live(0.442));
+        assert!(st.ui_rx.try_recv().is_err());
+
+        assert!(st.apply_volume_live(55, false, true));
+        assert!(st.dirty_global_persist);
+        assert!(!global_file.exists(), "live volume must not write disk synchronously");
+        assert!(matches!(
+            st.ui_rx.try_recv(),
+            Ok(UiEvent::VolumeChanged {
+                volume: 55,
+                muted: false,
+                mute_all: true
+            })
+        ));
+        assert!(!st.apply_volume_live(55, false, true));
+        assert!(st.ui_rx.try_recv().is_err());
+
+        st.flush_deferred_persist();
+        assert!(!st.dirty_instance_persist);
+        assert!(!st.dirty_global_persist);
+        assert!(inst_file.is_file());
+        assert!(global_file.is_file());
+
+        let saved_inst = load_instance_settings(&st.paths, &st.active_instance_id).expect("load inst");
+        assert!((saved_inst.overlay_opacity - 0.44).abs() < 1e-6);
+        assert_eq!(saved_inst.audio.volume, 55);
+        let saved_global = load_global_settings(&st.paths).expect("load global");
+        assert!(saved_global.manager.mute_all);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

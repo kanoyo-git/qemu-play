@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ use crate::adb::AdbClient;
 use crate::{GuestError, GuestResult};
 
 const HW_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const AUDIO_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_AUDIO_CMD_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_RECENT_LOCATIONS: usize = 10;
 const MAX_LOG_BYTES_PER_FILE: u64 = 2 * 1024 * 1024;
 /// Standard volume adjustment step matching `05-host-guest-and-runtime.md` §6.5.
@@ -576,10 +579,7 @@ impl AudioController {
     ) -> GuestResult<Option<String>> {
         match self.backend {
             AudioBackend::Wpctl => {
-                let out = Command::new(&self.binary)
-                    .arg("status")
-                    .output()
-                    .map_err(|source| GuestError::io_path(&self.binary, source))?;
+                let out = run_cmd_with_timeout(&self.binary, &["status"], AUDIO_CMD_TIMEOUT)?;
                 if !out.status.success() {
                     return Err(GuestError::AudioControlFailed {
                         detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -589,10 +589,11 @@ impl AudioController {
                 Ok(parse_wpctl_stream_id(&text, qemu_pid, app_name_hint))
             }
             AudioBackend::Pactl => {
-                let out = Command::new(&self.binary)
-                    .args(["list", "sink-inputs"])
-                    .output()
-                    .map_err(|source| GuestError::io_path(&self.binary, source))?;
+                let out = run_cmd_with_timeout(
+                    &self.binary,
+                    &["list", "sink-inputs"],
+                    AUDIO_CMD_TIMEOUT,
+                )?;
                 if !out.status.success() {
                     return Err(GuestError::AudioControlFailed {
                         detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -608,18 +609,21 @@ impl AudioController {
         let output = match self.backend {
             AudioBackend::Wpctl => {
                 let scalar = format!("{:.2}", volume as f32 / 100.0);
-                Command::new(&self.binary)
-                    .args(["set-volume", sink_id, &scalar])
-                    .output()
+                run_cmd_with_timeout(
+                    &self.binary,
+                    &["set-volume", sink_id, &scalar],
+                    AUDIO_CMD_TIMEOUT,
+                )?
             }
             AudioBackend::Pactl => {
                 let pct = format!("{volume}%");
-                Command::new(&self.binary)
-                    .args(["set-sink-input-volume", sink_id, &pct])
-                    .output()
+                run_cmd_with_timeout(
+                    &self.binary,
+                    &["set-sink-input-volume", sink_id, &pct],
+                    AUDIO_CMD_TIMEOUT,
+                )?
             }
-        }
-        .map_err(|source| GuestError::io_path(&self.binary, source))?;
+        };
         if !output.status.success() {
             return Err(GuestError::AudioControlFailed {
                 detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -631,14 +635,17 @@ impl AudioController {
     fn apply_mute(&self, sink_id: &str, muted: bool) -> GuestResult<()> {
         let flag = if muted { "1" } else { "0" };
         let output = match self.backend {
-            AudioBackend::Wpctl => Command::new(&self.binary)
-                .args(["set-mute", sink_id, flag])
-                .output(),
-            AudioBackend::Pactl => Command::new(&self.binary)
-                .args(["set-sink-input-mute", sink_id, flag])
-                .output(),
-        }
-        .map_err(|source| GuestError::io_path(&self.binary, source))?;
+            AudioBackend::Wpctl => run_cmd_with_timeout(
+                &self.binary,
+                &["set-mute", sink_id, flag],
+                AUDIO_CMD_TIMEOUT,
+            )?,
+            AudioBackend::Pactl => run_cmd_with_timeout(
+                &self.binary,
+                &["set-sink-input-mute", sink_id, flag],
+                AUDIO_CMD_TIMEOUT,
+            )?,
+        };
         if !output.status.success() {
             return Err(GuestError::AudioControlFailed {
                 detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -646,6 +653,122 @@ impl AudioController {
         }
         Ok(())
     }
+}
+
+fn run_cmd_with_timeout(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> GuestResult<std::process::Output> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| GuestError::io_path(binary, source))?;
+
+    let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        GuestError::AudioControlFailed {
+            detail: "failed to capture audio command stdout".to_string(),
+        }
+    })?;
+    let mut stderr_pipe = child.stderr.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        GuestError::AudioControlFailed {
+            detail: "failed to capture audio command stderr".to_string(),
+        }
+    })?;
+
+    for fd in [stdout_pipe.as_raw_fd(), stderr_pipe.as_raw_fd()] {
+        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFL, flags | nix::libc::O_NONBLOCK) };
+        }
+    }
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out_open = true;
+    let mut err_open = true;
+    let mut buf = [0u8; 4096];
+    let deadline = std::time::Instant::now() + timeout;
+
+    let status = loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GuestError::AudioControlFailed {
+                detail: format!(
+                    "{} timed out after {} ms",
+                    binary.display(),
+                    timeout.as_millis()
+                ),
+            });
+        }
+        let mut fds = [
+            nix::libc::pollfd {
+                fd: if out_open { stdout_pipe.as_raw_fd() } else { -1 },
+                events: nix::libc::POLLIN,
+                revents: 0,
+            },
+            nix::libc::pollfd {
+                fd: if err_open { stderr_pipe.as_raw_fd() } else { -1 },
+                events: nix::libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if out_open || err_open {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis().min(50) as i32;
+            let _ = unsafe { nix::libc::poll(fds.as_mut_ptr(), 2, rem_ms) };
+        }
+        for (idx, (pipe, dest, open)) in [
+            (&mut stdout_pipe as &mut dyn Read, &mut stdout, &mut out_open),
+            (&mut stderr_pipe as &mut dyn Read, &mut stderr, &mut err_open),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if *open && (fds[idx].revents & (nix::libc::POLLIN | nix::libc::POLLHUP | nix::libc::POLLERR)) != 0 {
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => {
+                            *open = false;
+                            break;
+                        }
+                        Ok(n) => {
+                            let avail = MAX_AUDIO_CMD_OUTPUT.saturating_sub(dest.len());
+                            if avail > 0 {
+                                dest.extend_from_slice(&buf[..n.min(avail)]);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            *open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break status;
+        }
+        if !out_open && !err_open {
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 pub fn parse_wpctl_stream_id(

@@ -157,8 +157,14 @@ mod imp {
                 }
             }
 
-            let gw = self.guest_width.get().max(tex.width().max(1) as u32);
-            let gh = self.guest_height.get().max(tex.height().max(1) as u32);
+            let tex_w = tex.width().max(1) as u32;
+            let tex_h = tex.height().max(1) as u32;
+            let need_rotate_90 = self.orientation.get().is_quarter_turn() && tex_w > tex_h;
+            let (gw, gh) = if need_rotate_90 {
+                (tex_h, tex_w)
+            } else {
+                (tex_w, tex_h)
+            };
             let vp = ViewportGeometry {
                 guest_width: gw,
                 guest_height: gh,
@@ -166,7 +172,7 @@ mod imp {
                 surface_y: self.shake_offset_y.get(),
                 surface_width: sw,
                 surface_height: sh,
-                orientation: self.orientation.get(),
+                orientation: GuestOrientation::Deg0,
                 stretch_to_fill: self.stretch_to_fill.get(),
                 ..ViewportGeometry::default()
             };
@@ -197,7 +203,20 @@ mod imp {
             // Use Linear instead of default Trilinear: GskGLRenderer generates a static
             // mipmapped copy on downscaled Trilinear nodes, freezing cached DMA-BUF textures
             // across live guest updates.
-            if self.y0_top.get() {
+            if need_rotate_90 {
+                snapshot.save();
+                snapshot.translate(&Point::new(rx + rw * 0.5, ry + rh * 0.5));
+                snapshot.rotate(90.0);
+                if self.y0_top.get() {
+                    snapshot.scale(1.0, -1.0);
+                }
+                snapshot.append_scaled_texture(
+                    &tex,
+                    ScalingFilter::Linear,
+                    &Rect::new(-rh * 0.5, -rw * 0.5, rh, rw),
+                );
+                snapshot.restore();
+            } else if self.y0_top.get() {
                 snapshot.save();
                 snapshot.translate(&Point::new(rx, ry + rh));
                 snapshot.scale(1.0, -1.0);
@@ -386,6 +405,7 @@ mod hud_imp {
         pub cached_key: Cell<(i32, i32, i32, u32, u32, u8, bool)>,
         pub cached_scale: Cell<f64>,
         pub dirty: Cell<bool>,
+        pub surface_scale_signal: RefCell<Option<(gdk4::Surface, glib::SignalHandlerId)>>,
     }
 
     #[glib::object_subclass]
@@ -398,6 +418,28 @@ mod hud_imp {
     impl ObjectImpl for HudOverlay {}
 
     impl WidgetImpl for HudOverlay {
+        fn realize(&self) {
+            self.parent_realize();
+            let widget = self.obj();
+            if let Some(gdk_surf) = widget.native().and_then(|n| n.surface()) {
+                let weak = widget.downgrade();
+                let sig = gdk_surf.connect_scale_notify(move |_| {
+                    if let Some(w) = weak.upgrade() {
+                        w.imp().cached_scale.set(0.0);
+                        w.mark_dirty();
+                    }
+                });
+                self.surface_scale_signal.replace(Some((gdk_surf, sig)));
+            }
+        }
+
+        fn unrealize(&self) {
+            if let Some((gdk_surf, sig)) = self.surface_scale_signal.borrow_mut().take() {
+                gdk_surf.disconnect(sig);
+            }
+            self.parent_unrealize();
+        }
+
         fn snapshot(&self, snapshot: &Snapshot) {
             let widget = self.obj();
             let w = widget.width();
@@ -527,7 +569,7 @@ impl HudOverlay {
     }
 }
 
-const DMABUF_CACHE_CAPACITY: usize = 16;
+const DMABUF_CACHE_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct DmabufFormatKey {
@@ -561,6 +603,7 @@ struct DmabufCacheEntry {
     /// `tex_b` is built lazily on the second import to avoid doubling EGLImage creation on misses.
     tex_a: Texture,
     tex_b: Option<Texture>,
+    tex_b_failed: bool,
     next_idx: u8,
     last_used: u64,
 }
@@ -732,7 +775,7 @@ impl DmabufImporter {
         if let Some(key) = cache_key {
             if let Some(pos) = self.cache.iter().position(|e| e.key == key) {
                 let seq = self.next_use_seq();
-                if self.cache[pos].tex_b.is_none() {
+                if self.cache[pos].tex_b.is_none() && !self.cache[pos].tex_b_failed {
                     let built_b = self.build_texture(
                         display,
                         &fmt,
@@ -749,6 +792,7 @@ impl DmabufImporter {
                         entry.next_idx = 0;
                         return Some((tex_b, y0_top));
                     }
+                    entry.tex_b_failed = true;
                     return Some((entry.tex_a.clone(), y0_top));
                 }
                 let entry = &mut self.cache[pos];
@@ -793,6 +837,7 @@ impl DmabufImporter {
                         key,
                         tex_a: tex_a.clone(),
                         tex_b: None,
+                        tex_b_failed: false,
                         next_idx: 0,
                         last_used: seq,
                     });
@@ -857,6 +902,8 @@ pub struct GuestViewport {
     cached_editor_open: Rc<Cell<bool>>,
     cached_pointer_locked: Rc<Cell<bool>>,
     cached_rec_fps: Rc<Cell<u32>>,
+    eco_frame_interval: Rc<Cell<Option<Duration>>>,
+    eco_timer_armed: Rc<Cell<bool>>,
     pump_state: Rc<RefCell<Option<AppState>>>,
     last_presented_at: Rc<Cell<Option<Instant>>>,
     dmabuf_importer: Rc<RefCell<DmabufImporter>>,
@@ -875,7 +922,6 @@ pub struct GuestViewport {
     fps_window_start: Rc<Cell<Instant>>,
     current_fps: Rc<Cell<f64>>,
     last_fps_label_at: Rc<Cell<Instant>>,
-    last_dbus_fps: Rc<Cell<f64>>,
     has_received_frame: Rc<Cell<bool>>,
     last_rec_push: Rc<Cell<Instant>>,
     diag_last_log: Rc<Cell<Instant>>,
@@ -887,7 +933,6 @@ pub struct GuestViewport {
     diag_prev_dropped: Rc<Cell<u64>>,
     pointer_lock: WaylandPointerLock,
     effective_aim_lock: Rc<Cell<bool>>,
-    is_wayland: bool,
 }
 
 impl GuestViewport {
@@ -941,12 +986,18 @@ impl GuestViewport {
             });
         }
         root.add_overlay(&hud_overlay);
+        hud_overlay.set_visible(
+            ov_vis
+                && has_prof
+                && ov_op > 0.01
+                && !overlay_state.borrow().scheme.controls.is_empty(),
+        );
 
         // Bottom-left click-through FPS readout flush against the viewport edge.
         let fps_label = Label::new(Some("0 FPS"));
         fps_label.add_css_class("qp-fps-overlay");
         fps_label.add_css_class("qp-tabular");
-        fps_label.set_width_chars(7);
+        fps_label.set_width_chars(8);
         fps_label.set_xalign(0.0);
         fps_label.set_halign(Align::Start);
         fps_label.set_valign(Align::End);
@@ -1049,7 +1100,6 @@ impl GuestViewport {
         let last_sent_vp = Rc::new(Cell::new(None));
         let pointer_lock = WaylandPointerLock::new();
         let effective_aim_lock = Rc::new(Cell::new(false));
-        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
 
         wire_input_controllers(
             &surface,
@@ -1093,6 +1143,8 @@ impl GuestViewport {
             cached_editor_open,
             cached_pointer_locked,
             cached_rec_fps,
+            eco_frame_interval: Rc::new(Cell::new(None)),
+            eco_timer_armed: Rc::new(Cell::new(false)),
             pump_state: Rc::new(RefCell::new(None)),
             last_presented_at: Rc::new(Cell::new(None)),
             dmabuf_importer: Rc::new(RefCell::new(DmabufImporter::default())),
@@ -1110,7 +1162,6 @@ impl GuestViewport {
             fps_window_start: Rc::new(Cell::new(Instant::now())),
             current_fps: Rc::new(Cell::new(0.0)),
             last_fps_label_at: Rc::new(Cell::new(Instant::now())),
-            last_dbus_fps: Rc::new(Cell::new(0.0)),
             has_received_frame: Rc::new(Cell::new(false)),
             last_rec_push: Rc::new(Cell::new(Instant::now())),
             diag_last_log: Rc::new(Cell::new(Instant::now())),
@@ -1122,7 +1173,6 @@ impl GuestViewport {
             diag_prev_dropped: Rc::new(Cell::new(0)),
             pointer_lock,
             effective_aim_lock,
-            is_wayland,
         }
     }
 
@@ -1142,6 +1192,24 @@ impl GuestViewport {
         let Some(mb) = self.cached_mailbox.borrow().clone() else {
             return;
         };
+        if self.has_received_frame.get() {
+            if let Some(interval) = self.eco_frame_interval.get() {
+                if let Some(prev) = self.last_presented_at.get() {
+                    let elapsed = Instant::now().saturating_duration_since(prev);
+                    if elapsed < interval {
+                        let remaining = interval - elapsed;
+                        if !self.eco_timer_armed.replace(true) {
+                            let vp = self.clone();
+                            glib::timeout_add_local_once(remaining, move || {
+                                vp.eco_timer_armed.set(false);
+                                vp.drain_event_driven();
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         self.drain_once(&state, &mb);
         if mb.arm_waker() {
             return;
@@ -1185,6 +1253,12 @@ impl GuestViewport {
         if mailbox_changed || handle_changed || handle.is_none() {
             self.last_overlay_version.set(0);
         }
+        // Switching the VM under a focused widget does not fire GTK's focus-enter signal.
+        if handle_changed && self.surface.has_focus() {
+            if let Some(next) = &handle {
+                let _ = next.send(HostInputEvent::FocusChanged(true));
+            }
+        }
         self.cached_input_handle.replace(handle);
         self.cached_screen_locked.set(screen_locked);
         let editor_changed = self.cached_editor_open.replace(editor_open) != editor_open;
@@ -1204,8 +1278,32 @@ impl GuestViewport {
             if let Some(old) = self.cached_mailbox.borrow().as_ref() {
                 old.set_waker(None);
             }
-            self.dmabuf_importer.borrow_mut().reset_log();
-            self.diag_drains.set(0);
+            // An idle VM may only send damage notifications until its next scanout.
+            // Keep its texture with that VM, never on the newly selected surface.
+            let parked = self.pump_state.borrow().as_ref().and_then(|state| {
+                let mut st = state.lock();
+                let surface = self.surface.imp();
+                if let Some(old) = self.cached_mailbox.borrow().as_ref() {
+                    if let Some(run) = st
+                        .running
+                        .values_mut()
+                        .find(|r| r.frame_mailbox.same_instance(old))
+                    {
+                        run.parked_frame = surface.texture.take().map(|t| (t, surface.y0_top.get()));
+                    }
+                }
+                let next = mailbox.as_ref()?;
+                let id = st.active_instance_id.clone();
+                let run = st.running.get_mut(&id)?;
+                debug_assert!(run.frame_mailbox.same_instance(next));
+                run.parked_frame.take()
+            });
+            self.reset_frame_state();
+            if let Some((tex, y0_top)) = parked {
+                let (w, h) = (tex.width() as u32, tex.height() as u32);
+                self.surface.set_frame(tex, w, h, y0_top);
+                self.has_received_frame.set(true);
+            }
             self.diag_prev_scanout.set(0);
             self.diag_prev_update.set(0);
             self.diag_prev_dropped.set(0);
@@ -1231,6 +1329,10 @@ impl GuestViewport {
                 self.drain_event_driven();
             }
         }
+    }
+
+    pub fn set_eco_frame_interval(&self, interval: Option<Duration>) {
+        self.eco_frame_interval.set(interval);
     }
 
     pub fn set_fps_overlay(&self, enabled: bool, fps: f64) {
@@ -1380,7 +1482,7 @@ impl GuestViewport {
                 let mut st = state.lock();
                 let active_id = st.active_instance_id.clone();
                 if let Some(run) = st.running.get_mut(&active_id) {
-                    if !run.graphics_ready_notified {
+                    if run.frame_mailbox.same_instance(mb) && !run.graphics_ready_notified {
                         run.graphics_ready_notified = true;
                         run.runner.notify_graphics_ready();
                         Some(active_id)
@@ -1464,7 +1566,6 @@ impl GuestViewport {
             self.diag_last_log.set(now);
         }
 
-        self.last_dbus_fps.set(dbus_fps);
         if presented {
             let count = self.frame_counter.get() + 1;
             self.frame_counter.set(count);
@@ -1482,6 +1583,7 @@ impl GuestViewport {
                         let st = state.lock();
                         st.running
                             .get(&st.active_instance_id)
+                            .filter(|run| run.frame_mailbox.same_instance(mb))
                             .and_then(|run| run.recording.as_ref().map(|r| r.frame_tx.clone()))
                     };
                     if let Some(tx) = rec_tx {
@@ -1504,7 +1606,12 @@ impl GuestViewport {
             {
                 self.last_sent_vp.set(Some(vp));
             }
-            let locked_now = self.cached_pointer_locked.get() || handle.is_pointer_locked();
+            let has_profile = self.overlay_state.borrow().has_active_profile;
+            let locked_now = if has_profile {
+                self.cached_pointer_locked.get() || handle.is_pointer_locked()
+            } else {
+                false
+            };
             if locked_now != self.effective_aim_lock.get() {
                 self.overlay_state.borrow_mut().aim_locked = locked_now;
                 self.apply_pointer_lock(locked_now);
@@ -1517,19 +1624,23 @@ impl GuestViewport {
     }
 
     pub fn current_fps(&self) -> f64 {
+        let eco_active = self.eco_frame_interval.get().is_some();
+        let guest_fps = self
+            .cached_metrics
+            .borrow()
+            .as_ref()
+            .map(|m| m.fps_1s_live());
         let snap = self.surface.presented_fps();
-        if snap > 0.0 {
-            return snap;
-        }
-        let recent = self
+        let drain = if self
             .last_presented_at
             .get()
-            .is_some_and(|t| t.elapsed() < FPS_IDLE_DECAY);
-        if recent {
+            .is_some_and(|t| t.elapsed() < FPS_IDLE_DECAY)
+        {
             self.current_fps.get()
         } else {
             0.0
-        }
+        };
+        select_hud_fps(eco_active, guest_fps, snap, drain)
     }
 
     #[allow(dead_code)]
@@ -1537,13 +1648,15 @@ impl GuestViewport {
         self.has_received_frame.get()
     }
 
-    #[allow(dead_code)]
-    pub fn reset_frame_state(&self) {
+    fn reset_frame_state(&self) {
         self.dmabuf_importer.borrow_mut().reset_log();
         self.surface.clear_frame();
+        self.sw_latest.replace(None);
+        self.last_sent_vp.set(None);
+        self.overlay_state.borrow_mut().active_ids.clear();
         self.has_received_frame.set(false);
+        self.fps_window_start.set(Instant::now());
         self.current_fps.set(0.0);
-        self.last_dbus_fps.set(0.0);
         self.frame_counter.set(0);
         self.last_fps_display.set(-1);
         self.stable_target_frames.set(0);
@@ -1628,13 +1741,38 @@ impl GuestViewport {
         if locked {
             let hidden = Cursor::from_name("none", None);
             self.surface.set_cursor(hidden.as_ref());
-            if self.is_wayland && !self.pointer_lock.has_lock_request() {
+            if !self.pointer_lock.has_lock_request() {
                 let handle_opt = self.cached_input_handle.borrow().clone();
                 let native_surface = self.surface.native().and_then(|n| n.surface());
                 let seat = self.surface.display().default_seat();
+                let allow_evdev = self
+                    .surface
+                    .root()
+                    .and_then(|r| r.downcast::<gtk4::Window>().ok())
+                    .is_none_or(|w| w.is_active());
+                let vcpu_count = self
+                    .pump_state
+                    .borrow()
+                    .as_ref()
+                    .map(|s| s.lock().active_instance().vcpu_count.max(1) as usize);
+                let on_evdev_start: Option<Box<dyn FnOnce() + Send>> = vcpu_count.map(|vcpus| {
+                    Box::new(move || {
+                        qp_qemu::apply_host_thread_tuning_role(
+                            vcpus,
+                            qp_qemu::HostThreadRole::Support,
+                            true,
+                        );
+                    }) as Box<dyn FnOnce() + Send>
+                });
                 let engaged = match (native_surface, seat, handle_opt) {
                     (Some(gdk_surface), Some(gdk_seat), Some(handle)) => {
-                        self.pointer_lock.lock(&gdk_surface, &gdk_seat, handle)
+                        self.pointer_lock.lock_with_tuning(
+                            &gdk_surface,
+                            &gdk_seat,
+                            handle,
+                            allow_evdev,
+                            on_evdev_start,
+                        )
                     }
                     _ => false,
                 };
@@ -1754,8 +1892,7 @@ impl GuestViewport {
 
     pub fn set_boot_visible(&self, visible: bool) {
         self.boot_scrim.set_visible(visible);
-        self.hud_overlay
-            .set_visible(!visible && !self.cached_editor_open.get());
+        self.sync_hud_visibility();
         self.fps_label
             .set_visible(!visible && self.fps_enabled.get() && self.has_received_frame.get());
         if visible {
@@ -1767,6 +1904,16 @@ impl GuestViewport {
         } else {
             self.boot_shown_at.set(None);
             self.hud_overlay.mark_dirty();
+        }
+    }
+
+    pub fn set_provision_progress(&self, label: &str, fraction: f32) {
+        self.set_boot_visible(true);
+        self.boot_status.set_text(label);
+        if fraction > 0.0 {
+            self.boot_progress.set_fraction(fraction.into());
+        } else {
+            self.boot_progress.pulse();
         }
     }
 
@@ -2823,9 +2970,29 @@ fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
+fn select_hud_fps(
+    eco_active: bool,
+    guest_dbus_fps: Option<f64>,
+    presented_fps: f64,
+    drain_fps: f64,
+) -> f64 {
+    if !eco_active {
+        if let Some(fps) = guest_dbus_fps {
+            if fps > 0.0 {
+                return fps;
+            }
+        }
+    }
+    if presented_fps > 0.0 {
+        presented_fps
+    } else {
+        drain_fps
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compute_timing_percentiles, short_token};
+    use super::{compute_timing_percentiles, select_hud_fps, short_token};
 
     #[test]
     fn short_token_formats_common_keys() {
@@ -2854,5 +3021,14 @@ mod tests {
         assert!((p99 - 9.0).abs() < 0.01);
         assert!((max - 12.5).abs() < 0.01);
         assert!((gt8 - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn select_hud_fps_prefers_guest_rate_unless_eco_active() {
+        assert_eq!(select_hud_fps(false, Some(620.0), 240.0, 240.0), 620.0);
+        assert_eq!(select_hud_fps(true, Some(60.0), 15.0, 15.0), 15.0);
+        assert_eq!(select_hud_fps(false, Some(0.0), 0.0, 0.0), 0.0);
+        assert_eq!(select_hud_fps(false, None, 144.0, 120.0), 144.0);
+        assert_eq!(select_hud_fps(false, None, 0.0, 88.0), 88.0);
     }
 }

@@ -1,0 +1,43 @@
+service qp_proc_spoof /system/bin/sh /data/local/tmp/qp_proc_spoof.sh
+    class late_start
+    user root
+    group root shell system
+    seclabel u:r:vendor_init:s0
+    oneshot
+    disabled
+
+service qp_post_boot /system/bin/sh /data/local/tmp/qp_post_boot.sh
+    class late_start
+    user root
+    group root shell system input graphics
+    seclabel u:r:vendor_init:s0
+    oneshot
+    disabled
+
+service qp_fg_watch /system/bin/sh /data/local/tmp/qp_fg_watch.sh
+    class late_start
+    user root
+    group root shell system input graphics
+    seclabel u:r:vendor_init:s0
+    disabled
+
+service qp_poweroff /system/bin/sh /data/local/tmp/qp_poweroff.sh
+    class late_start
+    user root
+    group root shell system input
+    seclabel u:r:vendor_init:s0
+    disabled
+
+on init
+    export MESA_NO_ERROR 1
+    export MESA_SHADER_CACHE_MAX_SIZE 1G
+
+on post-fs-data
+    exec_start qp_proc_spoof
+
+on property:sys.boot_completed=1
+    write /dev/ttyS0 "QP_BOOT_COMPLETED sys.boot_completed=1\n"
+    write /dev/kmsg "<3>QP_BOOT_COMPLETED sys.boot_completed=1\n"
+    start qp_post_boot
+    start qp_fg_watch
+    start qp_poweroff

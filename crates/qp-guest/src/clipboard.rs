@@ -132,23 +132,25 @@ pub fn write_guest_clipboard(
     if !guard.check_should_sync_at(text, ClipboardOrigin::Host, now)? {
         return Ok(false);
     }
-    let result = adb.shell_timeout(&["cmd", "clipboard", "set-text", text], CLIPBOARD_CMD_TIMEOUT);
-    match result {
-        Ok(out) => {
-            let lower = out.to_ascii_lowercase();
-            if lower.contains("unknown command") || lower.contains("can't find service") {
-                return Err(GuestError::ClipboardUnsupported { detail: out });
-            }
-            guard.record_synced_at(text, ClipboardOrigin::Host, now);
-            Ok(true)
-        }
-        Err(GuestError::AdbCommandFailed { detail, .. })
-            if detail.to_ascii_lowercase().contains("unknown command")
-                || detail.to_ascii_lowercase().contains("can't find service") =>
-        {
+    clipboard_command(adb, &format!("set-text {}", crate::shell_quote(text)))?;
+    guard.record_synced_at(text, ClipboardOrigin::Host, now);
+    Ok(true)
+}
+
+// ClipboardService on API 37 reports a missing shell implementation on
+// stderr even when cmd exits successfully. Never treat that as a synced clip.
+fn clipboard_command(adb: &AdbClient, args: &str) -> GuestResult<String> {
+    let unsupported = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("unknown command")
+            || lower.contains("can't find service")
+            || lower.trim() == "no shell command implementation."
+    };
+    match adb.shell_raw(&format!("cmd clipboard {args} 2>&1"), CLIPBOARD_CMD_TIMEOUT) {
+        Ok(detail) | Err(GuestError::AdbCommandFailed { detail, .. }) if unsupported(&detail) => {
             Err(GuestError::ClipboardUnsupported { detail })
         }
-        Err(err) => Err(err),
+        result => result,
     }
 }
 
@@ -157,21 +159,7 @@ pub fn read_guest_clipboard(
     adb: &AdbClient,
     guard: &mut ClipboardSyncGuard,
 ) -> GuestResult<Option<String>> {
-    let output = adb
-        .shell_timeout(&["cmd", "clipboard", "get-text"], CLIPBOARD_CMD_TIMEOUT)
-        .map_err(|err| match err {
-            GuestError::AdbCommandFailed { detail, .. }
-                if detail.to_ascii_lowercase().contains("unknown command")
-                    || detail.to_ascii_lowercase().contains("can't find service") =>
-            {
-                GuestError::ClipboardUnsupported { detail }
-            }
-            other => other,
-        })?;
-    let lower = output.to_ascii_lowercase();
-    if lower.contains("unknown command") || lower.contains("can't find service") {
-        return Err(GuestError::ClipboardUnsupported { detail: output });
-    }
+    let output = clipboard_command(adb, "get-text")?;
     if guard.should_sync(&output, ClipboardOrigin::Guest)? {
         Ok(Some(output))
     } else {

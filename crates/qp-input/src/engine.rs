@@ -42,7 +42,7 @@ const AIM_RECENTER_MAX_GAP_MS: u64 = 2;
 const AIM_RECENTER_SETTLE_MS: u64 = 1;
 /// Shared mouse-to-touch pan pacing interval (500 Hz): strictly exceeds 2x 240 Hz Nyquist while
 /// halving QEMU 64-entry virtqueue and Android InputDispatcher load during multi-slot combat.
-pub(crate) const PAN_STEP_INTERVAL_MS: u64 = 2;
+pub const PAN_STEP_INTERVAL_MS: u64 = 2;
 const AIM_IDLE_RECENTER_MS: u64 = 220;
 const AIM_IDLE_EDGE_THRESHOLD_PCT: f64 = 16.0;
 const AIM_MIN_DRAIN_VEL_PCT_PER_MS: f64 = 0.08;
@@ -897,6 +897,8 @@ pub struct KeymapperEngine {
     last_cursor_norm: (f64, f64),
     direct_pointer_down: bool,
     direct_pointer_down_norm: Option<(f64, f64)>,
+    direct_pointer_last_emit_at: Option<Instant>,
+    direct_pointer_pending_norm: Option<(f64, f64)>,
     exclusive_until: Option<Instant>,
     script_aim_suspended: bool,
     script_aim_resume_rect: Option<(f64, f64, f64, f64)>,
@@ -930,6 +932,8 @@ impl KeymapperEngine {
             last_cursor_norm: (50.0, 50.0),
             direct_pointer_down: false,
             direct_pointer_down_norm: None,
+            direct_pointer_last_emit_at: None,
+            direct_pointer_pending_norm: None,
             exclusive_until: None,
             script_aim_suspended: false,
             script_aim_resume_rect: None,
@@ -1224,10 +1228,14 @@ impl KeymapperEngine {
                     if down {
                         self.direct_pointer_down = true;
                         self.direct_pointer_down_norm = Some(norm);
+                        self.direct_pointer_last_emit_at = Some(now);
+                        self.direct_pointer_pending_norm = None;
                         self.pool
                             .begin(SlotOwner::DirectPointer, gx, gy, sink)?;
                     } else {
                         self.direct_pointer_down = false;
+                        self.direct_pointer_last_emit_at = None;
+                        self.direct_pointer_pending_norm = None;
                         let press_norm = self.direct_pointer_down_norm.take();
                         self.pool.end_at(&SlotOwner::DirectPointer, gx, gy, sink)?;
                         // Let the guest receive the close-button tap before re-locking aim so
@@ -1259,8 +1267,18 @@ impl KeymapperEngine {
                     self.update_cursor_dependent_controls(norm, now, sink)?;
                 }
                 if self.direct_pointer_down && !self.is_pointer_locked() {
-                    let (gx, gy) = self.viewport.norm_to_guest_px(norm.0, norm.1);
-                    self.pool.update(&SlotOwner::DirectPointer, gx, gy, sink)?;
+                    let pan_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
+                    let ready = self
+                        .direct_pointer_last_emit_at
+                        .is_none_or(|t| now >= t + pan_interval);
+                    if ready {
+                        self.direct_pointer_pending_norm = None;
+                        self.direct_pointer_last_emit_at = Some(now);
+                        let (gx, gy) = self.viewport.norm_to_guest_px(norm.0, norm.1);
+                        self.pool.update(&SlotOwner::DirectPointer, gx, gy, sink)?;
+                    } else {
+                        self.direct_pointer_pending_norm = Some(norm);
+                    }
                 }
             }
             HostInputEvent::MouseMoveRel { dx, dy } => {
@@ -1412,7 +1430,7 @@ impl KeymapperEngine {
 
     /// Returns the earliest deadline at which `tick()` should be invoked (or `None` when idle).
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.gate != InputGateState::MappingActive {
+        if self.gate == InputGateState::NoFocus {
             return None;
         }
         let mut best: Option<Instant> = None;
@@ -1421,6 +1439,18 @@ impl KeymapperEngine {
                 best = Some(t);
             }
         };
+        if self.direct_pointer_down
+            && !self.is_pointer_locked()
+            && self.direct_pointer_pending_norm.is_some()
+        {
+            consider(
+                self.direct_pointer_last_emit_at.unwrap_or_else(Instant::now)
+                    + Duration::from_millis(PAN_STEP_INTERVAL_MS),
+            );
+        }
+        if self.gate != InputGateState::MappingActive {
+            return best;
+        }
         let tick_delta = Duration::from_millis(TICK_STEP_MS);
         if let Some(resume_at) = self.script_aim_resume_at {
             consider(resume_at);
@@ -1580,6 +1610,23 @@ impl KeymapperEngine {
 
     /// Advances all time-driven primitives (repeats, D-pad curves, swipes, zooms, scripts, tilt, edge scroll).
     pub fn tick(&mut self, now: Instant, sink: &mut dyn InputSink) -> Result<(), InputError> {
+        if self.gate == InputGateState::NoFocus {
+            return Ok(());
+        }
+        if self.direct_pointer_down && !self.is_pointer_locked() {
+            if let Some(norm) = self.direct_pointer_pending_norm {
+                let pan_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
+                let ready = self
+                    .direct_pointer_last_emit_at
+                    .is_none_or(|t| now >= t + pan_interval);
+                if ready {
+                    self.direct_pointer_pending_norm = None;
+                    self.direct_pointer_last_emit_at = Some(now);
+                    let (gx, gy) = self.viewport.norm_to_guest_px(norm.0, norm.1);
+                    self.pool.update(&SlotOwner::DirectPointer, gx, gy, sink)?;
+                }
+            }
+        }
         if self.gate != InputGateState::MappingActive {
             return Ok(());
         }
@@ -2289,6 +2336,8 @@ impl KeymapperEngine {
                 self.pressed_tokens.clear();
                 self.direct_pointer_down = false;
                 self.direct_pointer_down_norm = None;
+                self.direct_pointer_last_emit_at = None;
+                self.direct_pointer_pending_norm = None;
                 self.pool.release_all(sink)?;
             }
             self.overlay_dirty = true;
@@ -2310,6 +2359,8 @@ impl KeymapperEngine {
         self.script_aim_resume_at = None;
         self.direct_pointer_down = false;
         self.direct_pointer_down_norm = None;
+        self.direct_pointer_last_emit_at = None;
+        self.direct_pointer_pending_norm = None;
         self.pool.release_all(sink)?;
         for meta in &mut self.controls {
             match &mut meta.runtime {
@@ -4026,6 +4077,8 @@ impl KeymapperEngine {
         if locked && self.direct_pointer_down {
             self.direct_pointer_down = false;
             self.direct_pointer_down_norm = None;
+            self.direct_pointer_last_emit_at = None;
+            self.direct_pointer_pending_norm = None;
             self.pool.end(&SlotOwner::DirectPointer, sink)?;
         }
         let vp = self.viewport;
@@ -5748,24 +5801,13 @@ fn advance_script(
                     let dir = delta.signum() as f64;
                     let (sx, sy) = vp.norm_to_guest_px(cursor.0, cursor.1);
                     let (ex, ey) = vp.norm_to_guest_px(cursor.0, (cursor.1 - dir * 12.0).clamp(0.0, 100.0));
-                    sink.send(GuestInputEvent::Touch {
-                        kind: TouchKind::Begin,
-                        slot: 0,
-                        x_px: sx,
-                        y_px: sy,
-                    })?;
-                    sink.send(GuestInputEvent::Touch {
-                        kind: TouchKind::Update,
-                        slot: 0,
-                        x_px: ex,
-                        y_px: ey,
-                    })?;
-                    sink.send(GuestInputEvent::Touch {
-                        kind: TouchKind::End,
-                        slot: 0,
-                        x_px: ex,
-                        y_px: ey,
-                    })?;
+                    let owner = SlotOwner::Script {
+                        control_idx,
+                        slot_hint: 250,
+                    };
+                    pool.begin(owner, sx, sy, sink)?;
+                    pool.update(&owner, ex, ey, sink)?;
+                    pool.end(&owner, sink)?;
                 }
             }
             ScriptOp::KeyDown(qc) => {

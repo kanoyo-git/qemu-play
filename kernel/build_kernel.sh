@@ -147,6 +147,13 @@ if ! git -C "${SRC}" apply --reverse --check "${INPUT_PATCH}" >/dev/null 2>&1; t
 fi
 grep -q 'evts\[512\]' "${SRC}/drivers/virtio/virtio_input.c"
 
+GPU_HIGHPRI_PATCH="${SCRIPT_DIR}/../patches/linux-6.1-virtio-gpu-highpri.patch"
+if ! git -C "${SRC}" apply --reverse --check "${GPU_HIGHPRI_PATCH}" >/dev/null 2>&1; then
+    echo "[qp-kernel] Applying virtio-gpu-highpri patch..."
+    git -C "${SRC}" apply "${GPU_HIGHPRI_PATCH}"
+fi
+grep -q 'system_highpri_wq' "${SRC}/drivers/gpu/drm/virtio/virtgpu_vq.c"
+
 echo "[qp-kernel] Merging gki_defconfig + qemuplay-6.1.fragment..."
 "${SRC}/scripts/kconfig/merge_config.sh" -m -O "${OUT}" \
     "${SRC}/arch/x86/configs/gki_defconfig" \
@@ -198,7 +205,15 @@ required = [
     "CONFIG_NET_SCH_DEFAULT=y",
     "CONFIG_DEFAULT_FQ=y",
     "CONFIG_LTO_CLANG_THIN=y",
-    "CONFIG_MCORE2=y",
+    "CONFIG_GENERIC_CPU=y",
+    "# CONFIG_MCORE2 is not set",
+    "# CONFIG_STACKPROTECTOR is not set",
+    "# CONFIG_GKI_HACKS_TO_FIX is not set",
+    "# CONFIG_PANIC_ON_OOPS is not set",
+    "CONFIG_SLAB_MERGE_DEFAULT=y",
+    "CONFIG_RSEQ=y",
+    "CONFIG_CPU_IDLE_GOV_HALTPOLL=y",
+    'CONFIG_CMDLINE="console=ttynull stack_depot_disable=on bootconfig"',
     "CONFIG_NR_CPUS=16",
     "# CONFIG_KFENCE is not set",
     "# CONFIG_DEBUG_LIST is not set",
@@ -223,19 +238,29 @@ required = [
     "CONFIG_IKCONFIG_PROC=y",
 ]
 missing = [r for r in required if r not in lines]
-if missing:
+forbidden = [
+    "CONFIG_TRACE_GPU_MEM=y",
+    "CONFIG_PAGE_REPORTING=y",
+    "CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE=y",
+    "CONFIG_ANDROID_VENDOR_HOOKS=y",
+]
+present_forbidden = [f for f in forbidden if f in lines]
+if missing or present_forbidden:
     print("MISSING/MISMATCHED .config entries:", file=sys.stderr)
     for m in missing:
         key = m.split("=")[0].lstrip("# ").split(" ")[0]
         actual = [l for l in lines if l.startswith(key + "=") or l.startswith("# " + key + " ")]
         print(f"  want: {m}  |  got: {actual}", file=sys.stderr)
+    for f in present_forbidden:
+        print(f"  forbidden enabled: {f}", file=sys.stderr)
     sys.exit(1)
-print(f"[qp-kernel] All {len(required)} .config assertions passed.")
+print(f"[qp-kernel] All {len(required)} required + {len(forbidden)} forbidden .config assertions passed.")
 PY
 
 echo "[qp-kernel] Building bzImage with -j$(nproc)..."
 make -C "${SRC}" O="${OUT}" \
     ARCH=x86_64 LLVM=1 LLVM_IAS=1 \
+    KCFLAGS="-march=x86-64-v3" \
     KBUILD_BUILD_USER=android-build \
     KBUILD_BUILD_HOST=build-host \
     -j"$(nproc)" bzImage
