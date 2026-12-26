@@ -1,0 +1,9 @@
+LIBDL_ANDROID {
+  global:
+    android_create_namespace;
+    android_get_exported_namespace;
+    android_init_anonymous_namespace;
+    android_link_namespaces;
+  local:
+    *;
+};
