@@ -1,0 +1,21 @@
+diff --git a/drivers/gpu/drm/virtio/virtgpu_vq.c b/drivers/gpu/drm/virtio/virtgpu_vq.c
+--- a/drivers/gpu/drm/virtio/virtgpu_vq.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vq.c
+@@ -57,7 +57,7 @@ void virtio_gpu_ctrl_ack(struct virtqueue *vq)
+ 	struct drm_device *dev = vq->vdev->priv;
+ 	struct virtio_gpu_device *vgdev = dev->dev_private;
+ 
+-	schedule_work(&vgdev->ctrlq.dequeue_work);
++	queue_work(system_highpri_wq, &vgdev->ctrlq.dequeue_work);
+ }
+ 
+ void virtio_gpu_cursor_ack(struct virtqueue *vq)
+@@ -65,7 +65,7 @@ void virtio_gpu_cursor_ack(struct virtqueue *vq)
+ 	struct drm_device *dev = vq->vdev->priv;
+ 	struct virtio_gpu_device *vgdev = dev->dev_private;
+ 
+-	schedule_work(&vgdev->cursorq.dequeue_work);
++	queue_work(system_highpri_wq, &vgdev->cursorq.dequeue_work);
+ }
+ 
+ int virtio_gpu_alloc_vbufs(struct virtio_gpu_device *vgdev)

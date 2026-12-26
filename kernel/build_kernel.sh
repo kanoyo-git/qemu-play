@@ -154,6 +154,16 @@ if ! git -C "${SRC}" apply --reverse --check "${GPU_HIGHPRI_PATCH}" >/dev/null 2
 fi
 grep -q 'system_highpri_wq' "${SRC}/drivers/gpu/drm/virtio/virtgpu_vq.c"
 
+KVM_STEALTH_PATCH="${SCRIPT_DIR}/../patches/linux-6.1-kvm-paravirt-stealth.patch"
+if ! git -C "${SRC}" apply --reverse --check "${KVM_STEALTH_PATCH}" >/dev/null 2>&1; then
+    echo "[qp-kernel] Applying kvm-paravirt-stealth patch..."
+    git -C "${SRC}" apply "${KVM_STEALTH_PATCH}"
+fi
+if grep -q 'boot_cpu_has(X86_FEATURE_HYPERVISOR)' "${SRC}/arch/x86/kernel/kvm.c"; then
+    echo "[qp-kernel] ERROR: kvm.c still gates __kvm_cpuid_base on X86_FEATURE_HYPERVISOR" >&2
+    exit 1
+fi
+
 echo "[qp-kernel] Merging gki_defconfig + qemuplay-6.1.fragment..."
 "${SRC}/scripts/kconfig/merge_config.sh" -m -O "${OUT}" \
     "${SRC}/arch/x86/configs/gki_defconfig" \
@@ -172,6 +182,7 @@ required = [
     "CONFIG_HZ=1000",
     "CONFIG_HZ_1000=y",
     "CONFIG_PREEMPT=y",
+    "# CONFIG_PREEMPT_DYNAMIC is not set",
     "CONFIG_NO_HZ_IDLE=y",
     "CONFIG_HIGH_RES_TIMERS=y",
     "CONFIG_SCHED_HRTICK=y",
@@ -214,6 +225,7 @@ required = [
     "CONFIG_SLAB_MERGE_DEFAULT=y",
     "CONFIG_RSEQ=y",
     "CONFIG_CPU_IDLE_GOV_HALTPOLL=y",
+    "CONFIG_HALTPOLL_CPUIDLE=y",
     'CONFIG_CMDLINE="console=ttynull stack_depot_disable=on bootconfig"',
     "CONFIG_NR_CPUS=16",
     "# CONFIG_KFENCE is not set",
@@ -221,14 +233,21 @@ required = [
     "# CONFIG_BUG_ON_DATA_CORRUPTION is not set",
     "# CONFIG_X86_DEBUG_FPU is not set",
     "CONFIG_INIT_STACK_NONE=y",
+    "# CONFIG_RANDOMIZE_KSTACK_OFFSET is not set",
     "# CONFIG_SOFTLOCKUP_DETECTOR is not set",
     "# CONFIG_DETECT_HUNG_TASK is not set",
     "CONFIG_READ_ONLY_THP_FOR_FS=y",
+    "CONFIG_CRYPTO_AES_NI_INTEL=y",
+    "CONFIG_CRYPTO_CRC32C_INTEL=y",
+    "CONFIG_CRYPTO_CRC32_PCLMUL=y",
     "CONFIG_CRYPTO_GHASH_CLMUL_NI_INTEL=y",
     "CONFIG_CRYPTO_SHA1_SSSE3=y",
+    "CONFIG_CRYPTO_SHA256_SSSE3=y",
     "CONFIG_DEBUG_INFO_BTF=y",
     "CONFIG_EROFS_FS=y",
+    "CONFIG_EROFS_FS_ZIP=y",
     "CONFIG_EROFS_FS_ZIP_LZMA=y",
+    "CONFIG_EROFS_FS_PCPU_KTHREAD=y",
     "CONFIG_OVERLAY_FS=y",
     "CONFIG_ANDROID_BINDER_IPC=y",
     "CONFIG_ANDROID_BINDERFS=y",

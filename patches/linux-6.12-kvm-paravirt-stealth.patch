@@ -1,0 +1,115 @@
+diff --git a/arch/x86/kernel/apic/apic.c b/arch/x86/kernel/apic/apic.c
+--- a/arch/x86/kernel/apic/apic.c
++++ b/arch/x86/kernel/apic/apic.c
+@@ -61,6 +61,7 @@
+ #include <asm/mce.h>
+ #include <asm/tsc.h>
+ #include <asm/hypervisor.h>
++#include <linux/kvm_para.h>
+ #include <asm/cpu_device_id.h>
+ #include <asm/intel-family.h>
+ #include <asm/irq_regs.h>
+@@ -546,7 +547,7 @@ static __init bool apic_validate_deadline_timer(void)
+ 
+ 	if (!boot_cpu_has(X86_FEATURE_TSC_DEADLINE_TIMER))
+ 		return false;
+-	if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
++	if (boot_cpu_has(X86_FEATURE_HYPERVISOR) || kvm_para_available())
+ 		return true;
+ 
+ 	m = x86_match_cpu(deadline_match);
+diff --git a/arch/x86/kernel/cpu/intel.c b/arch/x86/kernel/cpu/intel.c
+--- a/arch/x86/kernel/cpu/intel.c
++++ b/arch/x86/kernel/cpu/intel.c
+@@ -14,6 +14,7 @@
+ #include <linux/workqueue.h>
+ #include <linux/delay.h>
+ #include <linux/cpuhotplug.h>
++#include <linux/kvm_para.h>
+ 
+ #include <asm/cpufeature.h>
+ #include <asm/msr.h>
+@@ -1233,7 +1234,7 @@ static void __init split_lock_setup(struct cpuinfo_x86 *c)
+ 	const struct x86_cpu_id *m;
+ 	u64 ia32_core_caps;
+ 
+-	if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
++	if (boot_cpu_has(X86_FEATURE_HYPERVISOR) || kvm_para_available())
+ 		return;
+ 
+ 	/* Check for CPUs that have support but do not enumerate it: */
+diff --git a/arch/x86/kernel/kvm.c b/arch/x86/kernel/kvm.c
+--- a/arch/x86/kernel/kvm.c
++++ b/arch/x86/kernel/kvm.c
+@@ -900,10 +900,7 @@ static noinline uint32_t __kvm_cpuid_base(void)
+ 	if (boot_cpu_data.cpuid_level < 0)
+ 		return 0;	/* So we don't blow up on old processors */
+ 
+-	if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
+-		return hypervisor_cpuid_base(KVM_SIGNATURE, 0);
+-
+-	return 0;
++	return hypervisor_cpuid_base(KVM_SIGNATURE, 0);
+ }
+ 
+ static inline uint32_t kvm_cpuid_base(void)
+diff --git a/arch/x86/kernel/paravirt.c b/arch/x86/kernel/paravirt.c
+--- a/arch/x86/kernel/paravirt.c
++++ b/arch/x86/kernel/paravirt.c
+@@ -15,6 +15,7 @@
+ #include <linux/kprobes.h>
+ #include <linux/pgtable.h>
+ #include <linux/static_call.h>
++#include <linux/kvm_para.h>
+ 
+ #include <asm/bug.h>
+ #include <asm/paravirt.h>
+@@ -55,7 +56,7 @@ DEFINE_STATIC_KEY_FALSE(virt_spin_lock_key);
+ 
+ void __init native_pv_lock_init(void)
+ {
+-	if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
++	if (boot_cpu_has(X86_FEATURE_HYPERVISOR) || kvm_para_available())
+ 		static_branch_enable(&virt_spin_lock_key);
+ }
+ 
+diff --git a/arch/x86/kernel/tsc.c b/arch/x86/kernel/tsc.c
+--- a/arch/x86/kernel/tsc.c
++++ b/arch/x86/kernel/tsc.c
+@@ -16,6 +16,7 @@
+ #include <linux/timex.h>
+ #include <linux/static_key.h>
+ #include <linux/static_call.h>
++#include <linux/kvm_para.h>
+ 
+ #include <asm/hpet.h>
+ #include <asm/timer.h>
+@@ -1085,6 +1086,7 @@ static void __init detect_art(void)
+ 	 * and the TSC counter resets must not occur asynchronously.
+ 	 */
+ 	if (boot_cpu_has(X86_FEATURE_HYPERVISOR) ||
++	    kvm_para_available() ||
+ 	    !boot_cpu_has(X86_FEATURE_NONSTOP_TSC) ||
+ 	    !boot_cpu_has(X86_FEATURE_TSC_ADJUST) ||
+ 	    tsc_async_resets)
+diff --git a/drivers/acpi/processor_idle.c b/drivers/acpi/processor_idle.c
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -33,6 +33,7 @@
+ #ifdef CONFIG_X86
+ #include <asm/apic.h>
+ #include <asm/cpu.h>
++#include <asm/hypervisor.h>
+ #endif
+ 
+ #define ACPI_IDLE_STATE_START	(IS_ENABLED(CONFIG_ARCH_HAS_CPU_RELAX) ? 1 : 0)
+@@ -527,7 +528,7 @@ static __cpuidle void io_idle(unsigned long addr)
+ 	inb(addr);
+ 
+ #ifdef	CONFIG_X86
+ 	/* No delay is needed if we are in guest */
+-	if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
++	if (boot_cpu_has(X86_FEATURE_HYPERVISOR) || hypervisor_is_type(X86_HYPER_KVM))
+ 		return;
+ 	/*
+ 	 * Modern (>=Nehalem) Intel systems use ACPI via intel_idle,
