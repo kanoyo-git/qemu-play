@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use nix::libc;
 use tracing::{debug, info, warn};
 
-use crate::engine::PAN_STEP_INTERVAL_MS;
 use crate::sink::{HostInputEvent, HostMouseButton};
 use crate::worker::InputHandle;
 
@@ -334,12 +333,61 @@ impl Drop for WakeupEventFd {
     }
 }
 
+/// Fixed-capacity inline button buffer avoiding heap allocation on every mouse click.
+pub(crate) const MAX_FRAME_BUTTONS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameButtons {
+    entries: [(HostMouseButton, bool); MAX_FRAME_BUTTONS],
+    len: u8,
+}
+
+impl Default for FrameButtons {
+    fn default() -> Self {
+        Self {
+            entries: [(HostMouseButton::Left, false); MAX_FRAME_BUTTONS],
+            len: 0,
+        }
+    }
+}
+
+impl FrameButtons {
+    pub(crate) fn push(&mut self, btn: HostMouseButton, down: bool) {
+        let idx = self.len as usize;
+        if idx < MAX_FRAME_BUTTONS {
+            self.entries[idx] = (btn, down);
+            self.len += 1;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(HostMouseButton, bool)] {
+        &self.entries[..self.len as usize]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_slice(items: &[(HostMouseButton, bool)]) -> Self {
+        let mut out = Self::default();
+        for &(b, d) in items {
+            out.push(b, d);
+        }
+        out
+    }
+}
+
 /// Completed evdev `SYN_REPORT` packet ready to feed into the coalescer and input handle.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(crate) struct ParsedEvdevFrame {
     pub dx: f64,
     pub dy: f64,
-    pub buttons: Vec<(HostMouseButton, bool)>,
+    pub buttons: FrameButtons,
     pub scroll_dx: f64,
     pub scroll_dy: f64,
 }
@@ -356,7 +404,7 @@ pub(crate) struct EvdevDeviceParser {
     frame_hwheel: i32,
     frame_hwheel_hi_res: i32,
     saw_hwheel_hi_res: bool,
-    frame_buttons: Vec<(HostMouseButton, bool)>,
+    frame_buttons: FrameButtons,
     pressed_mask: u8,
 }
 
@@ -401,7 +449,7 @@ impl EvdevDeviceParser {
                         } else {
                             self.pressed_mask &= !bit;
                         }
-                        self.frame_buttons.push((btn, down));
+                        self.frame_buttons.push(btn, down);
                     }
                 }
                 EvdevFeedResult::None
@@ -422,7 +470,7 @@ impl EvdevDeviceParser {
                 let frame = ParsedEvdevFrame {
                     dx: self.frame_dx as f64,
                     dy: self.frame_dy as f64,
-                    buttons: std::mem::take(&mut self.frame_buttons),
+                    buttons: self.frame_buttons,
                     scroll_dx: h_wheel,
                     scroll_dy: -v_wheel,
                 };
@@ -493,6 +541,10 @@ impl EvdevMotionCoalescer {
             pending_dy: 0.0,
             last_flush_at: None,
         }
+    }
+
+    pub(crate) fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
     }
 
     pub(crate) fn push_delta(&mut self, dx: f64, dy: f64) {
@@ -635,7 +687,7 @@ impl EvdevMouseGrab {
         let thr_stop = Arc::clone(&stop_flag);
         let thr_alive = Arc::clone(&alive);
         let thr_wakeup = Arc::clone(&wakeup);
-        let coalesce_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
+        let coalesce_interval = input_handle.pan_interval();
 
         let thread = match thread::Builder::new()
             .name("qp-evdev-mouse".to_string())
@@ -724,11 +776,11 @@ fn dispatch_frame(
     let has_barrier = !frame.buttons.is_empty() || has_scroll;
     if has_barrier {
         if let Some((dx, dy)) = coalescer.flush_now(now) {
-            if handle.send(HostInputEvent::MouseMoveRel { dx, dy }).is_err() {
+            if handle.send(HostInputEvent::MouseMoveRelPaced { dx, dy }).is_err() {
                 return false;
             }
         }
-        for (button, down) in frame.buttons {
+        for &(button, down) in frame.buttons.as_slice() {
             if handle
                 .send(HostInputEvent::MouseButton {
                     button,
@@ -752,7 +804,7 @@ fn dispatch_frame(
             return false;
         }
     } else if let Some((dx, dy)) = coalescer.flush_if_due(now) {
-        if handle.send(HostInputEvent::MouseMoveRel { dx, dy }).is_err() {
+        if handle.send(HostInputEvent::MouseMoveRelPaced { dx, dy }).is_err() {
             return false;
         }
     }
@@ -780,8 +832,10 @@ fn run_evdev_loop(
         value: 0,
     }; READ_BATCH_EVENTS];
     let mut channel_open = true;
+    let mut last_now: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Acquire) && !devices.is_empty() && channel_open {
+        coalescer.set_interval(handle.pan_interval());
         pollfds.clear();
         pollfds.push(libc::pollfd {
             fd: wakeup.raw_fd(),
@@ -797,7 +851,8 @@ fn run_evdev_loop(
         }
 
         let timeout_ts = coalescer.next_deadline().map(|dl| {
-            let rem = dl.saturating_duration_since(Instant::now());
+            let base = last_now.unwrap_or_else(Instant::now);
+            let rem = dl.saturating_duration_since(base);
             libc::timespec {
                 tv_sec: rem.as_secs() as libc::time_t,
                 tv_nsec: rem.subsec_nanos() as libc::c_long,
@@ -829,94 +884,97 @@ fn run_evdev_loop(
         }
 
         let now = Instant::now();
-        let mut dead_indices = Vec::new();
-        for (idx, dev) in devices.iter_mut().enumerate() {
-            let revents = pollfds[idx + 1].revents;
-            if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                dead_indices.push(idx);
-                continue;
-            }
-            if (revents & libc::POLLIN) == 0 {
-                continue;
-            }
-            loop {
-                // SAFETY: `read_buf` is valid writable memory for `READ_BATCH_EVENTS` entries.
-                let bytes = unsafe {
-                    libc::read(
-                        dev.fd,
-                        read_buf.as_mut_ptr().cast::<libc::c_void>(),
-                        size_of::<RawInputEvent>() * read_buf.len(),
-                    )
-                };
-                if bytes < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::WouldBlock {
+        last_now = Some(now);
+        if rc > 0 {
+            let mut dead_indices = Vec::new();
+            for (idx, dev) in devices.iter_mut().enumerate() {
+                let revents = pollfds[idx + 1].revents;
+                if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    dead_indices.push(idx);
+                    continue;
+                }
+                if (revents & libc::POLLIN) == 0 {
+                    continue;
+                }
+                loop {
+                    // SAFETY: `read_buf` is valid writable memory for `READ_BATCH_EVENTS` entries.
+                    let bytes = unsafe {
+                        libc::read(
+                            dev.fd,
+                            read_buf.as_mut_ptr().cast::<libc::c_void>(),
+                            size_of::<RawInputEvent>() * read_buf.len(),
+                        )
+                    };
+                    if bytes < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        warn!(path = %dev.path.display(), ?err, "evdev mouse read failed; detaching device");
+                        dead_indices.push(idx);
                         break;
                     }
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
+                    if bytes == 0 {
+                        dead_indices.push(idx);
+                        break;
                     }
-                    warn!(path = %dev.path.display(), ?err, "evdev mouse read failed; detaching device");
-                    dead_indices.push(idx);
-                    break;
-                }
-                if bytes == 0 {
-                    dead_indices.push(idx);
-                    break;
-                }
-                let count = (bytes as usize) / size_of::<RawInputEvent>();
-                for ev in &read_buf[..count] {
-                    match dev.parser.feed(ev.type_, ev.code, ev.value) {
-                        EvdevFeedResult::None => {}
-                        EvdevFeedResult::Frame(frame) => {
-                            if !dispatch_frame(frame, now, &mut coalescer, &handle) {
-                                channel_open = false;
-                                break;
+                    let count = (bytes as usize) / size_of::<RawInputEvent>();
+                    for ev in &read_buf[..count] {
+                        match dev.parser.feed(ev.type_, ev.code, ev.value) {
+                            EvdevFeedResult::None => {}
+                            EvdevFeedResult::Frame(frame) => {
+                                if !dispatch_frame(frame, now, &mut coalescer, &handle) {
+                                    channel_open = false;
+                                    break;
+                                }
                             }
-                        }
-                        EvdevFeedResult::Dropped => {
-                            if let Some(mask) = read_pressed_mouse_mask(dev.fd) {
-                                for (button, down) in dev.parser.reconcile_buttons_after_drop(mask) {
-                                    if handle
-                                        .send(HostInputEvent::MouseButton {
-                                            button,
-                                            down,
-                                            x: 0.0,
-                                            y: 0.0,
-                                        })
-                                        .is_err()
-                                    {
-                                        channel_open = false;
-                                        break;
+                            EvdevFeedResult::Dropped => {
+                                if let Some(mask) = read_pressed_mouse_mask(dev.fd) {
+                                    for (button, down) in dev.parser.reconcile_buttons_after_drop(mask) {
+                                        if handle
+                                            .send(HostInputEvent::MouseButton {
+                                                button,
+                                                down,
+                                                x: 0.0,
+                                                y: 0.0,
+                                            })
+                                            .is_err()
+                                        {
+                                            channel_open = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                if !channel_open || count < read_buf.len() {
-                    break;
+                    if !channel_open || count < read_buf.len() {
+                        break;
+                    }
                 }
             }
-        }
 
-        // Remove disconnected devices in reverse index order and release any held buttons.
-        for idx in dead_indices.into_iter().rev() {
-            let mut dev = devices.remove(idx);
-            for button in dev.parser.drain_held_releases() {
-                let _ = handle.send(HostInputEvent::MouseButton {
-                    button,
-                    down: false,
-                    x: 0.0,
-                    y: 0.0,
-                });
+            // Remove disconnected devices in reverse index order and release any held buttons.
+            for idx in dead_indices.into_iter().rev() {
+                let mut dev = devices.remove(idx);
+                for button in dev.parser.drain_held_releases() {
+                    let _ = handle.send(HostInputEvent::MouseButton {
+                        button,
+                        down: false,
+                        x: 0.0,
+                        y: 0.0,
+                    });
+                }
+                debug!(path = %dev.path.display(), "detached disconnected evdev mouse");
             }
-            debug!(path = %dev.path.display(), "detached disconnected evdev mouse");
         }
 
         if channel_open {
-            if let Some((dx, dy)) = coalescer.flush_if_due(Instant::now()) {
-                if handle.send(HostInputEvent::MouseMoveRel { dx, dy }).is_err() {
+            if let Some((dx, dy)) = coalescer.flush_if_due(now) {
+                if handle.send(HostInputEvent::MouseMoveRelPaced { dx, dy }).is_err() {
                     channel_open = false;
                 }
             }
@@ -1008,7 +1066,7 @@ mod tests {
         };
         assert_eq!(frame.dx, 7.0);
         assert_eq!(frame.dy, -4.0);
-        assert_eq!(frame.buttons, vec![(HostMouseButton::Left, true)]);
+        assert_eq!(frame.buttons.as_slice(), &[(HostMouseButton::Left, true)]);
         // evdev +1 (scroll UP) -> GTK4 -1.0 (scroll UP).
         assert!((frame.scroll_dy + 1.0).abs() < 1e-9);
         assert!((frame.scroll_dx).abs() < 1e-9);
@@ -1213,7 +1271,7 @@ mod tests {
             ParsedEvdevFrame {
                 dx: 10.0,
                 dy: 0.0,
-                buttons: vec![(HostMouseButton::Left, true)],
+                buttons: FrameButtons::from_slice(&[(HostMouseButton::Left, true)]),
                 ..Default::default()
             },
             t0 + Duration::from_micros(750),

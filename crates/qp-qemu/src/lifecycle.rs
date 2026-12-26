@@ -37,6 +37,7 @@ const PRE_BOOT_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 const POST_BOOT_STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const ESCALATION_WAIT: Duration = Duration::from_millis(1500);
 const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MONITOR_POST_BOOT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const NO_ADB_GRAPHICS_FALLBACK_TIMEOUT: Duration = Duration::from_secs(18);
 const SERIAL_TAIL_LINES: usize = 200;
 const SERIAL_TAIL_MAX_BYTES: u64 = 64 * 1024;
@@ -149,6 +150,7 @@ pub struct InstanceRunner {
     graphics_ready_at: Arc<Mutex<Option<Instant>>>,
     stop_requested: Arc<AtomicBool>,
     stop_complete: Arc<AtomicBool>,
+    stop_wake_tx: Sender<()>,
     monitor_handle: Option<JoinHandle<()>>,
     event_tx: Sender<LifecycleEvent>,
 }
@@ -240,6 +242,8 @@ impl InstanceRunner {
         let graphics_ready_at = Arc::new(Mutex::new(None));
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_complete = Arc::new(AtomicBool::new(false));
+        let (stop_wake_tx, stop_wake_rx) = crossbeam_channel::bounded::<()>(2);
+        let ctrl_connected = Arc::new(AtomicBool::new(false));
         let vcpu_tids_arc: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let iothread_tids_arc: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let affinity_plan_arc: Arc<Mutex<Option<AffinityPlan>>> = Arc::new(Mutex::new(None));
@@ -261,6 +265,8 @@ impl InstanceRunner {
             vcpu_tids: monitor_vcpu_tids,
             iothread_tids: monitor_iothread_tids,
             affinity_plan: monitor_affinity_plan,
+            ctrl_connected: Arc::clone(&ctrl_connected),
+            stop_wake_rx,
         };
 
         // Spawn QEMU from the long-lived monitor thread so PR_SET_PDEATHSIG(SIGTERM) stays
@@ -353,11 +359,13 @@ impl InstanceRunner {
                             monitor_handle: JoinHandle<()>|
          -> QemuError {
             stop_requested.store(true, Ordering::SeqCst);
+            let _ = stop_wake_tx.try_send(());
             if let Some(ref mut qmp) = qmp_opt {
                 let _ = qmp.quit();
             }
             terminate_process_group_arc(pid, &child_arc);
             stop_complete.store(true, Ordering::SeqCst);
+            let _ = stop_wake_tx.try_send(());
             let _ = monitor_handle.join();
             let _ = fs::remove_file(&pid_file);
             if let Some(excerpt) = read_stderr_excerpt(&stderr_log) {
@@ -422,6 +430,7 @@ impl InstanceRunner {
                 vcpu_tids: Arc::clone(&vcpu_tids_arc),
                 iothread_tids: Arc::clone(&iothread_tids_arc),
                 affinity_plan: Arc::clone(&affinity_plan_arc),
+                ctrl_connected,
             },
         );
         let (serial_ctrl, serial_drain_handle) =
@@ -449,6 +458,7 @@ impl InstanceRunner {
             graphics_ready_at,
             stop_requested,
             stop_complete,
+            stop_wake_tx,
             monitor_handle: Some(monitor_handle),
             event_tx,
         })
@@ -536,6 +546,7 @@ impl InstanceRunner {
         if self.stop_requested.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _ = self.stop_wake_tx.try_send(());
         *self.state.write() = PlayerState::ShuttingDown;
         let _ = self
             .event_tx
@@ -588,6 +599,7 @@ impl InstanceRunner {
         }
 
         self.stop_complete.store(true, Ordering::SeqCst);
+        let _ = self.stop_wake_tx.try_send(());
         if let Some(handle) = self.monitor_handle.take() {
             let _ = handle.join();
         }
@@ -624,6 +636,8 @@ struct MonitorProbes {
     vcpu_tids: Arc<Mutex<Vec<u32>>>,
     iothread_tids: Arc<Mutex<Vec<u32>>>,
     affinity_plan: Arc<Mutex<Option<AffinityPlan>>>,
+    ctrl_connected: Arc<AtomicBool>,
+    stop_wake_rx: crossbeam_channel::Receiver<()>,
 }
 
 fn serial_indicates_boot_completed(serial_buf: &str) -> bool {
@@ -678,7 +692,7 @@ fn monitor_loop(
             if stop_complete.load(Ordering::Relaxed) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            let _ = probes.stop_wake_rx.recv_timeout(Duration::from_millis(50));
             continue;
         }
 
@@ -840,7 +854,14 @@ fn monitor_loop(
             serial_buf.drain(..aligned);
         }
 
-        std::thread::sleep(MONITOR_POLL_INTERVAL);
+        let poll_interval = if boot_completed.load(Ordering::Relaxed)
+            && probes.ctrl_connected.load(Ordering::Acquire)
+        {
+            MONITOR_POST_BOOT_POLL_INTERVAL
+        } else {
+            MONITOR_POLL_INTERVAL
+        };
+        let _ = probes.stop_wake_rx.recv_timeout(poll_interval);
     }
 }
 
@@ -1192,6 +1213,15 @@ struct CtrlReaderContext {
     vcpu_tids: Arc<Mutex<Vec<u32>>>,
     iothread_tids: Arc<Mutex<Vec<u32>>>,
     affinity_plan: Arc<Mutex<Option<AffinityPlan>>>,
+    ctrl_connected: Arc<AtomicBool>,
+}
+
+struct CtrlConnectedGuard(Arc<AtomicBool>);
+
+impl Drop for CtrlConnectedGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn connect_ctrl_socket(
@@ -1222,6 +1252,8 @@ fn connect_ctrl_socket(
         std::thread::Builder::new()
             .name(format!("qp-ctrl-reader-{id}"))
             .spawn(move || {
+                ctx.ctrl_connected.store(true, Ordering::Release);
+                let _connected_guard = CtrlConnectedGuard(Arc::clone(&ctx.ctrl_connected));
                 let mut buf = [0u8; 4096];
                 let mut pending = String::new();
                 let mut icons = IconReassemblyState::default();
@@ -2075,46 +2107,59 @@ fn is_gtk_render_thread_comm(comm: &str) -> bool {
 }
 
 fn find_virgl_render_server_children(qemu_pid: u32) -> Vec<u32> {
+    find_virgl_render_server_children_in(Path::new("/proc"), qemu_pid)
+}
+
+fn find_virgl_render_server_children_in(proc_root: &Path, qemu_pid: u32) -> Vec<u32> {
     let mut children = Vec::new();
-    let expected_ppid = qemu_pid.to_string();
-    let Ok(entries) = fs::read_dir("/proc") else {
+    let task_dir = proc_root.join(qemu_pid.to_string()).join("task");
+    let Ok(tasks) = fs::read_dir(&task_dir) else {
         return children;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_s) = name.to_str() else {
+    let mut candidate_pids: HashSet<u32> = HashSet::new();
+    for task in tasks.flatten() {
+        let Ok(raw_children) = fs::read_to_string(task.path().join("children")) else {
             continue;
         };
-        if !name_s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+        for tok in raw_children.split_whitespace() {
+            if let Ok(pid) = tok.parse::<u32>() {
+                candidate_pids.insert(pid);
+            }
         }
-        let Ok(pid) = name_s.parse::<u32>() else {
-            continue;
-        };
-        let proc_dir = entry.path();
-        let Ok(status) = fs::read_to_string(proc_dir.join("status")) else {
-            continue;
-        };
-        let ppid_matches = status.lines().any(|line| {
-            line.strip_prefix("PPid:")
-                .is_some_and(|val| val.trim() == expected_ppid)
-        });
-        if !ppid_matches {
-            continue;
-        }
+    }
+    for pid in candidate_pids {
+        let proc_dir = proc_root.join(pid.to_string());
         let is_vrs = fs::read_link(proc_dir.join("exe"))
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .is_some_and(|n| n == "virgl_render_server")
-            || status.lines().any(|line| {
-                line.strip_prefix("Name:")
-                    .is_some_and(|n| n.trim().starts_with("virgl_render"))
-            });
+            || fs::read_to_string(proc_dir.join("comm"))
+                .ok()
+                .is_some_and(|c| c.trim().starts_with("virgl_render"))
+            || fs::read_to_string(proc_dir.join("status"))
+                .ok()
+                .is_some_and(|status| {
+                    status.lines().any(|line| {
+                        line.strip_prefix("Name:")
+                            .is_some_and(|n| n.trim().starts_with("virgl_render"))
+                    })
+                });
         if is_vrs {
             children.push(pid);
         }
     }
+    children.sort_unstable();
     children
+}
+
+fn virgl_render_server_cpus(plan: &AffinityPlan) -> Vec<usize> {
+    let mut cpus = plan.render_qemu_cpus.clone();
+    for &cpu in &plan.support_cpus {
+        if !cpus.contains(&cpu) {
+            cpus.push(cpu);
+        }
+    }
+    cpus
 }
 
 /// Best-effort pinning and priority boost: each vCPU gets its own dedicated P-core / L3 core,
@@ -2207,12 +2252,13 @@ fn pin_qemu_threads_inner(
     }
 
     let render_children = find_virgl_render_server_children(pid);
+    let render_server_pool = virgl_render_server_cpus(plan);
     for child_pid in &render_children {
         for ctid in list_task_tids(*child_pid) {
             if boost_thread_priority(ctid, target_nice) {
                 boosted += 1;
             }
-            if apply_cpuset(ctid, &plan.render_qemu_cpus) {
+            if apply_cpuset(ctid, &render_server_pool) {
                 pinned_host += 1;
             }
         }
@@ -2230,6 +2276,7 @@ fn pin_qemu_threads_inner(
             vcpu_pool = ?plan.vcpu_cpus,
             pinned_vcpu_count,
             render_qemu_pool = ?plan.render_qemu_cpus,
+            render_server_pool = ?render_server_pool,
             render_gtk_pool = ?plan.render_gtk_cpus,
             support_pool = ?plan.support_cpus,
             ?render_children,
@@ -2537,5 +2584,57 @@ QP_APP_ICON_END=com.bad.app\n";
         .expect("worker thread join");
         assert_eq!(observed, expected);
         assert!(observed >= all_cpus.len() as u32);
+    }
+
+    #[test]
+    fn find_virgl_render_server_children_reads_task_children_without_proc_walk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let t1 = root.join("4200/task/4200");
+        let t2 = root.join("4200/task/4201");
+        fs::create_dir_all(&t1).expect("t1");
+        fs::create_dir_all(&t2).expect("t2");
+        fs::write(t1.join("children"), "4300 4301\n").expect("children1");
+        fs::write(t2.join("children"), "4301 4302\n").expect("children2");
+
+        // 4300: virgl_render_server via comm
+        fs::create_dir_all(root.join("4300")).expect("4300");
+        fs::write(root.join("4300/comm"), "virgl_render_se\n").expect("comm 4300");
+
+        // 4301: unrelated child (e.g. passt)
+        fs::create_dir_all(root.join("4301")).expect("4301");
+        fs::write(root.join("4301/comm"), "passt\n").expect("comm 4301");
+
+        // 4302: virgl_render_server via status fallback
+        fs::create_dir_all(root.join("4302")).expect("4302");
+        fs::write(root.join("4302/status"), "Name:\tvirgl_render_se\nPPid:\t4200\n")
+            .expect("status 4302");
+
+        // 9999: unrelated system virgl_render_server NOT listed under 4200/task/*/children
+        fs::create_dir_all(root.join("9999")).expect("9999");
+        fs::write(root.join("9999/comm"), "virgl_render_se\n").expect("comm 9999");
+
+        assert_eq!(find_virgl_render_server_children_in(root, 4200), vec![4300, 4302]);
+    }
+
+    #[test]
+    fn virgl_render_server_pool_spans_render_qemu_and_support_disjoint_from_vcpus() {
+        let cores = vec![
+            vec![0, 12],
+            vec![1, 13],
+            vec![2, 14],
+            vec![3, 15],
+            vec![4, 16],
+            vec![5, 17],
+            vec![6, 18],
+            vec![7, 19],
+            vec![8, 20],
+        ];
+        let plan = plan_affinity_topology(&cores, 6).expect("plan");
+        let pool = virgl_render_server_cpus(&plan);
+        assert!(plan.render_qemu_cpus.iter().all(|c| pool.contains(c)));
+        assert!(plan.support_cpus.iter().all(|c| pool.contains(c)));
+        assert!(pool.len() > plan.render_qemu_cpus.len());
+        assert!(plan.vcpu_cpus.iter().all(|c| !pool.contains(c)));
     }
 }

@@ -2,6 +2,7 @@
 //! click-through Cairo keymapper HUD overlay, low-latency input capture, drag-drop scrim,
 //! boot splash overlay, screen lock scrim, and shake animation.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
@@ -11,10 +12,12 @@ use std::time::{Duration, Instant};
 
 use cairo::Context;
 use gdk4::prelude::*;
-use gdk4::{Cursor, DmabufTextureBuilder, FileList, MemoryFormat, MemoryTexture, Texture};
+use gdk4::{
+    Cursor, DmabufTextureBuilder, FileList, MemoryFormat, MemoryTexture, Texture, TextureDownloader,
+};
 use gio::File as GioFile;
 use gtk4::glib;
-use gtk4::glib::translate::IntoGlib;
+use gtk4::glib::translate::{IntoGlib, ToGlibPtr};
 use gtk4::graphene::{Point, Rect};
 use gtk4::gsk::ScalingFilter;
 use gtk4::prelude::*;
@@ -25,10 +28,11 @@ use gtk4::{
     EventControllerScrollFlags, Label, Orientation, Overlay, ProgressBar, Snapshot, Widget,
 };
 use qp_core::i18n::{tr, Locale};
-use qp_core::keymap::{ControlKind, ControlScheme, Point2D};
+use qp_core::keymap::{ControlItem, ControlKind, ControlScheme, Point2D};
 use qp_core::models::BootMilestone;
 use qp_guest::installer::BundleFormat;
 use qp_guest::media::MediaKind;
+use qp_input::engine::OverlayActiveState;
 use qp_input::qkey::{
     canonicalize_binding_token, evdev_to_qnum, gdk_event_to_canonical, gdk_keyval_to_qnum,
 };
@@ -48,6 +52,53 @@ const SHAKE_DURATION: Duration = Duration::from_millis(2000);
 const SHAKE_AMPLITUDE_PX: f64 = 5.0;
 const SNAP_SAMPLE_CAP: usize = 512;
 const LETTERBOX_BG: gdk4::RGBA = gdk4::RGBA::new(0x0C as f32 / 255.0, 0x11 as f32 / 255.0, 0x20 as f32 / 255.0, 1.0);
+const EDGE_SCROLL_STRIP_COLOR: gdk4::RGBA = gdk4::RGBA::new(0.23, 0.56, 0.92, 0.18);
+const HUD_SPRITE_PAD: f64 = 6.0;
+/// Strictly above `GDK_PRIORITY_REDRAW (120)` so incoming DMABUFs land before PAINT of the
+/// same vblank, while staying below `GDK_PRIORITY_EVENTS (0)` so host input is never starved.
+const FRAME_DRAIN_PRIORITY_RAW: i32 = 115;
+const PUMP_IDLE_TICKS_BEFORE_SLEEP: u8 = 2;
+
+/// Computes up to 4 non-overlapping margin strips around `(rx, ry, rw, rh)` inside `(sw, sh)`,
+/// avoiding 100% overdraw behind the opaque guest video texture.
+pub(crate) fn compute_letterbox_strips(
+    sw: f32,
+    sh: f32,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+) -> ([Rect; 4], usize) {
+    let mut strips = [Rect::zero(); 4];
+    let mut count = 0usize;
+    if sw <= 0.0 || sh <= 0.0 {
+        return (strips, 0);
+    }
+    let vx0 = rx.clamp(0.0, sw);
+    let vy0 = ry.clamp(0.0, sh);
+    let vx1 = (rx + rw).clamp(0.0, sw);
+    let vy1 = (ry + rh).clamp(0.0, sh);
+    if vy0 > 0.0 {
+        strips[count] = Rect::new(0.0, 0.0, sw, vy0);
+        count += 1;
+    }
+    if vy1 < sh {
+        strips[count] = Rect::new(0.0, vy1, sw, sh - vy1);
+        count += 1;
+    }
+    let mid_h = vy1 - vy0;
+    if mid_h > 0.0 {
+        if vx0 > 0.0 {
+            strips[count] = Rect::new(0.0, vy0, vx0, mid_h);
+            count += 1;
+        }
+        if vx1 < sw {
+            strips[count] = Rect::new(vx1, vy0, sw - vx1, mid_h);
+            count += 1;
+        }
+    }
+    (strips, count)
+}
 
 pub(crate) fn compute_timing_percentiles(samples_us: &[u32]) -> (f64, f64, f64, f64, f64) {
     if samples_us.is_empty() {
@@ -84,6 +135,7 @@ mod imp {
         pub snap_fps: Cell<f64>,
         pub last_snap_at: Cell<Option<Instant>>,
         pub snap_dts_us: RefCell<Vec<u32>>,
+        pub download_scratch: RefCell<Vec<u8>>,
     }
 
     impl Default for GpuSurface {
@@ -105,6 +157,7 @@ mod imp {
                 snap_fps: Cell::new(0.0),
                 last_snap_at: Cell::new(None),
                 snap_dts_us: RefCell::new(Vec::with_capacity(SNAP_SAMPLE_CAP)),
+                download_scratch: RefCell::new(Vec::new()),
             }
         }
     }
@@ -195,9 +248,11 @@ mod imp {
                 )
             };
 
-            if rx > 0.0 || ry > 0.0 || rx + rw < sw as f32 || ry + rh < sh as f32 {
-                // Fill canvas and letterbox bands with the base dark tone only when exposed.
-                snapshot.append_color(&LETTERBOX_BG, &Rect::new(0.0, 0.0, sw as f32, sh as f32));
+            // Draw only the exposed letterbox/pillarbox margin strips outside the opaque video rect.
+            let (strips, strip_count) =
+                compute_letterbox_strips(sw as f32, sh as f32, rx, ry, rw, rh);
+            for strip in &strips[..strip_count] {
+                snapshot.append_color(&LETTERBOX_BG, strip);
             }
 
             // Use Linear instead of default Trilinear: GskGLRenderer generates a static
@@ -359,7 +414,15 @@ impl GpuSurface {
         }
     }
 
-    /// Reads the latest frame back into straight RGBA8888 bytes for screenshots or recording.
+    /// Releases the persistent recording download scratch buffer when recording stops.
+    pub fn release_download_scratch(&self) {
+        let mut scratch = self.imp().download_scratch.borrow_mut();
+        scratch.clear();
+        scratch.shrink_to_fit();
+    }
+
+    /// Reads the latest frame back into straight RGBA8888 bytes for screenshots or recording
+    /// using `gdk4::TextureDownloader` (direct GPU RGBA conversion, zero CPU BGRA->RGBA swap).
     pub fn download_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         let imp = self.imp();
         let tex = imp.texture.borrow().clone()?;
@@ -369,42 +432,88 @@ impl GpuSurface {
             return None;
         }
         let stride = (w as usize).checked_mul(4)?;
-        let mut buf = vec![0u8; stride.checked_mul(h as usize)?];
-        tex.download(&mut buf, stride);
-
-        // `gdk_texture_download` writes premultiplied BGRA (CAIRO_FORMAT_ARGB32 native endian).
-        // Swap B/R, force opaque alpha, and flip rows in-place to avoid allocating a second 11 MB buffer.
+        let total_bytes = stride.checked_mul(h as usize)?;
+        let mut dl = TextureDownloader::new(&tex);
+        dl.set_format(MemoryFormat::R8g8b8a8);
         let y0_top = imp.y0_top.get();
-        let h_usize = h as usize;
+        let mut out: Vec<u8> = Vec::with_capacity(total_bytes);
         if y0_top {
-            let half = h_usize / 2;
-            for row in 0..half {
-                let opp = h_usize - 1 - row;
-                let (top_half, bot_half) = buf.split_at_mut(opp * stride);
-                let top = &mut top_half[row * stride..(row + 1) * stride];
-                let bot = &mut bot_half[..stride];
-                top.swap_with_slice(bot);
+            // Reuse a persistent scratch buffer across recorded frames and copy rows flipped
+            // in one linear pass without zero-initializing or swapping B/R on the CPU.
+            let mut scratch = imp.download_scratch.borrow_mut();
+            if scratch.capacity() < total_bytes {
+                scratch.clear();
+                scratch.reserve(total_bytes);
+            }
+            // SAFETY: `scratch` has capacity >= `total_bytes` and `gdk_texture_downloader_download_into`
+            // writes all `h * stride == total_bytes` bytes before we read them.
+            unsafe {
+                scratch.set_len(total_bytes);
+                gdk4::ffi::gdk_texture_downloader_download_into(
+                    dl.to_glib_none().0,
+                    scratch.as_mut_ptr(),
+                    stride,
+                );
+            }
+            let h_usize = h as usize;
+            for row in 0..h_usize {
+                let src_row = h_usize - 1 - row;
+                let start = src_row * stride;
+                out.extend_from_slice(&scratch[start..start + stride]);
+            }
+        } else {
+            // SAFETY: `out` has capacity >= `total_bytes` and `gdk_texture_downloader_download_into`
+            // populates all `total_bytes` straight RGBA8888 bytes directly.
+            unsafe {
+                out.set_len(total_bytes);
+                gdk4::ffi::gdk_texture_downloader_download_into(
+                    dl.to_glib_none().0,
+                    out.as_mut_ptr(),
+                    stride,
+                );
             }
         }
-        for px in buf.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
-        Some((w as u32, h as u32, buf))
+        Some((w as u32, h as u32, out))
     }
 }
 
 mod hud_imp {
     use super::*;
 
+    #[derive(Clone, Copy)]
+    pub(super) enum HudSpritePart {
+        Full,
+        AimMain,
+        AimFire,
+        AimFreeLook,
+        MobaSkillMain,
+        MobaSkillCancel,
+        MobaDPadLine,
+        EdgeScrollPill,
+    }
+
+    pub(super) struct CachedHudSprite {
+        pub control_idx: usize,
+        pub part: HudSpritePart,
+        pub rect: Rect,
+        pub px_w: i32,
+        pub px_h: i32,
+        pub origin_x: f64,
+        pub origin_y: f64,
+        pub inactive_tex: Option<Texture>,
+        pub active_tex: Option<Texture>,
+        pub aim_locked_tex: Option<Texture>,
+    }
+
     #[derive(Default)]
     pub struct HudOverlay {
         pub(super) overlay_state: RefCell<Option<Rc<RefCell<OverlayRenderState>>>>,
         pub surface_ref: RefCell<Option<GpuSurface>>,
-        pub cached_tex: RefCell<Option<Texture>>,
+        sprites: RefCell<Vec<CachedHudSprite>>,
+        static_color_rects: RefCell<Vec<(Rect, gdk4::RGBA)>>,
         pub cached_key: Cell<(i32, i32, i32, u32, u32, u8, bool)>,
         pub cached_scale: Cell<f64>,
-        pub dirty: Cell<bool>,
+        pub layout_dirty: Cell<bool>,
         pub surface_scale_signal: RefCell<Option<(gdk4::Surface, glib::SignalHandlerId)>>,
     }
 
@@ -463,10 +572,9 @@ mod hud_imp {
                 || ov.scheme.controls.is_empty()
             {
                 drop(ov);
-                if self.cached_tex.borrow().is_some() {
-                    self.cached_tex.replace(None);
-                }
-                self.dirty.set(false);
+                self.sprites.borrow_mut().clear();
+                self.static_color_rects.borrow_mut().clear();
+                self.layout_dirty.set(false);
                 return;
             }
 
@@ -499,45 +607,97 @@ mod hud_imp {
                 vp.stretch_to_fill,
             );
 
-            let needs_raster = self.dirty.get()
-                || self.cached_key.get() != key
-                || self.cached_tex.borrow().is_none();
-            if needs_raster {
-                if let Ok(img) = cairo::ImageSurface::create(cairo::Format::ARgb32, px_w, px_h)
-                {
-                    if let Ok(cr) = Context::new(&img) {
-                        cr.scale(px_w as f64 / w as f64, px_h as f64 / h as f64);
-                        draw_keymapper_hud(&cr, &vp, &ov);
-                        drop(cr);
-                        img.flush();
-                        let stride = img.stride() as usize;
-                        if let Ok(data) = img.take_data() {
-                            let bytes = glib::Bytes::from_owned(data);
-                            let tex = MemoryTexture::new(
-                                px_w,
-                                px_h,
-                                MemoryFormat::B8g8r8a8Premultiplied,
-                                &bytes,
-                                stride,
-                            );
-                            self.cached_tex.replace(Some(tex.upcast::<Texture>()));
-                            self.cached_key.set(key);
-                            self.dirty.set(false);
+            if self.layout_dirty.get() || self.cached_key.get() != key {
+                let (new_sprites, new_rects) =
+                    build_hud_sprites(w as f64, h as f64, scale, &vp, &ov.scheme);
+                *self.sprites.borrow_mut() = new_sprites;
+                *self.static_color_rects.borrow_mut() = new_rects;
+                self.cached_key.set(key);
+                self.layout_dirty.set(false);
+            }
+
+            let opacity = ov.opacity.clamp(0.0, 1.0) as f64;
+            let aim_locked = ov.aim_locked;
+            let pushed_opacity = opacity < 0.999;
+            if pushed_opacity {
+                snapshot.push_opacity(opacity);
+            }
+
+            for (rect, color) in self.static_color_rects.borrow().iter() {
+                snapshot.append_color(color, rect);
+            }
+
+            let mut sprites = self.sprites.borrow_mut();
+            for sprite in sprites.iter_mut() {
+                let Some(item) = ov.scheme.controls.get(sprite.control_idx) else {
+                    continue;
+                };
+                let active = ov.active_state.is_active(sprite.control_idx);
+                let tex_ref: Option<&Texture> = match sprite.part {
+                    HudSpritePart::MobaDPadLine => {
+                        if !active {
+                            None
+                        } else {
+                            if sprite.active_tex.is_none() {
+                                sprite.active_tex = rasterize_hud_sprite_part(
+                                    sprite,
+                                    scale,
+                                    &vp,
+                                    item,
+                                    true,
+                                    aim_locked,
+                                );
+                            }
+                            sprite.active_tex.as_ref()
                         }
                     }
+                    HudSpritePart::MobaSkillCancel => sprite.inactive_tex.as_ref(),
+                    HudSpritePart::AimMain => {
+                        if aim_locked {
+                            if sprite.aim_locked_tex.is_none() {
+                                sprite.aim_locked_tex = rasterize_hud_sprite_part(
+                                    sprite, scale, &vp, item, true, true,
+                                );
+                            }
+                            sprite.aim_locked_tex.as_ref()
+                        } else if active {
+                            if sprite.active_tex.is_none() {
+                                sprite.active_tex = rasterize_hud_sprite_part(
+                                    sprite, scale, &vp, item, true, false,
+                                );
+                            }
+                            sprite.active_tex.as_ref()
+                        } else {
+                            sprite.inactive_tex.as_ref()
+                        }
+                    }
+                    _ => {
+                        if active {
+                            if sprite.active_tex.is_none() {
+                                sprite.active_tex = rasterize_hud_sprite_part(
+                                    sprite,
+                                    scale,
+                                    &vp,
+                                    item,
+                                    true,
+                                    aim_locked,
+                                );
+                            }
+                            sprite.active_tex.as_ref()
+                        } else {
+                            sprite.inactive_tex.as_ref()
+                        }
+                    }
+                };
+                if let Some(tex) = tex_ref {
+                    snapshot.append_texture(tex, &sprite.rect);
                 }
             }
-            let opacity = ov.opacity.clamp(0.0, 1.0) as f64;
+            drop(sprites);
             drop(ov);
 
-            if let Some(tex) = self.cached_tex.borrow().as_ref() {
-                if opacity < 0.999 {
-                    snapshot.push_opacity(opacity);
-                    snapshot.append_texture(tex, &Rect::new(0.0, 0.0, w as f32, h as f32));
-                    snapshot.pop();
-                } else {
-                    snapshot.append_texture(tex, &Rect::new(0.0, 0.0, w as f32, h as f32));
-                }
+            if pushed_opacity {
+                snapshot.pop();
             }
         }
     }
@@ -559,17 +719,24 @@ impl HudOverlay {
         let imp = obj.imp();
         imp.overlay_state.replace(Some(overlay_state));
         imp.surface_ref.replace(Some(surface));
-        imp.dirty.set(true);
+        imp.layout_dirty.set(true);
         obj
     }
 
+    /// Marks the control layout dirty (scheme change, resize, DPI scale, orientation).
     pub fn mark_dirty(&self) {
-        self.imp().dirty.set(true);
+        self.imp().layout_dirty.set(true);
+        self.queue_draw();
+    }
+
+    /// Repaints active-control highlights using cached per-control sprites without reallocating
+    /// or re-rasterizing the full viewport.
+    pub fn mark_active_dirty(&self) {
         self.queue_draw();
     }
 }
 
-const DMABUF_CACHE_CAPACITY: usize = 8;
+const DMABUF_CACHE_CAPACITY: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct DmabufFormatKey {
@@ -867,7 +1034,7 @@ struct OverlayRenderState {
     editor_open: bool,
     has_active_profile: bool,
     opacity: f32,
-    active_ids: Vec<String>,
+    active_state: OverlayActiveState,
     aim_locked: bool,
 }
 
@@ -904,6 +1071,8 @@ pub struct GuestViewport {
     cached_rec_fps: Rc<Cell<u32>>,
     eco_frame_interval: Rc<Cell<Option<Duration>>>,
     eco_timer_armed: Rc<Cell<bool>>,
+    pump_tick_active: Rc<Cell<bool>>,
+    pump_idle_ticks: Rc<Cell<u8>>,
     pump_state: Rc<RefCell<Option<AppState>>>,
     last_presented_at: Rc<Cell<Option<Instant>>>,
     dmabuf_importer: Rc<RefCell<DmabufImporter>>,
@@ -972,7 +1141,7 @@ impl GuestViewport {
             editor_open: false,
             has_active_profile: has_prof,
             opacity: ov_op,
-            active_ids: Vec::new(),
+            active_state: OverlayActiveState::default(),
             aim_locked: false,
         }));
 
@@ -1145,6 +1314,8 @@ impl GuestViewport {
             cached_rec_fps,
             eco_frame_interval: Rc::new(Cell::new(None)),
             eco_timer_armed: Rc::new(Cell::new(false)),
+            pump_tick_active: Rc::new(Cell::new(false)),
+            pump_idle_ticks: Rc::new(Cell::new(0)),
             pump_state: Rc::new(RefCell::new(None)),
             last_presented_at: Rc::new(Cell::new(None)),
             dmabuf_importer: Rc::new(RefCell::new(DmabufImporter::default())),
@@ -1185,6 +1356,47 @@ impl GuestViewport {
         self.drain_event_driven();
     }
 
+    fn ensure_pump_tick_callback(&self) {
+        if self.pump_tick_active.replace(true) {
+            return;
+        }
+        self.pump_idle_ticks.set(0);
+        let vp = self.clone();
+        self.surface.add_tick_callback(move |_, _| {
+            let Some(state) = vp.pump_state.borrow().clone() else {
+                vp.pump_tick_active.set(false);
+                return glib::ControlFlow::Break;
+            };
+            let Some(mb) = vp.cached_mailbox.borrow().clone() else {
+                vp.pump_tick_active.set(false);
+                return glib::ControlFlow::Break;
+            };
+            if vp.eco_frame_interval.get().is_some() {
+                vp.pump_tick_active.set(false);
+                vp.drain_event_driven();
+                return glib::ControlFlow::Break;
+            }
+            if mb.has_pending() {
+                vp.pump_idle_ticks.set(0);
+                vp.drain_once(&state, &mb);
+                return glib::ControlFlow::Continue;
+            }
+            let idle = vp.pump_idle_ticks.get().saturating_add(1);
+            if idle >= PUMP_IDLE_TICKS_BEFORE_SLEEP {
+                if mb.arm_waker() {
+                    vp.pump_tick_active.set(false);
+                    vp.pump_idle_ticks.set(0);
+                    return glib::ControlFlow::Break;
+                }
+                vp.pump_idle_ticks.set(0);
+                vp.drain_once(&state, &mb);
+            } else {
+                vp.pump_idle_ticks.set(idle);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     fn drain_event_driven(&self) {
         let Some(state) = self.pump_state.borrow().clone() else {
             return;
@@ -1211,10 +1423,19 @@ impl GuestViewport {
             }
         }
         self.drain_once(&state, &mb);
+        if self.surface.is_mapped() && self.eco_frame_interval.get().is_none() {
+            // While mapped and active, drain inside GdkFrameClock::UPDATE strictly before PAINT
+            // of the same vblank (zero missed frames and zero paint starvation at 240-1000 Hz).
+            self.ensure_pump_tick_callback();
+            return;
+        }
         if mb.arm_waker() {
             return;
         }
-        // Yield strictly below GDK_PRIORITY_REDRAW (120) so paint and input always complete first.
+        if self.eco_frame_interval.get().is_some() {
+            self.drain_event_driven();
+            return;
+        }
         let vp = self.clone();
         glib::idle_add_local_full(glib::Priority::from(125), move || {
             vp.drain_event_driven();
@@ -1271,7 +1492,9 @@ impl GuestViewport {
         self.expect_hw_gl.set(hw_gl);
         self.cached_rec_fps.set(rec_fps.clamp(15, 60));
         self.cached_graphics_ready.set(graphics_ready);
-        self.cached_recording.set(recording);
+        if self.cached_recording.replace(recording) && !recording {
+            self.surface.release_download_scratch();
+        }
         self.cached_metrics.replace(metrics);
 
         if mailbox_changed {
@@ -1315,7 +1538,9 @@ impl GuestViewport {
                     if !waker_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         let flag = Arc::clone(&waker_flag);
                         let surf = surf_weak.clone();
-                        main_ctx.invoke_with_priority(glib::Priority::from(125), move || {
+                        main_ctx.invoke_with_priority(
+                            glib::Priority::from(FRAME_DRAIN_PRIORITY_RAW),
+                            move || {
                             flag.store(false, std::sync::atomic::Ordering::Release);
                             if let Some(widget) = surf.upgrade() {
                                 widget.invoke_wake();
@@ -1356,7 +1581,9 @@ impl GuestViewport {
 
     /// Drains the latest frame from the mailbox on demand (event-driven, zero empty-tick polling).
     fn drain_once(&self, state: &AppState, mb: &FrameMailbox) {
-        self.pointer_lock.dispatch_pending();
+        if self.effective_aim_lock.get() && !self.pointer_lock.is_evdev_active() {
+            self.pointer_lock.dispatch_pending();
+        }
 
         let drained = mb.take();
         let dropped_total = mb.dropped_count();
@@ -1587,12 +1814,15 @@ impl GuestViewport {
                             .and_then(|run| run.recording.as_ref().map(|r| r.frame_tx.clone()))
                     };
                     if let Some(tx) = rec_tx {
-                        if let Some(rgba) = self.capture_rgba() {
-                            let _ = tx.try_send(rgba);
-                            self.last_rec_push.set(now);
+                        if !tx.is_full() {
+                            if let Some(rgba) = self.capture_rgba() {
+                                let _ = tx.try_send(rgba);
+                                self.last_rec_push.set(now);
+                            }
                         }
                     } else {
                         self.cached_recording.set(false);
+                        self.surface.release_download_scratch();
                     }
                 }
             }
@@ -1617,7 +1847,7 @@ impl GuestViewport {
                 self.apply_pointer_lock(locked_now);
                 self.sync_hud_visibility();
                 if self.overlay_state.borrow().visible {
-                    self.hud_overlay.mark_dirty();
+                    self.hud_overlay.mark_active_dirty();
                 }
             }
         }
@@ -1653,7 +1883,7 @@ impl GuestViewport {
         self.surface.clear_frame();
         self.sw_latest.replace(None);
         self.last_sent_vp.set(None);
-        self.overlay_state.borrow_mut().active_ids.clear();
+        self.overlay_state.borrow_mut().active_state = OverlayActiveState::default();
         self.has_received_frame.set(false);
         self.fps_window_start.set(Instant::now());
         self.current_fps.set(0.0);
@@ -1697,7 +1927,7 @@ impl GuestViewport {
         ov.has_active_profile = has_profile;
         if !has_profile {
             ov.aim_locked = false;
-            ov.active_ids.clear();
+            ov.active_state = OverlayActiveState::default();
         }
         drop(ov);
         if !has_profile && self.effective_aim_lock.get() {
@@ -1729,7 +1959,7 @@ impl GuestViewport {
     pub fn set_aim_locked(&self, locked: bool) {
         self.overlay_state.borrow_mut().aim_locked = locked;
         self.apply_pointer_lock(locked);
-        self.hud_overlay.mark_dirty();
+        self.hud_overlay.mark_active_dirty();
     }
 
     pub fn is_aim_locked(&self) -> bool {
@@ -1817,36 +2047,31 @@ impl GuestViewport {
                 }
                 return;
             }
-            let snap = handle.overlay_snapshot();
+            let active_snap = handle.overlay_active_state();
             self.last_overlay_version.set(ov_ver);
             self.last_overlay_st_locked.set(st_locked);
-            desired_lock = if snap.has_active_profile {
-                desired_lock | snap.aim_locked
+            desired_lock = if active_snap.has_active_profile {
+                desired_lock | active_snap.aim_locked
             } else {
                 false
             };
             let mut ov = self.overlay_state.borrow_mut();
-            let active_changed = !ov
-                .active_ids
-                .iter()
-                .map(String::as_str)
-                .eq(snap.controls.iter().filter(|c| c.active).map(|c| c.id.as_str()));
-            let mode_changed =
-                ov.aim_locked != desired_lock || ov.has_active_profile != snap.has_active_profile;
+            let active_changed = ov.active_state.active_mask_lo != active_snap.active_mask_lo
+                || ov.active_state.active_mask_hi != active_snap.active_mask_hi
+                || ov.active_state.active_extra != active_snap.active_extra;
+            let mode_changed = ov.aim_locked != desired_lock
+                || ov.has_active_profile != active_snap.has_active_profile;
             if active_changed || mode_changed {
                 if active_changed {
-                    ov.active_ids.clear();
-                    ov.active_ids.extend(
-                        snap.controls
-                            .iter()
-                            .filter(|c| c.active)
-                            .map(|c| c.id.clone()),
-                    );
+                    ov.active_state = active_snap.clone();
+                } else {
+                    ov.active_state.has_active_profile = active_snap.has_active_profile;
+                    ov.active_state.aim_locked = active_snap.aim_locked;
+                    ov.active_state.aim_suspended = active_snap.aim_suspended;
                 }
                 ov.aim_locked = desired_lock;
-                ov.has_active_profile = snap.has_active_profile;
-                // Skip full-viewport Cairo redraws when the overlay is hidden or while aim-locked
-                // in active FPS combat (key presses/shooting fire dozens of times per second).
+                ov.has_active_profile = active_snap.has_active_profile;
+                // Redraws reuse cached per-control Cairo textures without full-viewport rasterization.
                 let should_redraw = ov.visible
                     && ov.opacity > 0.01
                     && (mode_changed || !desired_lock);
@@ -1855,7 +2080,7 @@ impl GuestViewport {
                     self.sync_hud_visibility();
                 }
                 if should_redraw {
-                    self.hud_overlay.mark_dirty();
+                    self.hud_overlay.mark_active_dirty();
                 }
             }
         } else if self.last_overlay_st_locked.replace(st_locked) == st_locked {
@@ -2026,15 +2251,19 @@ fn wire_input_controllers(
             let Some(ref handle) = *h_press.borrow() else {
                 return glib::Propagation::Proceed;
             };
-            pl_press.dispatch_pending();
+            if pl_press.has_lock_request() && !pl_press.is_evdev_active() {
+                pl_press.dispatch_pending();
+            }
             let raw = keyval.into_glib();
             let phys_qnum = evdev_to_qnum(keycode.saturating_sub(8));
             let Some(canonical) = gdk_event_to_canonical(keycode, raw) else {
                 return glib::Propagation::Proceed;
             };
-            let key_name = canonical.to_string();
             let qcode = phys_qnum.or_else(|| gdk_keyval_to_qnum(raw));
-            let _ = handle.send(HostInputEvent::KeyDown { key: key_name, qcode });
+            let _ = handle.send(HostInputEvent::KeyDownCow {
+                key: Cow::Borrowed(canonical),
+                qcode,
+            });
             glib::Propagation::Stop
         });
     }
@@ -2050,15 +2279,19 @@ fn wire_input_controllers(
             let Some(ref handle) = *h_rel.borrow() else {
                 return;
             };
-            pl_rel.dispatch_pending();
+            if pl_rel.has_lock_request() && !pl_rel.is_evdev_active() {
+                pl_rel.dispatch_pending();
+            }
             let raw = keyval.into_glib();
             let phys_qnum = evdev_to_qnum(keycode.saturating_sub(8));
             let Some(canonical) = gdk_event_to_canonical(keycode, raw) else {
                 return;
             };
-            let key_name = canonical.to_string();
             let qcode = phys_qnum.or_else(|| gdk_keyval_to_qnum(raw));
-            let _ = handle.send(HostInputEvent::KeyUp { key: key_name, qcode });
+            let _ = handle.send(HostInputEvent::KeyUpCow {
+                key: Cow::Borrowed(canonical),
+                qcode,
+            });
         });
     }
     surface.add_controller(key_ctrl);
@@ -2095,8 +2328,10 @@ fn wire_input_controllers(
             let Some(button) = map_mouse_button(btn_ev.button()) else {
                 return glib::Propagation::Proceed;
             };
-            // Flush any queued relative motion before button transitions to preserve causal order.
-            pl_btn.dispatch_pending();
+            // Flush any queued Wayland relative motion before button transitions to preserve causal order.
+            if pl_btn.has_lock_request() && !pl_btn.is_evdev_active() {
+                pl_btn.dispatch_pending();
+            }
             let (x, y) = if pl_flag_btn.get() {
                 (0.0, 0.0)
             } else if let Some((ev_x, ev_y)) = event.position() {
@@ -2313,122 +2548,496 @@ fn map_mouse_button(button: u32) -> Option<HostMouseButton> {
     }
 }
 
-fn draw_keymapper_hud(cr: &Context, vp: &ViewportGeometry, st: &OverlayRenderState) {
-    if st.editor_open || !st.visible || !st.has_active_profile || st.scheme.controls.is_empty() {
-        return;
+#[derive(Clone, Copy)]
+struct BBox {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl BBox {
+    fn empty() -> Self {
+        Self {
+            x0: f64::INFINITY,
+            y0: f64::INFINITY,
+            x1: f64::NEG_INFINITY,
+            y1: f64::NEG_INFINITY,
+        }
     }
+
+    fn is_empty(&self) -> bool {
+        !(self.x0.is_finite() && self.y0.is_finite() && self.x1 > self.x0 && self.y1 > self.y0)
+    }
+
+    fn include_rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        self.x0 = self.x0.min(x0);
+        self.y0 = self.y0.min(y0);
+        self.x1 = self.x1.max(x1);
+        self.y1 = self.y1.max(y1);
+    }
+
+    fn include_circle(&mut self, cx: f64, cy: f64, r: f64) {
+        self.include_rect(cx - r, cy - r, cx + r, cy + r);
+    }
+
+    fn include_pill(&mut self, cr: Option<&Context>, cx: f64, cy: f64, text: &str, compact: bool) {
+        let (w, h) = measure_pill_dims(cr, text, compact);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        // Account for the 1.5 px matte keycap lip beneath the pill.
+        self.include_rect(cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5 + 2.0);
+    }
+
+    fn include_segment(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, margin: f64) {
+        self.include_rect(
+            x1.min(x2) - margin,
+            y1.min(y2) - margin,
+            x1.max(x2) + margin,
+            y1.max(y2) + margin,
+        );
+    }
+
+    fn padded_clamped(&self, pad: f64, max_w: f64, max_h: f64) -> Option<(f64, f64, f64, f64)> {
+        if self.is_empty() {
+            return None;
+        }
+        let x0 = (self.x0 - pad).clamp(0.0, max_w);
+        let y0 = (self.y0 - pad).clamp(0.0, max_h);
+        let x1 = (self.x1 + pad).clamp(0.0, max_w);
+        let y1 = (self.y1 + pad).clamp(0.0, max_h);
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+            None
+        } else {
+            Some((x0, y0, x1, y1))
+        }
+    }
+}
+
+fn measure_pill_dims(cr: Option<&Context>, text: &str, compact: bool) -> (f64, f64) {
+    if text.is_empty() {
+        return (0.0, 0.0);
+    }
+    let is_mouse = matches!(text, "LMB" | "RMB" | "MMB");
+    let icon_w = if is_mouse { 12.0 } else { 0.0 };
+    let pad_x = if compact { 6.0 } else { 8.0 };
+    let h = if compact { 20.0 } else { 24.0 };
+    let min_w = if compact { 22.0 } else { 28.0 };
+    let text_w = cr
+        .and_then(|c| {
+            c.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            c.set_font_size(if compact { 10.0 } else { 11.0 });
+            c.text_extents(text).ok().map(|e| e.width().max(e.x_advance()))
+        })
+        .unwrap_or_else(|| text.chars().count() as f64 * if compact { 7.5 } else { 8.5 });
+    let w = (text_w + icon_w + pad_x * 2.0).max(min_w);
+    (w, h)
+}
+
+type HudSpriteSpec = (hud_imp::HudSpritePart, (f64, f64, f64, f64));
+type HudColorRect = (Rect, gdk4::RGBA);
+
+fn collect_control_sprite_specs(
+    measure_cr: Option<&Context>,
+    vp: &ViewportGeometry,
+    item: &ControlItem,
+    max_w: f64,
+    max_h: f64,
+) -> (Vec<HudSpriteSpec>, Vec<HudColorRect>) {
+    use hud_imp::HudSpritePart;
+
+    let mut parts = Vec::new();
+    let mut color_rects = Vec::new();
+    let content = vp.content_rect();
+    if !item.overlay.visible || content.width <= 4.0 || content.height <= 4.0 {
+        return (parts, color_rects);
+    }
+    let ox = item.overlay.offset_x as f64;
+    let oy = item.overlay.offset_y as f64;
+    let mut push_bbox = |part: HudSpritePart, bb: BBox| {
+        if let Some(clamped) = bb.padded_clamped(HUD_SPRITE_PAD, max_w, max_h) {
+            parts.push((part, clamped));
+        }
+    };
+
+    match &item.kind {
+        ControlKind::Tap { anchor, keys } => {
+            let (x, y) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let mut bb = BBox::empty();
+            bb.include_pill(measure_cr, x + ox, y + oy, &first_key(keys), false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::RepeatedTap {
+            anchor,
+            keys,
+            count,
+            repeat_until_release,
+            ..
+        } => {
+            let (x, y) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let tag = if *repeat_until_release {
+                format!("{} ∞", first_key(keys))
+            } else {
+                format!("{} ×{count}", first_key(keys))
+            };
+            let mut bb = BBox::empty();
+            bb.include_pill(measure_cr, x + ox, y + oy, &tag, false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::DPad {
+            center,
+            radius,
+            keys,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(34.0);
+            let off = r * 0.68;
+            let mut bb = BBox::empty();
+            bb.include_circle(cx, cy, r);
+            bb.include_pill(measure_cr, cx, cy - off, &first_key(&keys.up), true);
+            bb.include_pill(measure_cr, cx, cy + off, &first_key(&keys.down), true);
+            bb.include_pill(measure_cr, cx - off, cy, &first_key(&keys.left), true);
+            bb.include_pill(measure_cr, cx + off, cy, &first_key(&keys.right), true);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::AimPanShoot {
+            anchor,
+            toggle_keys,
+            fire,
+            free_look,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let mut main_bb = BBox::empty();
+            main_bb.include_circle(cx, cy, 17.0);
+            main_bb.include_pill(
+                measure_cr,
+                cx + ox,
+                cy + 29.0 + oy,
+                &first_key(toggle_keys),
+                true,
+            );
+            push_bbox(HudSpritePart::AimMain, main_bb);
+            if let Some(f) = fire {
+                if f.enabled {
+                    if let Some(p) = f.anchor {
+                        let (fx, fy) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
+                        let mut fbb = BBox::empty();
+                        fbb.include_pill(measure_cr, fx, fy, &first_key(&f.keys), false);
+                        push_bbox(HudSpritePart::AimFire, fbb);
+                    }
+                }
+            }
+            if let Some(fl) = free_look {
+                if fl.enabled {
+                    if let Some(p) = fl.anchor {
+                        let (lx, ly) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
+                        let mut lbb = BBox::empty();
+                        lbb.include_pill(measure_cr, lx, ly, &first_key(&fl.keys), true);
+                        push_bbox(HudSpritePart::AimFreeLook, lbb);
+                    }
+                }
+            }
+        }
+        ControlKind::FreeLook {
+            anchor, hold_keys, ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let mut bb = BBox::empty();
+            bb.include_circle(cx, cy, 17.0);
+            bb.include_pill(
+                measure_cr,
+                cx + ox,
+                cy + 27.0 + oy,
+                &first_key(hold_keys),
+                true,
+            );
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::Swipe {
+            start, end, keys, ..
+        } => {
+            let (x1, y1) = vp.norm_to_surface_px(start.x as f64, start.y as f64);
+            let (x2, y2) = vp.norm_to_surface_px(
+                end.x.clamp(0.0, 100.0) as f64,
+                end.y.clamp(0.0, 100.0) as f64,
+            );
+            let mut bb = BBox::empty();
+            bb.include_segment(x1, y1, x2, y2, 10.0);
+            let label = first_key(keys);
+            if !label.is_empty() {
+                bb.include_pill(measure_cr, x2 + ox, y2 + oy, &label, false);
+            }
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::Zoom {
+            center,
+            spread_a,
+            spread_b,
+            keys_in,
+            keys_out,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let (ax, ay) = vp.norm_to_surface_px(spread_a.x as f64, spread_a.y as f64);
+            let (bx, by) = vp.norm_to_surface_px(spread_b.x as f64, spread_b.y as f64);
+            let label = format!("{} / {}", first_key(keys_in), first_key(keys_out));
+            let mut bb = BBox::empty();
+            bb.include_segment(cx, cy, ax, ay, 10.0);
+            bb.include_segment(cx, cy, bx, by, 10.0);
+            bb.include_pill(measure_cr, cx + ox, cy + oy, &label, false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::MobaDPad {
+            center,
+            radius,
+            hero_origin,
+            move_keys,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let (hx, hy) = vp.norm_to_surface_px(hero_origin.x as f64, hero_origin.y as f64);
+            let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(28.0);
+            let mut bb = BBox::empty();
+            bb.include_circle(cx, cy, r);
+            bb.include_pill(measure_cr, cx + ox, cy + oy, &first_key(move_keys), false);
+            push_bbox(HudSpritePart::Full, bb);
+            let mut line_bb = BBox::empty();
+            line_bb.include_segment(cx, cy, hx, hy, 4.0);
+            push_bbox(HudSpritePart::MobaDPadLine, line_bb);
+        }
+        ControlKind::MobaSkillPad {
+            anchor,
+            radius,
+            keys,
+            cancel,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(22.0);
+            let mut main_bb = BBox::empty();
+            main_bb.include_circle(cx, cy, r);
+            main_bb.include_pill(measure_cr, cx + ox, cy + oy, &first_key(keys), false);
+            push_bbox(HudSpritePart::MobaSkillMain, main_bb);
+            if let Some(cn) = cancel {
+                if cn.enabled {
+                    if let Some(p) = cn.anchor {
+                        let (kx, ky) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
+                        let mut cbb = BBox::empty();
+                        cbb.include_pill(measure_cr, kx, ky, &first_key(&cn.keys), true);
+                        push_bbox(HudSpritePart::MobaSkillCancel, cbb);
+                    }
+                }
+            }
+        }
+        ControlKind::Rotate {
+            center,
+            radius,
+            keys_cw,
+            keys_ccw,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(22.0);
+            let txt = format!("↻{} ↺{}", first_key(keys_cw), first_key(keys_ccw));
+            let mut bb = BBox::empty();
+            bb.include_circle(cx, cy, r);
+            bb.include_pill(measure_cr, cx + ox, cy + oy, &txt, false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::EdgeScroll {
+            center,
+            margin_x_pct,
+            margin_y_pct,
+            enabled,
+            ..
+        } => {
+            if !enabled {
+                return (parts, color_rects);
+            }
+            let mx = ((*margin_x_pct as f64 / 100.0) * content.width) as f32;
+            let my = ((*margin_y_pct as f64 / 100.0) * content.height) as f32;
+            let cx0 = content.x as f32;
+            let cy0 = content.y as f32;
+            let cw = content.width as f32;
+            let ch = content.height as f32;
+            if mx > 0.0 && ch > 0.0 {
+                color_rects.push((Rect::new(cx0, cy0, mx, ch), EDGE_SCROLL_STRIP_COLOR));
+                color_rects.push((Rect::new(cx0 + cw - mx, cy0, mx, ch), EDGE_SCROLL_STRIP_COLOR));
+            }
+            if my > 0.0 && cw > 0.0 {
+                color_rects.push((Rect::new(cx0, cy0, cw, my), EDGE_SCROLL_STRIP_COLOR));
+                color_rects.push((Rect::new(cx0, cy0 + ch - my, cw, my), EDGE_SCROLL_STRIP_COLOR));
+            }
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let mut bb = BBox::empty();
+            bb.include_pill(measure_cr, cx + ox, cy + oy, "EDGE", false);
+            push_bbox(HudSpritePart::EdgeScrollPill, bb);
+        }
+        ControlKind::Scroll { anchor, .. } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let mut bb = BBox::empty();
+            bb.include_pill(measure_cr, cx + ox, cy + oy + 34.0, "SCR", true);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::Tilt { anchor, keys, .. } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let txt = format!("{}/{}", first_key(&keys.left), first_key(&keys.right));
+            let mut bb = BBox::empty();
+            bb.include_circle(cx, cy, 20.0);
+            bb.include_pill(measure_cr, cx + ox, cy + oy, &txt, false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::Script { anchor, keys, .. } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let txt = format!("{{}} {}", first_key(keys));
+            let mut bb = BBox::empty();
+            bb.include_pill(measure_cr, cx + ox, cy + oy, &txt, false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+        ControlKind::GamepadBinding {
+            anchor,
+            gamepad_button,
+            ..
+        } => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let mut bb = BBox::empty();
+            bb.include_pill(measure_cr, cx + ox, cy + oy, &short_token(gamepad_button), false);
+            push_bbox(HudSpritePart::Full, bb);
+        }
+    }
+
+    (parts, color_rects)
+}
+
+fn draw_hud_control_part(
+    cr: &Context,
+    vp: &ViewportGeometry,
+    item: &ControlItem,
+    part: hud_imp::HudSpritePart,
+    active: bool,
+    aim_locked: bool,
+) {
+    use hud_imp::HudSpritePart;
+
     let alpha = 1.0;
     let content = vp.content_rect();
     if content.width <= 4.0 || content.height <= 4.0 {
         return;
     }
+    let ox = item.overlay.offset_x as f64;
+    let oy = item.overlay.offset_y as f64;
 
-    for item in &st.scheme.controls {
-        if !item.overlay.visible {
-            continue;
+    match (&item.kind, part) {
+        (ControlKind::Tap { anchor, keys }, _) => {
+            let (x, y) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            draw_pill(cr, x + ox, y + oy, &first_key(keys), active, alpha);
         }
-        let active = st.active_ids.iter().any(|id| id == &item.id);
-        let ox = item.overlay.offset_x as f64;
-        let oy = item.overlay.offset_y as f64;
-
-        match &item.kind {
-            ControlKind::Tap { anchor, keys } => {
-                let (x, y) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                draw_pill(cr, x + ox, y + oy, &first_key(keys), active, alpha);
-            }
+        (
             ControlKind::RepeatedTap {
                 anchor,
                 keys,
                 count,
                 repeat_until_release,
                 ..
-            } => {
-                let (x, y) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                let tag = if *repeat_until_release {
-                    format!("{} ∞", first_key(keys))
-                } else {
-                    format!("{} ×{count}", first_key(keys))
-                };
-                draw_pill(cr, x + ox, y + oy, &tag, active, alpha);
-            }
+            },
+            _,
+        ) => {
+            let (x, y) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let tag = if *repeat_until_release {
+                format!("{} ∞", first_key(keys))
+            } else {
+                format!("{} ×{count}", first_key(keys))
+            };
+            draw_pill(cr, x + ox, y + oy, &tag, active, alpha);
+        }
+        (
             ControlKind::DPad {
                 center,
                 radius,
                 keys,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
-                let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(34.0);
-                draw_dpad_compass(cr, cx, cy, r, active, alpha);
-                let off = r * 0.68;
-                draw_pill_compact(cr, cx, cy - off, &first_key(&keys.up), active, alpha);
-                draw_pill_compact(cr, cx, cy + off, &first_key(&keys.down), active, alpha);
-                draw_pill_compact(cr, cx - off, cy, &first_key(&keys.left), active, alpha);
-                draw_pill_compact(cr, cx + off, cy, &first_key(&keys.right), active, alpha);
-            }
+            },
+            _,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(34.0);
+            draw_dpad_compass(cr, cx, cy, r, active, alpha);
+            let off = r * 0.68;
+            draw_pill_compact(cr, cx, cy - off, &first_key(&keys.up), active, alpha);
+            draw_pill_compact(cr, cx, cy + off, &first_key(&keys.down), active, alpha);
+            draw_pill_compact(cr, cx - off, cy, &first_key(&keys.left), active, alpha);
+            draw_pill_compact(cr, cx + off, cy, &first_key(&keys.right), active, alpha);
+        }
+        (
             ControlKind::AimPanShoot {
                 anchor,
                 toggle_keys,
-                fire,
-                free_look,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                draw_reticle(cr, cx, cy, 17.0, active || st.aim_locked, alpha);
-                draw_pill_compact(
-                    cr,
-                    cx + ox,
-                    cy + 29.0 + oy,
-                    &first_key(toggle_keys),
-                    st.aim_locked,
-                    alpha,
-                );
-                if let Some(f) = fire {
-                    if f.enabled {
-                        if let Some(p) = f.anchor {
-                            let (fx, fy) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
-                            draw_pill_accent(
-                                cr,
-                                fx,
-                                fy,
-                                &first_key(&f.keys),
-                                active,
-                                (0.91, 0.60, 0.16),
-                                alpha,
-                            );
-                        }
-                    }
-                }
-                if let Some(fl) = free_look {
-                    if fl.enabled {
-                        if let Some(p) = fl.anchor {
-                            let (lx, ly) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
-                            draw_pill_compact(cr, lx, ly, &first_key(&fl.keys), active, alpha);
-                        }
-                    }
+            },
+            HudSpritePart::AimMain,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            draw_reticle(cr, cx, cy, 17.0, active || aim_locked, alpha);
+            draw_pill_compact(
+                cr,
+                cx + ox,
+                cy + 29.0 + oy,
+                &first_key(toggle_keys),
+                aim_locked,
+                alpha,
+            );
+        }
+        (ControlKind::AimPanShoot { fire: Some(f), .. }, HudSpritePart::AimFire) => {
+            if f.enabled {
+                if let Some(p) = f.anchor {
+                    let (fx, fy) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
+                    draw_pill_accent(
+                        cr,
+                        fx,
+                        fy,
+                        &first_key(&f.keys),
+                        active,
+                        (0.91, 0.60, 0.16),
+                        alpha,
+                    );
                 }
             }
-            ControlKind::FreeLook {
-                anchor, hold_keys, ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                draw_ring(cr, cx, cy, 17.0, active, alpha, true);
-                draw_pill_compact(cr, cx + ox, cy + 27.0 + oy, &first_key(hold_keys), active, alpha);
-            }
-            ControlKind::Swipe {
-                start, end, keys, ..
-            } => {
-                let (x1, y1) = vp.norm_to_surface_px(start.x as f64, start.y as f64);
-                let (x2, y2) = vp.norm_to_surface_px(
-                    end.x.clamp(0.0, 100.0) as f64,
-                    end.y.clamp(0.0, 100.0) as f64,
-                );
-                draw_arrow(cr, x1, y1, x2, y2, active, alpha);
-                let label = first_key(keys);
-                if !label.is_empty() {
-                    draw_pill(cr, x2 + ox, y2 + oy, &label, active, alpha);
+        }
+        (
+            ControlKind::AimPanShoot {
+                free_look: Some(fl),
+                ..
+            },
+            HudSpritePart::AimFreeLook,
+        ) => {
+            if fl.enabled {
+                if let Some(p) = fl.anchor {
+                    let (lx, ly) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
+                    draw_pill_compact(cr, lx, ly, &first_key(&fl.keys), active, alpha);
                 }
             }
+        }
+        (ControlKind::FreeLook { anchor, hold_keys, .. }, _) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            draw_ring(cr, cx, cy, 17.0, active, alpha, true);
+            draw_pill_compact(cr, cx + ox, cy + 27.0 + oy, &first_key(hold_keys), active, alpha);
+        }
+        (ControlKind::Swipe { start, end, keys, .. }, _) => {
+            let (x1, y1) = vp.norm_to_surface_px(start.x as f64, start.y as f64);
+            let (x2, y2) = vp.norm_to_surface_px(
+                end.x.clamp(0.0, 100.0) as f64,
+                end.y.clamp(0.0, 100.0) as f64,
+            );
+            draw_arrow(cr, x1, y1, x2, y2, active, alpha);
+            let label = first_key(keys);
+            if !label.is_empty() {
+                draw_pill(cr, x2 + ox, y2 + oy, &label, active, alpha);
+            }
+        }
+        (
             ControlKind::Zoom {
                 center,
                 spread_a,
@@ -2436,111 +3045,196 @@ fn draw_keymapper_hud(cr: &Context, vp: &ViewportGeometry, st: &OverlayRenderSta
                 keys_in,
                 keys_out,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
-                let (ax, ay) = vp.norm_to_surface_px(spread_a.x as f64, spread_a.y as f64);
-                let (bx, by) = vp.norm_to_surface_px(spread_b.x as f64, spread_b.y as f64);
-                draw_arrow(cr, cx, cy, ax, ay, active, alpha * 0.80);
-                draw_arrow(cr, cx, cy, bx, by, active, alpha * 0.80);
-                let label = format!("{} / {}", first_key(keys_in), first_key(keys_out));
-                draw_pill(cr, cx + ox, cy + oy, &label, active, alpha);
-            }
+            },
+            _,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let (ax, ay) = vp.norm_to_surface_px(spread_a.x as f64, spread_a.y as f64);
+            let (bx, by) = vp.norm_to_surface_px(spread_b.x as f64, spread_b.y as f64);
+            draw_arrow(cr, cx, cy, ax, ay, active, alpha * 0.80);
+            draw_arrow(cr, cx, cy, bx, by, active, alpha * 0.80);
+            let label = format!("{} / {}", first_key(keys_in), first_key(keys_out));
+            draw_pill(cr, cx + ox, cy + oy, &label, active, alpha);
+        }
+        (
+            ControlKind::MobaDPad {
+                center,
+                hero_origin,
+                ..
+            },
+            HudSpritePart::MobaDPadLine,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let (hx, hy) = vp.norm_to_surface_px(hero_origin.x as f64, hero_origin.y as f64);
+            draw_dashed_line(cr, cx, cy, hx, hy, alpha * 0.45);
+        }
+        (
             ControlKind::MobaDPad {
                 center,
                 radius,
-                hero_origin,
                 move_keys,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
-                let (hx, hy) = vp.norm_to_surface_px(hero_origin.x as f64, hero_origin.y as f64);
-                let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(28.0);
-                draw_dpad_compass(cr, cx, cy, r, active, alpha);
-                if active {
-                    draw_dashed_line(cr, cx, cy, hx, hy, alpha * 0.45);
-                }
-                draw_pill(cr, cx + ox, cy + oy, &first_key(move_keys), active, alpha);
-            }
+            },
+            _,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let r = ((*radius as f64 / 100.0) * content.width.min(content.height)).max(28.0);
+            draw_dpad_compass(cr, cx, cy, r, active, alpha);
+            draw_pill(cr, cx + ox, cy + oy, &first_key(move_keys), active, alpha);
+        }
+        (
             ControlKind::MobaSkillPad {
                 anchor,
                 radius,
                 keys,
-                cancel,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                let r = (*radius as f64 / 100.0) * content.width.min(content.height);
-                draw_ring(cr, cx, cy, r.max(22.0), active, alpha, true);
-                draw_pill(cr, cx + ox, cy + oy, &first_key(keys), active, alpha);
-                if let Some(cn) = cancel {
-                    if cn.enabled {
-                        if let Some(p) = cn.anchor {
-                            let (kx, ky) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
-                            draw_pill_compact(cr, kx, ky, &first_key(&cn.keys), false, alpha * 0.85);
-                        }
-                    }
+            },
+            HudSpritePart::MobaSkillMain,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let r = (*radius as f64 / 100.0) * content.width.min(content.height);
+            draw_ring(cr, cx, cy, r.max(22.0), active, alpha, true);
+            draw_pill(cr, cx + ox, cy + oy, &first_key(keys), active, alpha);
+        }
+        (ControlKind::MobaSkillPad { cancel: Some(cn), .. }, HudSpritePart::MobaSkillCancel) => {
+            if cn.enabled {
+                if let Some(p) = cn.anchor {
+                    let (kx, ky) = vp.norm_to_surface_px(p.x as f64, p.y as f64);
+                    draw_pill_compact(cr, kx, ky, &first_key(&cn.keys), false, alpha * 0.85);
                 }
             }
+        }
+        (
             ControlKind::Rotate {
                 center,
                 radius,
                 keys_cw,
                 keys_ccw,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
-                let r = (*radius as f64 / 100.0) * content.width.min(content.height);
-                draw_ring(cr, cx, cy, r.max(22.0), active, alpha, true);
-                let txt = format!("↻{} ↺{}", first_key(keys_cw), first_key(keys_ccw));
-                draw_pill(cr, cx + ox, cy + oy, &txt, active, alpha);
-            }
-            ControlKind::EdgeScroll {
-                center,
-                margin_x_pct,
-                margin_y_pct,
-                enabled,
-                ..
-            } => {
-                if !enabled {
-                    continue;
-                }
-                let mx = (*margin_x_pct as f64 / 100.0) * content.width;
-                let my = (*margin_y_pct as f64 / 100.0) * content.height;
-                cr.new_path();
-                cr.set_source_rgba(0.23, 0.56, 0.92, 0.18 * alpha);
-                cr.rectangle(content.x, content.y, mx, content.height);
-                cr.rectangle(content.x + content.width - mx, content.y, mx, content.height);
-                cr.rectangle(content.x, content.y, content.width, my);
-                cr.rectangle(content.x, content.y + content.height - my, content.width, my);
-                let _ = cr.fill();
-                let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
-                draw_pill(cr, cx + ox, cy + oy, "EDGE", active, alpha);
-            }
-            ControlKind::Scroll { anchor, .. } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                draw_pill_compact(cr, cx + ox, cy + oy + 34.0, "SCR", active, alpha);
-            }
-            ControlKind::Tilt { anchor, keys, .. } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                draw_ring(cr, cx, cy, 20.0, active, alpha, true);
-                let txt = format!("{}/{}", first_key(&keys.left), first_key(&keys.right));
-                draw_pill(cr, cx + ox, cy + oy, &txt, active, alpha);
-            }
-            ControlKind::Script { anchor, keys, .. } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                let txt = format!("{{}} {}", first_key(keys));
-                draw_pill(cr, cx + ox, cy + oy, &txt, active, alpha);
-            }
+            },
+            _,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            let r = (*radius as f64 / 100.0) * content.width.min(content.height);
+            draw_ring(cr, cx, cy, r.max(22.0), active, alpha, true);
+            let txt = format!("↻{} ↺{}", first_key(keys_cw), first_key(keys_ccw));
+            draw_pill(cr, cx + ox, cy + oy, &txt, active, alpha);
+        }
+        (ControlKind::EdgeScroll { center, .. }, HudSpritePart::EdgeScrollPill) => {
+            let (cx, cy) = vp.norm_to_surface_px(center.x as f64, center.y as f64);
+            draw_pill(cr, cx + ox, cy + oy, "EDGE", active, alpha);
+        }
+        (ControlKind::Scroll { anchor, .. }, _) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            draw_pill_compact(cr, cx + ox, cy + oy + 34.0, "SCR", active, alpha);
+        }
+        (ControlKind::Tilt { anchor, keys, .. }, _) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            draw_ring(cr, cx, cy, 20.0, active, alpha, true);
+            let txt = format!("{}/{}", first_key(&keys.left), first_key(&keys.right));
+            draw_pill(cr, cx + ox, cy + oy, &txt, active, alpha);
+        }
+        (ControlKind::Script { anchor, keys, .. }, _) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            let txt = format!("{{}} {}", first_key(keys));
+            draw_pill(cr, cx + ox, cy + oy, &txt, active, alpha);
+        }
+        (
             ControlKind::GamepadBinding {
                 anchor,
                 gamepad_button,
                 ..
-            } => {
-                let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
-                draw_pill(cr, cx + ox, cy + oy, &short_token(gamepad_button), active, alpha);
+            },
+            _,
+        ) => {
+            let (cx, cy) = vp.norm_to_surface_px(anchor.x as f64, anchor.y as f64);
+            draw_pill(cr, cx + ox, cy + oy, &short_token(gamepad_button), active, alpha);
+        }
+        _ => {}
+    }
+}
+
+fn rasterize_hud_sprite_part(
+    sprite: &hud_imp::CachedHudSprite,
+    scale: f64,
+    vp: &ViewportGeometry,
+    item: &ControlItem,
+    active: bool,
+    aim_locked: bool,
+) -> Option<Texture> {
+    let img = cairo::ImageSurface::create(cairo::Format::ARgb32, sprite.px_w, sprite.px_h).ok()?;
+    let cr = Context::new(&img).ok()?;
+    cr.scale(scale, scale);
+    cr.translate(-sprite.origin_x, -sprite.origin_y);
+    draw_hud_control_part(&cr, vp, item, sprite.part, active, aim_locked);
+    drop(cr);
+    img.flush();
+    let stride = img.stride() as usize;
+    let data = img.take_data().ok()?;
+    let bytes = glib::Bytes::from_owned(data);
+    let tex = MemoryTexture::new(
+        sprite.px_w,
+        sprite.px_h,
+        MemoryFormat::B8g8r8a8Premultiplied,
+        &bytes,
+        stride,
+    );
+    Some(tex.upcast::<Texture>())
+}
+
+fn build_hud_sprites(
+    w: f64,
+    h: f64,
+    scale: f64,
+    vp: &ViewportGeometry,
+    scheme: &ControlScheme,
+) -> (Vec<hud_imp::CachedHudSprite>, Vec<(Rect, gdk4::RGBA)>) {
+    let measure_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok();
+    let measure_cr = measure_surf
+        .as_ref()
+        .and_then(|s| Context::new(s).ok());
+
+    let mut sprites = Vec::with_capacity(scheme.controls.len() + 2);
+    let mut color_rects = Vec::new();
+    for (control_idx, item) in scheme.controls.iter().enumerate() {
+        let (parts, rects) =
+            collect_control_sprite_specs(measure_cr.as_ref(), vp, item, w, h);
+        color_rects.extend(rects);
+        for (part, (x0, y0, x1, y1)) in parts {
+            let px_x0 = (x0 * scale).floor();
+            let px_y0 = (y0 * scale).floor();
+            let px_x1 = (x1 * scale).ceil();
+            let px_y1 = (y1 * scale).ceil();
+            let px_w = (px_x1 - px_x0).max(1.0) as i32;
+            let px_h = (px_y1 - px_y0).max(1.0) as i32;
+            let origin_x = px_x0 / scale;
+            let origin_y = px_y0 / scale;
+            let rect = Rect::new(
+                origin_x as f32,
+                origin_y as f32,
+                (px_w as f64 / scale) as f32,
+                (px_h as f64 / scale) as f32,
+            );
+            let mut sprite = hud_imp::CachedHudSprite {
+                control_idx,
+                part,
+                rect,
+                px_w,
+                px_h,
+                origin_x,
+                origin_y,
+                inactive_tex: None,
+                active_tex: None,
+                aim_locked_tex: None,
+            };
+            if !matches!(part, hud_imp::HudSpritePart::MobaDPadLine) {
+                sprite.inactive_tex =
+                    rasterize_hud_sprite_part(&sprite, scale, vp, item, false, false);
             }
+            sprites.push(sprite);
         }
     }
+    (sprites, color_rects)
 }
 
 pub fn control_anchor(item: &ControlKind) -> Point2D {
@@ -2992,7 +3686,104 @@ fn select_hud_fps(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_timing_percentiles, select_hud_fps, short_token};
+    use super::{
+        collect_control_sprite_specs, compute_letterbox_strips, compute_timing_percentiles,
+        select_hud_fps, short_token, DMABUF_CACHE_CAPACITY, FRAME_DRAIN_PRIORITY_RAW,
+    };
+    use gtk4::glib;
+    use qp_core::keymap::{
+        ControlItem, ControlKind, ExclusiveConfig, OverlayConfig, Point2D, RecenterConfig,
+        SubActionPoint,
+    };
+    use qp_core::models::LocalizedText;
+    use qp_input::sink::ViewportGeometry;
+
+    #[test]
+    fn dmabuf_cache_and_frame_pump_priority_invariants() {
+        assert_eq!(DMABUF_CACHE_CAPACITY, 16);
+        // GLib priority uses smaller numbers for higher urgency; GDK_PRIORITY_REDRAW is 120.
+        let drain_prio = glib::Priority::from(FRAME_DRAIN_PRIORITY_RAW);
+        assert!(drain_prio < glib::Priority::from(120));
+        assert!(drain_prio > glib::Priority::DEFAULT);
+    }
+
+    #[test]
+    fn letterbox_strips_draw_only_exposed_margins_without_video_overdraw() {
+        // Fullscreen video: 0 strips.
+        let (_, n_full) = compute_letterbox_strips(1600.0, 900.0, 0.0, 0.0, 1600.0, 900.0);
+        assert_eq!(n_full, 0);
+
+        // Pillarbox (left + right): exactly 2 strips covering only the side bars.
+        let (p_strips, n_p) = compute_letterbox_strips(1920.0, 1080.0, 160.0, 0.0, 1600.0, 1080.0);
+        assert_eq!(n_p, 2);
+        assert_eq!(p_strips[0].x(), 0.0);
+        assert_eq!(p_strips[0].width(), 160.0);
+        assert_eq!(p_strips[0].height(), 1080.0);
+        assert_eq!(p_strips[1].x(), 1760.0);
+        assert_eq!(p_strips[1].width(), 160.0);
+
+        // Letterbox (top + bottom): exactly 2 strips covering only top/bottom bars.
+        let (l_strips, n_l) = compute_letterbox_strips(1600.0, 1000.0, 0.0, 50.0, 1600.0, 900.0);
+        assert_eq!(n_l, 2);
+        assert_eq!(l_strips[0].y(), 0.0);
+        assert_eq!(l_strips[0].height(), 50.0);
+        assert_eq!(l_strips[1].y(), 950.0);
+        assert_eq!(l_strips[1].height(), 50.0);
+
+        // Centered inset (e.g. shake or dual-axis margin): 4 non-overlapping strips.
+        let (all_strips, n_all) =
+            compute_letterbox_strips(1600.0, 900.0, 10.0, 20.0, 1580.0, 860.0);
+        assert_eq!(n_all, 4);
+        let strip_area: f32 = all_strips[..n_all]
+            .iter()
+            .map(|r| r.width() * r.height())
+            .sum();
+        assert!((strip_area - (1600.0 * 900.0 - 1580.0 * 860.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn hud_control_sprite_bounds_are_compact_and_split_distant_subanchors() {
+        let vp = ViewportGeometry::new(1600, 900);
+        let aim = ControlItem {
+            id: "aim".to_string(),
+            category: "aim".to_string(),
+            label: LocalizedText::new("Aim", "Aim"),
+            overlay: OverlayConfig::default(),
+            exclusive: ExclusiveConfig::default(),
+            note: None,
+            kind: ControlKind::AimPanShoot {
+                anchor: Point2D::new(60.0, 50.0),
+                toggle_keys: vec!["F1".to_string()],
+                suspend_keys: Vec::new(),
+                sensitivity_x: 1.0,
+                sensitivity_ratio_y: 1.0,
+                mouse_acceleration: false,
+                recenter: RecenterConfig::default(),
+                fire: Some(SubActionPoint {
+                    enabled: true,
+                    anchor: Some(Point2D::new(88.0, 82.0)),
+                    keys: vec!["mouse:left".to_string()],
+                }),
+                free_look: None,
+                ads_modifier: None,
+                gamepad_stick: None,
+                gamepad_sensitivity: 1.0,
+                auto_disable: false,
+            },
+        };
+        let (parts, rects) = collect_control_sprite_specs(None, &vp, &aim, 1600.0, 900.0);
+        assert_eq!(parts.len(), 2, "AimPanShoot with fire must split into 2 compact sprites");
+        assert!(rects.is_empty());
+        let total_sprite_px: f64 = parts
+            .iter()
+            .map(|(_, (x0, y0, x1, y1))| (x1 - x0) * (y1 - y0))
+            .sum();
+        let full_vp_px = 1600.0 * 900.0;
+        assert!(
+            total_sprite_px < full_vp_px * 0.02,
+            "compact per-control sprites should be <2% of full viewport area, got {total_sprite_px}"
+        );
+    }
 
     #[test]
     fn short_token_formats_common_keys() {

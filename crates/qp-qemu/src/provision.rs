@@ -182,6 +182,7 @@ pub const DEFAULT_DEVICE_PROPS: [(&str, &str); 22] = [
 pub const DEFAULT_USERDATA_SIZE_GB: u64 = 24;
 
 pub const QEMUPLAY_KERNEL_FILENAME: &str = "qemuplay-6.1-bzImage";
+pub const QEMUPLAY_A17_KERNEL_FILENAME: &str = "qemuplay-6.12-bzImage";
 pub const QEMUPLAY_QEMU_REL: &str = "qemu/bin/qemuplay-qemu";
 pub const QEMUPLAY_LIB_REL: &str = "qemu/lib";
 
@@ -192,6 +193,16 @@ pub fn resolve_kernel_bzimage(paths: &AppPaths) -> PathBuf {
         custom
     } else {
         paths.kernels_dir().join(GKI61_BZIMAGE.filename)
+    }
+}
+
+/// Returns the custom QemuPlay 6.12 kernel when present, otherwise falls back to stock GKI 6.12.
+pub fn resolve_a17_kernel_bzimage(paths: &AppPaths) -> PathBuf {
+    let custom = paths.kernels_dir().join(QEMUPLAY_A17_KERNEL_FILENAME);
+    if custom.is_file() {
+        custom
+    } else {
+        paths.a17_kernel()
     }
 }
 
@@ -217,8 +228,8 @@ pub fn resolve_custom_qemu_lib_dir(paths: &AppPaths) -> Option<PathBuf> {
 }
 
 /// Schema revision embedded inside repacked `initrd-gki61.img` archives so older images rebuild.
-pub const INITRD_SCHEMA_VERSION: u32 = 37;
-pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v37";
+pub const INITRD_SCHEMA_VERSION: u32 = 38;
+pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v38";
 
 const INIT_PATCH_MARKER_V1: &str = "# QemuPlay GKI initrd hook";
 const INIT_PATCH_MARKER: &str = "# QemuPlay GKI initrd hook v28";
@@ -367,10 +378,6 @@ echo 0 > /proc/sys/vm/compaction_proactiveness 2>/dev/null || true
 echo 50 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
 echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true
 echo 15 > /proc/sys/vm/dirty_ratio 2>/dev/null || true
-echo 0 > /proc/sys/vm/compaction_proactiveness 2>/dev/null || true
-echo 50 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
-echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true
-echo 15 > /proc/sys/vm/dirty_ratio 2>/dev/null || true
 echo 20 > /proc/sys/vm/swappiness 2>/dev/null || true
 echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
 if [ -b /dev/block/zram0 ] && ! grep -q '/dev/block/zram0' /proc/swaps 2>/dev/null; then
@@ -397,16 +404,37 @@ for _q in /sys/block/vd*/queue /sys/block/loop*/queue; do
     echo 0 > "$_q/iostats" 2>/dev/null || true
     echo 128 > "$_q/read_ahead_kb" 2>/dev/null || true
 done
-if [ -w /dev/cpuset/background/cpus ]; then
-    _ncpu=$(nproc 2>/dev/null || echo 4)
-    case "$_ncpu" in ''|*[!0-9]*) _ncpu=4 ;; esac
-    if [ "$_ncpu" -ge 4 ]; then
-        _last=$((_ncpu - 1))
+_ncpu=$(nproc 2>/dev/null || echo 4)
+case "$_ncpu" in ''|*[!0-9]*) _ncpu=4 ;; esac
+if [ "$_ncpu" -ge 4 ]; then
+    _last=$((_ncpu - 1))
+    _bg_start=$((_ncpu - 2))
+    if [ -w /dev/cpuset/background/cpus ]; then
         echo "0-${_last}" > /dev/cpuset/top-app/cpus 2>/dev/null || true
-        echo 0-1 > /dev/cpuset/background/cpus 2>/dev/null || true
-        echo 0-1 > /dev/cpuset/system-background/cpus 2>/dev/null || true
-        echo 0-1 > /dev/cpuset/restricted/cpus 2>/dev/null || true
+        echo "${_bg_start}-${_last}" > /dev/cpuset/background/cpus 2>/dev/null || true
+        echo "${_bg_start}-${_last}" > /dev/cpuset/system-background/cpus 2>/dev/null || true
+        echo "${_bg_start}-${_last}" > /dev/cpuset/restricted/cpus 2>/dev/null || true
     fi
+    for _vdrv in virtio_input virtio_gpu virtio_snd; do
+        for _vdev in /sys/bus/virtio/drivers/"$_vdrv"/virtio*; do
+            [ -d "$_vdev" ] || continue
+            _vname="${_vdev##*/}"
+            for _irqf in "$_vdev"/../msi_irqs/*; do
+                [ -e "$_irqf" ] || continue
+                _irq="${_irqf##*/}"
+                echo 3 > "/proc/irq/${_irq}/smp_affinity" 2>/dev/null || true
+            done
+            if [ -r "$_vdev/../irq" ]; then
+                _irq=$(cat "$_vdev/../irq" 2>/dev/null || true)
+                case "$_irq" in ''|0|*[!0-9]*) ;; *)
+                    echo 3 > "/proc/irq/${_irq}/smp_affinity" 2>/dev/null || true
+                ;; esac
+            fi
+            awk -v pat="${_vname}" '$0 ~ pat { sub(/:$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null | while IFS= read -r _irq; do
+                echo 3 > "/proc/irq/${_irq}/smp_affinity" 2>/dev/null || true
+            done
+        done
+    done
 fi
 
 QP_CTRL="/dev/ttyS0"
@@ -625,16 +653,37 @@ fi
 if [ -w /dev/cpuctl/background/cpu.shares ]; then
     echo 128 > /dev/cpuctl/background/cpu.shares 2>/dev/null || true
 fi
-if [ -w /dev/cpuset/background/cpus ]; then
-    _ncpu=$(nproc 2>/dev/null || echo 4)
-    case "$_ncpu" in ''|*[!0-9]*) _ncpu=4 ;; esac
-    if [ "$_ncpu" -ge 4 ]; then
-        _last=$((_ncpu - 1))
+_ncpu=$(nproc 2>/dev/null || echo 4)
+case "$_ncpu" in ''|*[!0-9]*) _ncpu=4 ;; esac
+if [ "$_ncpu" -ge 4 ]; then
+    _last=$((_ncpu - 1))
+    _bg_start=$((_ncpu - 2))
+    if [ -w /dev/cpuset/background/cpus ]; then
         echo "0-${_last}" > /dev/cpuset/top-app/cpus 2>/dev/null || true
-        echo 0-1 > /dev/cpuset/background/cpus 2>/dev/null || true
-        echo 0-1 > /dev/cpuset/system-background/cpus 2>/dev/null || true
-        echo 0-1 > /dev/cpuset/restricted/cpus 2>/dev/null || true
+        echo "${_bg_start}-${_last}" > /dev/cpuset/background/cpus 2>/dev/null || true
+        echo "${_bg_start}-${_last}" > /dev/cpuset/system-background/cpus 2>/dev/null || true
+        echo "${_bg_start}-${_last}" > /dev/cpuset/restricted/cpus 2>/dev/null || true
     fi
+    for _vdrv in virtio_input virtio_gpu virtio_snd; do
+        for _vdev in /sys/bus/virtio/drivers/"$_vdrv"/virtio*; do
+            [ -d "$_vdev" ] || continue
+            _vname="${_vdev##*/}"
+            for _irqf in "$_vdev"/../msi_irqs/*; do
+                [ -e "$_irqf" ] || continue
+                _irq="${_irqf##*/}"
+                echo 3 > "/proc/irq/${_irq}/smp_affinity" 2>/dev/null || true
+            done
+            if [ -r "$_vdev/../irq" ]; then
+                _irq=$(cat "$_vdev/../irq" 2>/dev/null || true)
+                case "$_irq" in ''|0|*[!0-9]*) ;; *)
+                    echo 3 > "/proc/irq/${_irq}/smp_affinity" 2>/dev/null || true
+                ;; esac
+            fi
+            awk -v pat="${_vname}" '$0 ~ pat { sub(/:$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null | while IFS= read -r _irq; do
+                echo 3 > "/proc/irq/${_irq}/smp_affinity" 2>/dev/null || true
+            done
+        done
+    done
 fi
 for _q in /sys/block/vd*/queue /sys/block/loop*/queue; do
     [ -d "$_q" ] || continue
@@ -774,8 +823,8 @@ touch "$LABEL_CACHE" 2>/dev/null || true
 : > "$LAST_PKG_FILE" 2>/dev/null || true
 
 # Android STREAM_MUSIC volume bridge: host slider 0..100 -> AudioService index range.
-# A single sequential loop reads the latest tmpfs target so rapid slider drags never queue
-# stale indices, and without --show AudioService changes volume without a UI popup.
+# Event-driven FIFO worker reads the latest tmpfs target (0 Hz idle, zero sleep polling) so rapid
+# slider drags coalesce to the newest index without queueing stale calls or UI popups.
 # QP_VOLUME_FUNC_BEGIN
 qp_set_music_range_from_info() {
     case "$1" in
@@ -800,7 +849,11 @@ qp_set_music_range_from_info() {
 qp_write_volume_target() {
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
     [ "$1" -gt 100 ] 2>/dev/null && return 1
-    printf '%s\n' "$1" > "$QP_VOL_TARGET" 2>/dev/null || return 1
+    printf '%s\n' "$1" > "${QP_VOL_TARGET}.tmp" 2>/dev/null || return 1
+    mv -f "${QP_VOL_TARGET}.tmp" "$QP_VOL_TARGET" 2>/dev/null || return 1
+    if [ -n "${QP_VOL_FIFO:-}" ] && [ -p "$QP_VOL_FIFO" ]; then
+        printf '1\n' 1<>"$QP_VOL_FIFO" 2>/dev/null || true
+    fi
     return 0
 }
 
@@ -813,6 +866,9 @@ qp_music_index_for_pct() {
 # QP_VOLUME_FUNC_END
 
 QP_VOL_TARGET="/dev/.qp_music_vol_target"
+QP_VOL_FIFO="/dev/.qp_music_vol_fifo"
+rm -f "$QP_VOL_FIFO" 2>/dev/null || true
+mkfifo "$QP_VOL_FIFO" 2>/dev/null || QP_VOL_FIFO=""
 _vol_cmdline="/dev/.qp_realproc/cmdline"
 [ -r "$_vol_cmdline" ] || _vol_cmdline="/proc/cmdline"
 QP_VOL_INITIAL="80"
@@ -828,16 +884,18 @@ else
     printf '80\n' > "$QP_VOL_TARGET" 2>/dev/null || true
 fi
 
-(
-    QP_VOL_MIN=""
-    QP_VOL_MAX=""
-    _last_idx=""
-    while true; do
-        _target=""
-        if [ -r "$QP_VOL_TARGET" ]; then
-            IFS= read -r _target < "$QP_VOL_TARGET" 2>/dev/null || true
-        fi
-        if qp_music_index_for_pct "$_target" 2>/dev/null; then
+if [ -n "$QP_VOL_FIFO" ] && [ -p "$QP_VOL_FIFO" ]; then
+    (
+        QP_VOL_MIN=""
+        QP_VOL_MAX=""
+        _last_idx=""
+        qp_apply_volume_now() {
+            _target=""
+            if [ -r "$QP_VOL_TARGET" ]; then
+                IFS= read -r _target < "$QP_VOL_TARGET" 2>/dev/null || true
+            fi
+            case "$_target" in ''|*[!0-9]*) return 1 ;; esac
+            [ "$_target" -le 100 ] 2>/dev/null || return 1
             if [ -z "$QP_VOL_MIN" ] || [ -z "$QP_VOL_MAX" ]; then
                 _info=$(cmd media_session volume --stream 3 --get 2>/dev/null || true)
                 qp_set_music_range_from_info "$_info" || {
@@ -845,15 +903,25 @@ fi
                     QP_VOL_MAX=25
                 }
             fi
-            if qp_music_index_for_pct "$_target" 2>/dev/null && [ "$QP_VOL_INDEX" != "$_last_idx" ]; then
-                if cmd media_session volume --stream 3 --set "$QP_VOL_INDEX" >/dev/null 2>&1; then
-                    _last_idx="$QP_VOL_INDEX"
-                fi
+            qp_music_index_for_pct "$_target" 2>/dev/null || return 1
+            if [ "$QP_VOL_INDEX" != "$_last_idx" ]; then
+                cmd media_session volume --stream 3 --set "$QP_VOL_INDEX" >/dev/null 2>&1 || return 1
+                _last_idx="$QP_VOL_INDEX"
             fi
-        fi
-        sleep 0.05 2>/dev/null || sleep 1
-    done
-) &
+            return 0
+        }
+        exec 3<>"$QP_VOL_FIFO"
+        _boot_try=0
+        while [ "$_boot_try" -lt 10 ]; do
+            qp_apply_volume_now && break
+            _boot_try=$((_boot_try + 1))
+            sleep 1
+        done
+        while IFS= read -r _wake <&3; do
+            qp_apply_volume_now || true
+        done
+    ) &
+fi
 
 is_protected_pkg() {
     case "$1" in
@@ -1004,7 +1072,16 @@ if [ -x /data/local/tmp/qp_apk_label ]; then
                         esac
                         ;;
                     QP_CMD:VOL:*)
-                        qp_write_volume_target "${_cmd#QP_CMD:VOL:}" || true
+                        _vol_pct="${_cmd#QP_CMD:VOL:}"
+                        if qp_write_volume_target "$_vol_pct" && [ -z "$QP_VOL_FIFO" ]; then
+                            QP_VOL_MIN=0
+                            QP_VOL_MAX=25
+                            _info=$(cmd media_session volume --stream 3 --get 2>/dev/null || true)
+                            qp_set_music_range_from_info "$_info" || true
+                            if qp_music_index_for_pct "$_vol_pct" 2>/dev/null; then
+                                cmd media_session volume --stream 3 --set "$QP_VOL_INDEX" >/dev/null 2>&1 || true
+                            fi
+                        fi
                         ;;
                     QP_CMD:STOP:*)
                         _pkg="${_cmd#QP_CMD:STOP:}"
@@ -2661,9 +2738,29 @@ pub fn provision_bliss16_gki61(
     })
 }
 
+fn local_teto_a13_so(paths: &AppPaths) -> Option<PathBuf> {
+    let p = paths.cache_dir.join("teto/local/libberberis_arm64_real.so");
+    p.is_file().then_some(p)
+}
+
+fn teto_a13_overlay_stamp(paths: &AppPaths) -> QemuResult<String> {
+    let mut h = Sha256::new();
+    h.update(TETO_A13_BUNDLE.sha256);
+    h.update(b":");
+    h.update(QP_BRIDGE_C_SOURCE);
+    if let Some(local_so) = local_teto_a13_so(paths) {
+        let bytes = fs::read(&local_so).map_err(|err| QemuError::io_path(&local_so, err))?;
+        h.update(b":local:");
+        h.update(&bytes);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 /// Downloads/verifies the open-source Teto 16.0.0 Android 13 ARM64 native bridge bundle and
 /// builds a readonly 64 MB ext4 overlay image (`teto-overlay.img`) owned `0:0` when `fakeroot`
 /// is available. Returns immediately when the stamped overlay already exists.
+/// When `~/.cache/qemuplay/teto/local/libberberis_arm64_real.so` exists, it overrides the
+/// bundled translator binary and is folded into the cache stamp.
 pub fn ensure_teto_overlay(
     paths: &AppPaths,
     on_progress: &mut dyn FnMut(ProvisionProgress),
@@ -2672,10 +2769,11 @@ pub fn ensure_teto_overlay(
     fs::create_dir_all(&runtime_dir).map_err(|err| QemuError::io_path(&runtime_dir, err))?;
     let out_img = runtime_dir.join(TETO_OVERLAY_FILENAME);
     let stamp_path = runtime_dir.join(TETO_OVERLAY_STAMP);
+    let expected_stamp = teto_a13_overlay_stamp(paths)?;
 
     if out_img.is_file() {
         if let Ok(stamp) = fs::read_to_string(&stamp_path) {
-            if stamp.trim().eq_ignore_ascii_case(TETO_A13_BUNDLE.sha256) {
+            if stamp.trim().eq_ignore_ascii_case(&expected_stamp) {
                 return Ok(out_img);
             }
         }
@@ -2704,6 +2802,11 @@ pub fn ensure_teto_overlay(
         return Err(QemuError::InitrdPatch(
             "teto-a13-files.zip did not contain teto-a13/system/".to_string(),
         ));
+    }
+
+    if let Some(local_so) = local_teto_a13_so(paths) {
+        let dst = system_dir.join("lib64/libberberis_arm64_real.so");
+        fs::copy(&local_so, &dst).map_err(|err| QemuError::io_path(&dst, err))?;
     }
 
     // Prepare dual-bridge mount points, placeholders, and compiled libqp_bridge.so dispatcher.
@@ -2773,7 +2876,7 @@ pub fn ensure_teto_overlay(
         }
         label_teto_overlay_selinux(&tmp_img, &img_root)?;
         fs::rename(&tmp_img, &out_img).map_err(|err| QemuError::io_path(&out_img, err))?;
-        fs::write(&stamp_path, format!("{}\n", TETO_A13_BUNDLE.sha256))
+        fs::write(&stamp_path, format!("{expected_stamp}\n"))
             .map_err(|err| QemuError::io_path(&stamp_path, err))?;
         Ok(())
     })();
@@ -4107,8 +4210,19 @@ exec ${SWITCH:-switch_root} /android /init\n";
             "initial dumpsys snapshot must run after background subshells and immediately before logcat"
         );
         assert!(QP_FG_WATCH_SCRIPT.contains("LAST_PKG_FILE=\"/dev/.qp_fg_last\""));
-        assert_eq!(INITRD_SCHEMA_VERSION, 37);
-        assert_eq!(INITRD_SCHEMA_MARKER_REL, "gki-mods/.qp_initrd_v37");
+        assert!(!QP_FG_WATCH_SCRIPT.contains("sleep 0.05"));
+        assert!(QP_FG_WATCH_SCRIPT.contains("QP_VOL_FIFO=\"/dev/.qp_music_vol_fifo\""));
+        assert_eq!(
+            QP_PROC_SPOOF_SCRIPT.matches("compaction_proactiveness").count(),
+            1,
+            "duplicate sysctls must be removed from QP_PROC_SPOOF_SCRIPT"
+        );
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("echo \"${_bg_start}-${_last}\" > /dev/cpuset/background/cpus"));
+        assert!(QP_PROC_SPOOF_SCRIPT.contains("/proc/irq/${_irq}/smp_affinity"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("echo \"${_bg_start}-${_last}\" > /dev/cpuset/background/cpus"));
+        assert!(QP_POST_BOOT_SCRIPT.contains("/proc/irq/${_irq}/smp_affinity"));
+        assert_eq!(INITRD_SCHEMA_VERSION, 38);
+        assert_eq!(INITRD_SCHEMA_MARKER_REL, "gki-mods/.qp_initrd_v38");
         assert!(once.contains("if [ \"$_qp_sf_fps\" -gt 240 ]; then"));
         assert!(once.contains("qp_patch_exec_bytes11 \"/android/system/bin/surfaceflinger\""));
         assert!(QP_POST_BOOT_SCRIPT.contains("USER_PREF_MATCHES=1"));
@@ -4343,6 +4457,89 @@ qp_set_music_range_from_info 'garbage' && exit 18
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(fs::read_to_string(&target).unwrap().trim(), "73");
+
+        // Verify event-driven FIFO wakeups apply updated volume without polling.
+        let fifo = tmp.path().join("vol.fifo");
+        let log = tmp.path().join("cmd.log");
+        let fifo_script = format!(
+            r#"
+QP_VOL_TARGET="{}"
+QP_VOL_FIFO="{}"
+LOG="{}"
+mkfifo "$QP_VOL_FIFO" || exit 20
+{funcs}
+cmd() {{
+    if [ "$5" = "--get" ]; then
+        echo '[V] volume is 5 in range [0..25]'
+        return 0
+    fi
+    if [ "$5" = "--set" ]; then
+        echo "$6" >> "$LOG"
+        return 0
+    fi
+    return 1
+}}
+qp_write_volume_target 40 || exit 21
+(
+    QP_VOL_MIN=""
+    QP_VOL_MAX=""
+    _last_idx=""
+    qp_apply_volume_now() {{
+        _target=""
+        [ -r "$QP_VOL_TARGET" ] && IFS= read -r _target < "$QP_VOL_TARGET"
+        case "$_target" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$_target" -le 100 ] || return 1
+        if [ -z "$QP_VOL_MIN" ] || [ -z "$QP_VOL_MAX" ]; then
+            _info=$(cmd media_session volume --stream 3 --get)
+            qp_set_music_range_from_info "$_info" || {{ QP_VOL_MIN=0; QP_VOL_MAX=25; }}
+        fi
+        qp_music_index_for_pct "$_target" || return 1
+        if [ "$QP_VOL_INDEX" != "$_last_idx" ]; then
+            cmd media_session volume --stream 3 --set "$QP_VOL_INDEX" || return 1
+            _last_idx="$QP_VOL_INDEX"
+        fi
+        return 0
+    }}
+    exec 3<>"$QP_VOL_FIFO"
+    qp_apply_volume_now || exit 22
+    while IFS= read -r _wake <&3; do
+        [ "$_wake" = "QUIT" ] && break
+        qp_apply_volume_now || true
+    done
+) &
+_wpid=$!
+_wait=0
+while [ ! -s "$LOG" ] && [ "$_wait" -lt 50 ]; do
+    sleep 0.01 2>/dev/null || sleep 1
+    _wait=$((_wait + 1))
+done
+qp_write_volume_target 60 || exit 23
+qp_write_volume_target 80 || exit 24
+qp_write_volume_target 100 || exit 25
+printf 'QUIT\n' 1<>"$QP_VOL_FIFO"
+wait "$_wpid"
+"#,
+            target.display(),
+            fifo.display(),
+            log.display(),
+        );
+        let fifo_out = Command::new("sh")
+            .args(["-c", &fifo_script])
+            .output()
+            .expect("run fifo volume bridge test");
+        assert!(
+            fifo_out.status.success(),
+            "fifo volume worker failed: status={:?} stderr={}",
+            fifo_out.status.code(),
+            String::from_utf8_lossy(&fifo_out.stderr)
+        );
+        let applied: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(applied.first().map(String::as_str), Some("10"));
+        assert_eq!(applied.last().map(String::as_str), Some("25"));
     }
 
     #[test]
@@ -4813,6 +5010,25 @@ print(f"OK {ew}x{eh} bright={bright} mint={mint} violet={violet}")
         assert_eq!(resolve_kernel_bzimage(&paths), stock);
         fs::write(&custom, b"custom").expect("write custom");
         assert_eq!(resolve_kernel_bzimage(&paths), custom);
+    }
+
+    #[test]
+    fn resolve_a17_kernel_bzimage_prefers_custom_and_falls_back() {
+        let tmp = tempdir().expect("tempdir");
+        let paths = AppPaths::with_base(
+            tmp.path().join("cfg"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("run"),
+        );
+        let kdir = paths.kernels_dir();
+        fs::create_dir_all(&kdir).expect("mkdir kernels");
+        let stock = paths.a17_kernel();
+        let custom = kdir.join(QEMUPLAY_A17_KERNEL_FILENAME);
+        fs::write(&stock, b"stock").expect("write stock");
+        assert_eq!(resolve_a17_kernel_bzimage(&paths), stock);
+        fs::write(&custom, b"custom").expect("write custom");
+        assert_eq!(resolve_a17_kernel_bzimage(&paths), custom);
     }
 
     #[test]

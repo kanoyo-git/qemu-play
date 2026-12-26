@@ -1260,10 +1260,17 @@ impl PlayerWindow {
     }
 
     fn sync_viewport_cache(&self) {
-        let (handle, mailbox, metrics, gfx_ready, recording, sl, ed, pl, hw_gl, rec_fps, eco_interval) = {
+        let (handle, mailbox, metrics, gfx_ready, recording, sl, ed, pl, hw_gl, rec_fps, target_fps, eco_interval) = {
             let st = self.state.lock();
             let inst = st.active_instance();
             let run = st.running.get(&st.active_instance_id);
+            let target_fps = qp_qemu::command::resolve_display_target_fps(
+                inst.fps_cap,
+                inst.high_fps_enabled,
+                inst.ultra_high_fps_enabled,
+                inst.vsync_enabled,
+                None,
+            );
             (
                 run.and_then(|r| r.input_handle.clone()),
                 run.map(|r| r.frame_mailbox.clone()),
@@ -1275,9 +1282,15 @@ impl PlayerWindow {
                 st.pointer_locked,
                 inst.graphics.renderer_api.is_hardware(),
                 inst.fps_cap.clamp(15, 60),
+                target_fps,
                 st.active_eco_frame_interval(),
             )
         };
+        if let Some(ref h) = handle {
+            if h.pan_interval() != qp_input::engine::pan_interval_for_target_fps(target_fps) {
+                let _ = h.set_target_fps(target_fps);
+            }
+        }
         self.viewport.set_eco_frame_interval(eco_interval);
         self.viewport.sync_cached_runtime_state(
             handle,
@@ -2170,12 +2183,13 @@ impl PlayerWindow {
         self.sync_viewport_cache();
         self.viewport.start_frame_pump(Arc::clone(&self.state));
 
-        // Adaptive UI event timer: 16 ms while any VM runs/starts (strictly above
-        // GDK_PRIORITY_REDRAW=120 and DMABUF wakeups=125), relaxing to 100 ms when idle.
+        // Adaptive UI housekeeping timer: 16 ms while any VM runs/starts, strictly BELOW
+        // GDK_PRIORITY_REDRAW (120) and DMABUF wakeups (115) so UI work never preempts frame
+        // presentation, relaxing to 100 ms when idle.
         fn schedule_ui_tick(pw: PlayerWindow, pill_tick: Rc<Cell<u8>>, interval_ms: u64) {
             glib::timeout_add_local_full(
                 Duration::from_millis(interval_ms),
-                glib::Priority::from(110),
+                glib::Priority::from(130),
                 move || {
                     if pw.force_close.get() {
                         return glib::ControlFlow::Break;

@@ -1,7 +1,6 @@
 //! Daemonless P2P D-Bus `org.qemu.Display1` client with zero-copy DMABUF scanout,
 //! software scanout fallback, `NO_REPLY_EXPECTED` MultiTouch/Keyboard input, and clipboard helpers.
 
-use std::collections::VecDeque;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,9 +40,17 @@ const IFACE_CLIPBOARD: &str = "org.qemu.Display1.Clipboard";
 const IFACE_LISTENER: &str = "org.qemu.Display1.Listener";
 const IFACE_LISTENER_DMABUF2: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
 const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const IFACE_INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 
 const DEFAULT_MAX_SLOTS: i32 = 10;
 const DBUS_CALL_TIMEOUT_MS: i32 = 5_000;
+const MAX_BATCH_TOUCH_EVENTS: usize = 32;
+
+const FPS_BUCKET_MS: u64 = 5;
+const FPS_BUCKET_NS: u64 = FPS_BUCKET_MS * 1_000_000;
+const FPS_NUM_BUCKETS: usize = 200; // 200 * 5 ms = 1000 ms exact rolling window
+const FPS_COUNT_MASK: u64 = 0x00ff_ffff;
+const FPS_SLOT_SHIFT: u32 = 24;
 
 const LISTENER_XML: &str = r#"
 <node>
@@ -332,9 +339,9 @@ pub struct FrameMetrics {
     frame_count: AtomicU64,
     scanout_count: AtomicU64,
     update_count: AtomicU64,
-    fps_1s_bits: AtomicU64,
     console_size: AtomicU64,
-    window: Mutex<VecDeque<Instant>>,
+    /// Lock-free 1-second rolling ring buffer; each bucket packs `(slot_id << 24) | count`.
+    buckets: [AtomicU64; FPS_NUM_BUCKETS],
 }
 
 impl FrameMetrics {
@@ -345,49 +352,39 @@ impl FrameMetrics {
             frame_count: AtomicU64::new(0),
             scanout_count: AtomicU64::new(0),
             update_count: AtomicU64::new(0),
-            fps_1s_bits: AtomicU64::new(0.0_f64.to_bits()),
             console_size: AtomicU64::new(0),
-            window: Mutex::new(VecDeque::with_capacity(1024)),
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+
+    fn fps_1s_at_ns(&self, now_ns: u64) -> f64 {
+        let last = self.last_frame_ns.load(Ordering::Relaxed);
+        if last == 0 {
+            return 0.0;
+        }
+        if now_ns.saturating_sub(last) > 1_200_000_000 {
+            return 0.0;
+        }
+        let now_slot = (now_ns / FPS_BUCKET_NS) + 1;
+        let mut total = 0u64;
+        for bucket in &self.buckets {
+            let val = bucket.load(Ordering::Relaxed);
+            let slot = val >> FPS_SLOT_SHIFT;
+            if slot != 0 && slot <= now_slot && now_slot - slot < FPS_NUM_BUCKETS as u64 {
+                total += val & FPS_COUNT_MASK;
+            }
+        }
+        total as f64
     }
 
     /// Lock-free rolling 1-second FPS estimate; decays to `0.0` once idle for >1.2 s.
     pub fn fps_1s_fast(&self) -> f64 {
-        let last = self.last_frame_ns.load(Ordering::Relaxed);
-        if last == 0 {
-            return 0.0;
-        }
-        let now_ns = self.epoch.elapsed().as_nanos() as u64;
-        if now_ns.saturating_sub(last) > 1_200_000_000 {
-            return 0.0;
-        }
-        f64::from_bits(self.fps_1s_bits.load(Ordering::Relaxed))
+        self.fps_1s_at_ns(self.epoch.elapsed().as_nanos() as u64)
     }
 
     /// Rolling 1-second guest scanout FPS with immediate expiry of stale timestamps.
     pub fn fps_1s_live(&self) -> f64 {
-        let last = self.last_frame_ns.load(Ordering::Relaxed);
-        if last == 0 {
-            return 0.0;
-        }
-        let now_ns = self.epoch.elapsed().as_nanos() as u64;
-        if now_ns.saturating_sub(last) > 1_200_000_000 {
-            return 0.0;
-        }
-        let cutoff = Instant::now() - Duration::from_secs(1);
-        let fps = {
-            let mut window = self.window.lock();
-            while let Some(&front) = window.front() {
-                if front < cutoff {
-                    window.pop_front();
-                } else {
-                    break;
-                }
-            }
-            window.len() as f64
-        };
-        self.fps_1s_bits.store(fps.to_bits(), Ordering::Relaxed);
-        fps
+        self.fps_1s_at_ns(self.epoch.elapsed().as_nanos() as u64)
     }
 
     pub fn event_counts(&self) -> (u64, u64) {
@@ -405,42 +402,40 @@ impl FrameMetrics {
         self.update_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_frame(&self, width: u32, height: u32) {
+    fn record_frame_at_ns(&self, width: u32, height: u32, mono_ns: u64) {
         self.frame_count.fetch_add(1, Ordering::Relaxed);
         let packed = ((width as u64) << 32) | (height as u64);
         self.console_size.store(packed, Ordering::Relaxed);
+        self.last_frame_ns.store(mono_ns.max(1), Ordering::Relaxed);
 
-        let now = Instant::now();
-        let mono_ns = now.duration_since(self.epoch).as_nanos() as u64;
-        self.last_frame_ns.store(mono_ns, Ordering::Relaxed);
-        let cutoff = now - Duration::from_secs(1);
-        let mut window = self.window.lock();
-        window.push_back(now);
-        while let Some(&front) = window.front() {
-            if front < cutoff {
-                window.pop_front();
+        let slot = (mono_ns / FPS_BUCKET_NS) + 1;
+        let idx = (slot as usize) % FPS_NUM_BUCKETS;
+        let bucket = &self.buckets[idx];
+        let mut cur = bucket.load(Ordering::Relaxed);
+        loop {
+            let cur_slot = cur >> FPS_SLOT_SHIFT;
+            let cur_cnt = cur & FPS_COUNT_MASK;
+            let next = if cur_slot == slot {
+                (slot << FPS_SLOT_SHIFT) | cur_cnt.saturating_add(1).min(FPS_COUNT_MASK)
+            } else if cur_slot < slot {
+                (slot << FPS_SLOT_SHIFT) | 1
             } else {
                 break;
+            };
+            match bucket.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
             }
         }
-        let fps = window.len() as f64;
-        self.fps_1s_bits.store(fps.to_bits(), Ordering::Relaxed);
+    }
+
+    fn record_frame(&self, width: u32, height: u32) {
+        let mono_ns = self.epoch.elapsed().as_nanos() as u64;
+        self.record_frame_at_ns(width, height, mono_ns);
     }
 
     fn snapshot(&self) -> FrameStatsSnapshot {
-        let cutoff = Instant::now() - Duration::from_secs(1);
-        let fps = {
-            let mut window = self.window.lock();
-            while let Some(&front) = window.front() {
-                if front < cutoff {
-                    window.pop_front();
-                } else {
-                    break;
-                }
-            }
-            window.len() as f64
-        };
-        self.fps_1s_bits.store(fps.to_bits(), Ordering::Relaxed);
+        let fps = self.fps_1s_live();
         let packed = self.console_size.load(Ordering::Relaxed);
         FrameStatsSnapshot {
             frame_count: self.frame_count.load(Ordering::Relaxed),
@@ -575,14 +570,72 @@ pub fn sanitize_dmabuf_frame(
     )
 }
 
+fn encode_send_events_body(events: &[(u32, u64, f64, f64)]) -> glib::Variant {
+    (events,).to_variant()
+}
+
 /// Lock-free `NO_REPLY_EXPECTED` P2P D-Bus input and console control handle.
-#[derive(Clone)]
 pub struct QemuInputSender {
     conn: DBusConnection,
     max_slots: i32,
+    supports_batch_touch: bool,
+    in_batch: bool,
+    touch_batch: Vec<(u32, u64, f64, f64)>,
+}
+
+impl Clone for QemuInputSender {
+    fn clone(&self) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            max_slots: self.max_slots,
+            supports_batch_touch: self.supports_batch_touch,
+            in_batch: false,
+            touch_batch: Vec::new(),
+        }
+    }
 }
 
 impl QemuInputSender {
+    /// Returns `true` when QEMU exposes `org.qemu.Display1.MultiTouch.SendEvents(a(utdd))`.
+    pub fn supports_batch_touch(&self) -> bool {
+        self.supports_batch_touch
+    }
+
+    fn send_touch_raw(&self, kind: u32, slot: u64, x_px: f64, y_px: f64) -> QemuResult<()> {
+        let msg = DBusMessage::new_method_call(
+            None,
+            CONSOLE_OBJECT_PATH,
+            Some(IFACE_MULTITOUCH),
+            "SendEvent",
+        );
+        msg.set_flags(DBusMessageFlags::NO_REPLY_EXPECTED);
+        msg.set_body(&(kind, slot, x_px, y_px).to_variant());
+        self.conn.send_message(&msg, DBusSendMessageFlags::NONE)?;
+        Ok(())
+    }
+
+    fn send_touch_batch_raw(&self, events: &[(u32, u64, f64, f64)]) -> QemuResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if !self.supports_batch_touch || events.len() == 1 {
+            for &(kind, slot, x_px, y_px) in events {
+                self.send_touch_raw(kind, slot, x_px, y_px)?;
+            }
+            return Ok(());
+        }
+        let msg = DBusMessage::new_method_call(
+            None,
+            CONSOLE_OBJECT_PATH,
+            Some(IFACE_MULTITOUCH),
+            "SendEvents",
+        );
+        msg.set_flags(DBusMessageFlags::NO_REPLY_EXPECTED);
+        msg.set_body(&encode_send_events_body(events));
+        self.conn.send_message(&msg, DBusSendMessageFlags::NONE)?;
+        Ok(())
+    }
+
     /// Sends a multi-touch event using **guest pixel coordinates** `(x_px, y_px)` with
     /// `NO_REPLY_EXPECTED` (~18 us host send latency).
     pub fn send_touch_event(
@@ -597,16 +650,42 @@ impl QemuInputSender {
                 "non-finite touch coordinate ({x_px}, {y_px})"
             )));
         }
-        let msg = DBusMessage::new_method_call(
-            None,
-            CONSOLE_OBJECT_PATH,
-            Some(IFACE_MULTITOUCH),
-            "SendEvent",
-        );
-        msg.set_flags(DBusMessageFlags::NO_REPLY_EXPECTED);
-        msg.set_body(&(kind as u32, slot, x_px, y_px).to_variant());
-        self.conn.send_message(&msg, DBusSendMessageFlags::NONE)?;
-        Ok(())
+        self.send_touch_raw(kind as u32, slot, x_px, y_px)
+    }
+
+    /// Sends multiple multi-touch events in one `NO_REPLY_EXPECTED` `SendEvents` call when QEMU
+    /// supports batched touch, falling back transparently to individual `SendEvent` calls.
+    pub fn send_touch_events(&self, events: &[(TouchKind, u64, f64, f64)]) -> QemuResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        for &(_, _, x_px, y_px) in events {
+            if !x_px.is_finite() || !y_px.is_finite() {
+                return Err(QemuError::InvalidConfig(format!(
+                    "non-finite touch coordinate ({x_px}, {y_px})"
+                )));
+            }
+        }
+        if !self.supports_batch_touch || events.len() == 1 {
+            for &(kind, slot, x_px, y_px) in events {
+                self.send_touch_raw(kind as u32, slot, x_px, y_px)?;
+            }
+            return Ok(());
+        }
+        let raw: Vec<(u32, u64, f64, f64)> = events
+            .iter()
+            .map(|&(k, s, x, y)| (k as u32, s, x, y))
+            .collect();
+        self.send_touch_batch_raw(&raw)
+    }
+
+    fn flush_touch_batch(&mut self) -> QemuResult<()> {
+        if self.touch_batch.is_empty() {
+            return Ok(());
+        }
+        let res = self.send_touch_batch_raw(&self.touch_batch);
+        self.touch_batch.clear();
+        res
     }
 
     /// Sends a QEMU QNumber key press or release with `NO_REPLY_EXPECTED`.
@@ -763,14 +842,50 @@ impl QemuInputSender {
 }
 
 impl InputSink for QemuInputSender {
+    fn begin_batch(&mut self) {
+        self.in_batch = true;
+    }
+
+    fn end_batch(&mut self) -> Result<(), InputError> {
+        self.in_batch = false;
+        self.flush_touch_batch()
+            .map_err(|err| InputError::Sink(err.to_string()))
+    }
+
     fn send(&mut self, event: GuestInputEvent) -> Result<(), InputError> {
+        if let GuestInputEvent::Touch {
+            kind,
+            slot,
+            x_px,
+            y_px,
+        } = event
+        {
+            if self.in_batch && self.supports_batch_touch {
+                if !x_px.is_finite() || !y_px.is_finite() {
+                    return Err(InputError::Sink(format!(
+                        "non-finite touch coordinate ({x_px}, {y_px})"
+                    )));
+                }
+                self.touch_batch.push((kind as u32, slot, x_px, y_px));
+                if self.touch_batch.len() >= MAX_BATCH_TOUCH_EVENTS {
+                    self.flush_touch_batch()
+                        .map_err(|err| InputError::Sink(err.to_string()))?;
+                }
+                return Ok(());
+            }
+            return self
+                .send_touch_event(kind, slot, x_px, y_px)
+                .map_err(|err| InputError::Sink(err.to_string()));
+        }
+
+        // Preserve strict causal ordering between buffered touches and keyboard/nav events.
+        if !self.touch_batch.is_empty() {
+            self.flush_touch_batch()
+                .map_err(|err| InputError::Sink(err.to_string()))?;
+        }
+
         let res = match event {
-            GuestInputEvent::Touch {
-                kind,
-                slot,
-                x_px,
-                y_px,
-            } => self.send_touch_event(kind, slot, x_px, y_px),
+            GuestInputEvent::Touch { .. } => unreachable!(),
             GuestInputEvent::Key { qcode, down } => self.send_key(qcode, down),
             GuestInputEvent::NavBack => {
                 if canonical_name_to_qnum("AcBack").is_some() {
@@ -812,7 +927,8 @@ impl InputSink for QemuInputSender {
     }
 
     fn flush(&mut self) -> Result<(), InputError> {
-        self.flush_sync()
+        self.flush_touch_batch()
+            .and_then(|()| self.flush_sync())
             .map_err(|err| InputError::Sink(err.to_string()))
     }
 }
@@ -949,10 +1065,17 @@ impl DbusDisplayClient {
             tracing::debug!(?err, "MultiTouch.MaxSlots query failed; using default {DEFAULT_MAX_SLOTS}");
             DEFAULT_MAX_SLOTS
         });
+        let supports_batch_touch = probe_batch_multitouch(&main_conn);
+        if supports_batch_touch {
+            tracing::debug!("QEMU MultiTouch.SendEvents batched transport enabled");
+        }
 
         let input = QemuInputSender {
             conn: main_conn.clone(),
             max_slots,
+            supports_batch_touch,
+            in_batch: false,
+            touch_batch: Vec::with_capacity(MAX_BATCH_TOUCH_EVENTS),
         };
 
         Ok(Self {
@@ -1035,6 +1158,62 @@ fn socket_from_stream(stream: UnixStream) -> QemuResult<gio::Socket> {
             Err(err.into())
         }
     }
+}
+
+fn introspect_supports_batch_multitouch(xml: &str) -> bool {
+    use glib::translate::ToGlibPtr;
+
+    let Ok(node) = DBusNodeInfo::for_xml(xml) else {
+        return false;
+    };
+    let Some(iface) = node.lookup_interface(IFACE_MULTITOUCH) else {
+        return false;
+    };
+    let Some(method) = iface.lookup_method("SendEvents") else {
+        return false;
+    };
+    let stash: glib::translate::Stash<'_, *mut gio::ffi::GDBusMethodInfo, _> = method.to_glib_none();
+    // SAFETY: `stash.0` is a valid non-null `GDBusMethodInfo` owned by `method`, and GLib
+    // guarantees `in_args` is either NULL or a NULL-terminated array of valid `GDBusArgInfo*`.
+    unsafe {
+        let in_args = (*stash.0).in_args;
+        if in_args.is_null() {
+            return false;
+        }
+        let first = *in_args;
+        if first.is_null() || !(*in_args.add(1)).is_null() {
+            return false;
+        }
+        let sig_ptr = (*first).signature;
+        if sig_ptr.is_null() {
+            return false;
+        }
+        std::ffi::CStr::from_ptr(sig_ptr).to_str().ok() == Some("a(utdd)")
+    }
+}
+
+fn probe_batch_multitouch(conn: &DBusConnection) -> bool {
+    let reply = match conn.call_sync(
+        None,
+        CONSOLE_OBJECT_PATH,
+        IFACE_INTROSPECTABLE,
+        "Introspect",
+        None,
+        None,
+        DBusCallFlags::NONE,
+        DBUS_CALL_TIMEOUT_MS,
+        None::<&Cancellable>,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::debug!(?err, "Console_0 Introspect failed; using SendEvent fallback");
+            return false;
+        }
+    };
+    reply
+        .child_value(0)
+        .get::<String>()
+        .is_some_and(|xml| introspect_supports_batch_multitouch(&xml))
 }
 
 fn query_max_slots(conn: &DBusConnection) -> QemuResult<i32> {
@@ -1749,21 +1928,83 @@ mod tests {
         assert_eq!(metrics.fps_1s_live(), 500.0);
         assert_eq!(metrics.fps_1s_fast(), 500.0);
 
-        // Simulate idle longer than the 1.2s decay threshold.
-        metrics.last_frame_ns.store(1, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(2));
-        let now_ns = metrics.epoch.elapsed().as_nanos() as u64;
-        if now_ns > 1_200_000_000 {
-            assert_eq!(metrics.fps_1s_live(), 0.0);
-        } else {
-            // Shift window timestamps behind cutoff to verify stale expiry deterministically.
-            let stale = Instant::now() - Duration::from_secs(2);
-            let mut w = metrics.window.lock();
-            w.clear();
-            w.push_back(stale);
-            drop(w);
-            metrics.last_frame_ns.store(now_ns, Ordering::Relaxed);
-            assert_eq!(metrics.fps_1s_live(), 0.0);
+        // Deterministic rolling-window expiry check at 5ms bucket resolution.
+        let det = FrameMetrics::new();
+        for i in 0..1000u64 {
+            det.record_frame_at_ns(1600, 900, i * 1_000_000); // 1000 Hz across 0..999 ms
         }
+        assert_eq!(det.fps_1s_at_ns(999_000_000), 1000.0);
+        // 500 ms later (window [500..1499 ms]), half the frames have aged out of the 1-second window.
+        assert_eq!(det.fps_1s_at_ns(1_499_000_000), 500.0);
+        // After > 1.2s idle decay, FPS returns cleanly to 0.
+        assert_eq!(det.fps_1s_at_ns(2_300_000_000), 0.0);
+    }
+
+    #[test]
+    fn frame_metrics_lock_free_handles_concurrent_readers_and_writers() {
+        let metrics = Arc::new(FrameMetrics::new());
+        let writer = Arc::clone(&metrics);
+        let t = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                writer.record_frame(1600, 900);
+            }
+        });
+        for _ in 0..200 {
+            let fps = metrics.fps_1s_fast();
+            assert!((0.0..=2_000.0).contains(&fps));
+        }
+        t.join().expect("writer thread");
+        assert_eq!(metrics.snapshot().frame_count, 2_000);
+        assert_eq!(metrics.fps_1s_live(), 2_000.0);
+    }
+
+    #[test]
+    fn batch_multitouch_introspect_probe_and_variant_encoding() {
+        let stock_xml = r#"
+<node>
+  <interface name="org.qemu.Display1.MultiTouch">
+    <method name="SendEvent">
+      <arg type="u" name="kind" direction="in"/>
+      <arg type="t" name="num_slot" direction="in"/>
+      <arg type="d" name="x" direction="in"/>
+      <arg type="d" name="y" direction="in"/>
+    </method>
+  </interface>
+</node>
+"#;
+        let patched_xml = r#"
+<node>
+  <interface name="org.qemu.Display1.MultiTouch">
+    <method name="SendEvent">
+      <arg type="u" name="kind" direction="in"/>
+      <arg type="t" name="num_slot" direction="in"/>
+      <arg type="d" name="x" direction="in"/>
+      <arg type="d" name="y" direction="in"/>
+    </method>
+    <method name="SendEvents">
+      <arg type="a(utdd)" name="events" direction="in"/>
+    </method>
+  </interface>
+</node>
+"#;
+        let bad_sig_xml = r#"
+<node>
+  <interface name="org.qemu.Display1.MultiTouch">
+    <method name="SendEvents">
+      <arg type="a(uudd)" name="events" direction="in"/>
+    </method>
+  </interface>
+</node>
+"#;
+        assert!(!introspect_supports_batch_multitouch(stock_xml));
+        assert!(introspect_supports_batch_multitouch(patched_xml));
+        assert!(!introspect_supports_batch_multitouch(bad_sig_xml));
+
+        let body = encode_send_events_body(&[
+            (TouchKind::Begin as u32, 0, 100.0, 200.0),
+            (TouchKind::Update as u32, 1, 300.5, 400.5),
+        ]);
+        assert_eq!(body.type_().as_str(), "(a(utdd))");
+        assert_eq!(body.child_value(0).n_children(), 2);
     }
 }

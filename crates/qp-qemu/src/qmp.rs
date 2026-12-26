@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::{QemuError, QemuResult};
 
-const QMP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const QMP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const QMP_DBUS_FD_NAME: &str = "dbus-display";
 
 /// Guest execution status returned by `query-status`.
@@ -372,5 +372,10 @@ mod tests {
             tids,
             vec![("io_data".to_string(), 2001), ("io_ro".to_string(), 2002)]
         );
+    }
+
+    #[test]
+    fn qmp_retry_interval_uses_fast_10ms_startup_poll() {
+        assert_eq!(QMP_RETRY_INTERVAL, Duration::from_millis(10));
     }
 }

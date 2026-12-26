@@ -26,7 +26,7 @@ pub const REQUIRED_GKI612_MODULES: [&str; 20] = [
     "bluetooth.ko",
     "hci_vhci.ko",
 ];
-pub const INITRD_A17_SCHEMA_VERSION: u32 = 2;
+pub const INITRD_A17_SCHEMA_VERSION: u32 = 3;
 pub const BLUEZ: ArtifactSpec = ArtifactSpec {
     id: "bluez_vhci",
     filename: "bluez-5.88.tar.xz",
@@ -83,9 +83,18 @@ fn publish(tmp: &Path, image: &Path, stamp: &str, inputs: &str) -> QemuResult<()
 const SYSTEM_STAMP: &str = "system-a17.v1.sha256";
 const KERNEL_STAMP: &str = "kernel-a17.v1.sha256";
 
-fn bridge_inputs() -> String {
+fn local_teto_a17_so(paths: &AppPaths) -> Option<PathBuf> {
+    let p = paths.cache_dir.join("teto/local/libberberis_arm64.so");
+    p.is_file().then_some(p)
+}
+
+fn bridge_inputs(paths: &AppPaths) -> String {
+    let local_tag = local_teto_a17_so(paths)
+        .and_then(|p| fs::read(&p).ok())
+        .map(|bytes| format!(":local:{:x}", Sha256::digest(&bytes)))
+        .unwrap_or_default();
     format!(
-        "{}:{}:{:x}",
+        "{}:{}:{:x}{local_tag}",
         TETO_A17_BUNDLE.sha256,
         EMU_API37_SYSIMG.sha256,
         Sha256::digest(QP_BRIDGE_C_SOURCE)
@@ -95,7 +104,7 @@ fn bridge_inputs() -> String {
 pub fn a17_runtime_ready(paths: &AppPaths) -> bool {
     current(&paths.a17_system(), SYSTEM_STAMP, BLISS20_ISO.sha256)
         && current(&paths.a17_kernel(), KERNEL_STAMP, GKI612_BZIMAGE.sha256)
-        && current(&paths.a17_bridge(), A17_BRIDGE_STAMP, &bridge_inputs())
+        && current(&paths.a17_bridge(), A17_BRIDGE_STAMP, &bridge_inputs(paths))
         && current(&paths.a17_gapps(), A17_GAPPS_STAMP, MTG_A17_ZIP.sha256)
         && current(&paths.a17_initrd(), &initrd_stamp(), initrd_inputs())
 }
@@ -205,7 +214,7 @@ fn ensure_a17_dual_bridge(paths: &AppPaths, cb: &mut Progress) -> QemuResult<()>
     let bundle = ensure_artifact(&paths.cache_dir.join("teto"), &TETO_A17_BUNDLE, cb)?;
     let zip = ensure_artifact(&paths.images_dir(), &EMU_API37_SYSIMG, cb)?;
     let out = paths.a17_bridge();
-    let inputs = bridge_inputs();
+    let inputs = bridge_inputs(paths);
     if current(&out, A17_BRIDGE_STAMP, &inputs) {
         return Ok(());
     }
@@ -225,6 +234,9 @@ fn ensure_a17_dual_bridge(paths: &AppPaths, cb: &mut Progress) -> QemuResult<()>
         "bsdtar",
     )?;
     let system = root.join("system");
+    if let Some(local_so) = local_teto_a17_so(paths) {
+        fs::copy(&local_so, system.join("lib64/libberberis_arm64.so"))?;
+    }
     ndk::stage(&zip, &system)?;
     compile_bridge_for(
         &system.join("lib64/libqp_bridge.so"),
@@ -358,7 +370,10 @@ fn patch_init(script: &str) -> QemuResult<String> {
     if !script.contains(dev) || !script.contains(marker) {
         return Err(invalid("unexpected BlissOS init"));
     }
-    let load=format!("{dev}\tfor mod in {}; do\n\t\tbusybox insmod /gki-mods/$mod || echo \"[qp-a17] insmod $mod failed\" >/dev/ttyS0\n\tdone\n",REQUIRED_GKI612_MODULES.join(" "));
+    let load = format!(
+        "{dev}\tif [ ! -d /sys/bus/virtio/drivers/virtio_blk ]; then\n\t\tfor mod in {}; do\n\t\t\tbusybox insmod /gki-mods/$mod || echo \"[qp-a17] insmod $mod failed\" >/dev/ttyS0\n\t\tdone\n\tfi\n",
+        REQUIRED_GKI612_MODULES.join(" ")
+    );
     Ok(script
         .replacen(dev, &load, 1)
         .replacen(marker, &format!("{INIT}\n{marker}"), 1))
@@ -618,10 +633,28 @@ mod tests {
             "ro.debuggable=0",
             "ro.adb.secure=1",
             "ro.surface_flinger.game_default_frame_rate_override=1000",
+            "ro.input.resampling=0",
+            "ro.sf.disable_blurs=1",
+            "dalvik.vm.usejitprofiles=true",
+            "ro.lmk.use_psi=true",
         ] {
             assert!(props.lines().any(|s| s == line), "{line}");
         }
         assert!(!props.contains("ro.hardware.vulkan=adreno"));
+        assert!(INIT.contains("losetup --direct-io=on"));
+        for needle in [
+            "set-fixed-performance-mode-enabled true",
+            "window_animation_scale 0",
+            "cached_apps_freezer enabled",
+            "/dev/cpuctl/top-app/cpu.shares",
+            "/dev/cpuctl/background/cpu.shares",
+            "echo \"${_bg_start}-${_last}\" > /dev/cpuset/background/cpus",
+            "/proc/irq/${_irq}/smp_affinity",
+            "echo fq > /proc/sys/net/core/default_qdisc",
+            "echo bbr > /proc/sys/net/ipv4/tcp_congestion_control",
+        ] {
+            assert!(POST.contains(needle), "missing in A17 post_boot.sh: {needle}");
+        }
     }
 
     #[test]

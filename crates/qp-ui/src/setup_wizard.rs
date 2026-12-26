@@ -18,7 +18,8 @@ use qp_core::i18n::{tr, tr_fmt, Locale};
 use qp_core::models::{AndroidVersion, InstanceId};
 use qp_core::paths::AppPaths;
 use qp_qemu::provision::{
-    provision_bliss16_gki61, provision_bliss20_gki612, resolve_kernel_bzimage, BLISS16_ISO, InitrdPatchConfig,
+    provision_bliss16_gki61, provision_bliss20_gki612, resolve_a17_kernel_bzimage,
+    resolve_kernel_bzimage, BLISS16_ISO, InitrdPatchConfig,
     ProvisionProgress, ProvisionStage,
 };
 
@@ -138,7 +139,7 @@ fn file_states_on_disk(paths: &AppPaths, id: &InstanceId, a17: bool) -> (bool, b
     if a17 {
         return (
             paths.a17_system().is_file() && paths.a17_gapps().is_file(),
-            paths.a17_kernel().is_file()
+            resolve_a17_kernel_bzimage(paths).is_file()
                 && paths.a17_initrd().is_file()
                 && paths.a17_bridge().is_file(),
             storage_ready,

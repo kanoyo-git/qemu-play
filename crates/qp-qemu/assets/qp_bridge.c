@@ -401,7 +401,7 @@ static bool qp_initialize(const void *runtime_cbs, const char *private_dir,
     // SO2 benefits from optimizing shorter hot regions on Teto. Keep explicit
     // environment overrides and other packages' JIT settings intact.
     if (strcmp(chosen_mode, "teto") == 0 && strcmp(pkg, "com.axlebolt.standoff2") == 0 &&
-        setenv("BERBERIS_GEARUP_MIN_INSNS", "5", 0) != 0) {
+        setenv("BERBERIS_GEARUP_MIN_INSNS", "4", 0) != 0) {
         __android_log_print(QP_LOG_ERROR, "QPBridge", "failed to set SO2 JIT threshold");
     }
 

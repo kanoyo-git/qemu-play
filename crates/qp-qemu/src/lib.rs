@@ -189,12 +189,14 @@ pub use provision::{
     MTG_A17_ZIP, REQUIRED_GKI612_MODULES, TETO_A17_BUNDLE,
     create_sparse_userdata, ensure_artifact, ensure_initrd_current, ensure_teto_overlay,
     ensure_userdata_project_quota, extract_bliss16_from_iso, initrd_needs_rebuild,
-    patch_bliss16_init_script, provision_bliss16_gki61, resolve_custom_qemu_lib_dir,
-    resolve_kernel_bzimage, resolve_qemu_binary, restore_userdata_tar_zst, sha256_file,
+    patch_bliss16_init_script, provision_bliss16_gki61, resolve_a17_kernel_bzimage,
+    resolve_custom_qemu_lib_dir, resolve_kernel_bzimage, resolve_qemu_binary,
+    restore_userdata_tar_zst, sha256_file,
     verify_sha256, ArtifactSpec, InitrdPatchConfig, ProvisionProgress, ProvisionStage,
     ProvisionedAssets, BLISS16_ISO, DEFAULT_DEVICE_PROPS, GKI61_BZIMAGE, GKI61_INITRAMFS,
     HARDENED_DEVICE_PROPS, INITRD_SCHEMA_MARKER_REL, INITRD_SCHEMA_VERSION,
-    QEMUPLAY_KERNEL_FILENAME, QEMUPLAY_LIB_REL, QEMUPLAY_QEMU_REL, REQUIRED_GKI61_MODULES,
+    QEMUPLAY_A17_KERNEL_FILENAME, QEMUPLAY_KERNEL_FILENAME, QEMUPLAY_LIB_REL, QEMUPLAY_QEMU_REL,
+    REQUIRED_GKI61_MODULES,
     TANGORPRO_FINGERPRINT, TETO_A13_BUNDLE, TETO_OVERLAY_FILENAME,
 };
 pub use qmp::{QmpClient, QmpMouseInfo, VmStatus};

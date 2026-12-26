@@ -1,6 +1,7 @@
 //! Clean-room Keymapper Runtime Engine implementing all 15 control primitives,
 //! the 4-state input handling gate, safe bounded script interpreter, and JSON/TOML scheme store.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fs;
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::qkey::{
     canonical_name_to_qnum, canonicalize_binding_token, normalize_binding_token,
-    parse_combo_tokens, token_matches,
+    normalize_binding_token_cow, parse_combo_tokens, token_matches,
 };
 use crate::sink::{GuestInputEvent, HostInputEvent, InputSink, TouchKind, ViewportGeometry};
 use crate::touch_pool::{SlotOwner, TouchPool};
@@ -43,6 +44,17 @@ const AIM_RECENTER_SETTLE_MS: u64 = 1;
 /// Shared mouse-to-touch pan pacing interval (500 Hz): strictly exceeds 2x 240 Hz Nyquist while
 /// halving QEMU 64-entry virtqueue and Android InputDispatcher load during multi-slot combat.
 pub const PAN_STEP_INTERVAL_MS: u64 = 2;
+/// Ultra-high-FPS mouse-to-touch pan pacing interval (1000 Hz) when guest target FPS > 240 Hz.
+pub const ULTRA_HIGH_FPS_PAN_INTERVAL_MS: u64 = 1;
+
+/// Returns the authoritative pan pacing interval for a guest target refresh rate.
+pub const fn pan_interval_for_target_fps(target_fps: u32) -> Duration {
+    if target_fps > 240 {
+        Duration::from_millis(ULTRA_HIGH_FPS_PAN_INTERVAL_MS)
+    } else {
+        Duration::from_millis(PAN_STEP_INTERVAL_MS)
+    }
+}
 const AIM_IDLE_RECENTER_MS: u64 = 220;
 const AIM_IDLE_EDGE_THRESHOLD_PCT: f64 = 16.0;
 const AIM_MIN_DRAIN_VEL_PCT_PER_MS: f64 = 0.08;
@@ -102,6 +114,42 @@ pub struct OverlaySnapshot {
     pub aim_suspended: bool,
     pub overlay_opacity: f32,
     pub controls: Vec<OverlayControlSnapshot>,
+}
+
+/// Compact active-control HUD state published on every press/release without cloning strings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OverlayActiveState {
+    pub has_active_profile: bool,
+    pub aim_locked: bool,
+    pub aim_suspended: bool,
+    pub active_mask_lo: u64,
+    pub active_mask_hi: u64,
+    /// Overflow active indices for schemes with more than 128 controls.
+    pub active_extra: Vec<u16>,
+}
+
+impl OverlayActiveState {
+    pub fn is_active(&self, idx: usize) -> bool {
+        if idx < 64 {
+            (self.active_mask_lo & (1u64 << idx)) != 0
+        } else if idx < 128 {
+            (self.active_mask_hi & (1u64 << (idx - 64))) != 0
+        } else {
+            u16::try_from(idx).is_ok_and(|i| self.active_extra.contains(&i))
+        }
+    }
+
+    pub fn set_active(&mut self, idx: usize) {
+        if idx < 64 {
+            self.active_mask_lo |= 1u64 << idx;
+        } else if idx < 128 {
+            self.active_mask_hi |= 1u64 << (idx - 64);
+        } else if let Ok(i) = u16::try_from(idx) {
+            if !self.active_extra.contains(&i) {
+                self.active_extra.push(i);
+            }
+        }
+    }
 }
 
 /// Persists and resolves per-app control schemes (JSON primary, TOML supported).
@@ -385,7 +433,7 @@ impl ComboBinding {
         }
     }
 
-    fn matches_press(&self, pressed_token: &str, held: &HashSet<String>) -> bool {
+    fn matches_press(&self, pressed_token: &str, held: &HashSet<Cow<'static, str>>) -> bool {
         if !self.parts.iter().any(|p| token_matches(p, pressed_token)) {
             return false;
         }
@@ -405,11 +453,15 @@ fn compile_bindings(raw: &[String]) -> Vec<ComboBinding> {
         .collect()
 }
 
-fn any_matches_press(bindings: &[ComboBinding], token: &str, held: &HashSet<String>) -> bool {
+fn any_matches_press(
+    bindings: &[ComboBinding],
+    token: &str,
+    held: &HashSet<Cow<'static, str>>,
+) -> bool {
     bindings.iter().any(|b| b.matches_press(token, held))
 }
 
-fn any_held(bindings: &[ComboBinding], held: &HashSet<String>) -> bool {
+fn any_held(bindings: &[ComboBinding], held: &HashSet<Cow<'static, str>>) -> bool {
     bindings
         .iter()
         .any(|b| b.parts.iter().all(|p| held.iter().any(|h| token_matches(p, h))))
@@ -892,7 +944,7 @@ pub struct KeymapperEngine {
     bypass: bool,
     has_active_profile: bool,
     overlay_opacity: f32,
-    pressed_tokens: HashSet<String>,
+    pressed_tokens: HashSet<Cow<'static, str>>,
     forwarded_qcodes: HashSet<u32>,
     last_cursor_norm: (f64, f64),
     direct_pointer_down: bool,
@@ -904,7 +956,11 @@ pub struct KeymapperEngine {
     script_aim_resume_rect: Option<(f64, f64, f64, f64)>,
     script_aim_resume_at: Option<Instant>,
     controls: Vec<ControlMeta>,
+    aim_locked_cached: bool,
+    aim_suspended_cached: bool,
+    pan_step_interval: Duration,
     overlay_dirty: bool,
+    overlay_layout_dirty: bool,
 }
 
 impl KeymapperEngine {
@@ -939,7 +995,11 @@ impl KeymapperEngine {
             script_aim_resume_rect: None,
             script_aim_resume_at: None,
             controls: Vec::new(),
+            aim_locked_cached: false,
+            aim_suspended_cached: false,
+            pan_step_interval: Duration::from_millis(PAN_STEP_INTERVAL_MS),
             overlay_dirty: true,
+            overlay_layout_dirty: true,
         };
         engine.rebuild_runtime_controls();
         engine
@@ -953,6 +1013,19 @@ impl KeymapperEngine {
     pub fn with_subpixel_touch(mut self, enabled: bool) -> Self {
         self.pool.set_subpixel(enabled);
         self
+    }
+
+    pub fn with_target_fps(mut self, target_fps: u32) -> Self {
+        self.set_target_fps(target_fps);
+        self
+    }
+
+    pub fn set_target_fps(&mut self, target_fps: u32) {
+        self.pan_step_interval = pan_interval_for_target_fps(target_fps);
+    }
+
+    pub fn pan_step_interval(&self) -> Duration {
+        self.pan_step_interval
     }
 
     pub fn gate_state(&self) -> InputGateState {
@@ -978,29 +1051,64 @@ impl KeymapperEngine {
     pub fn set_overlay_opacity(&mut self, opacity: f32) {
         self.overlay_opacity = opacity.clamp(0.0, 1.0);
         self.overlay_dirty = true;
+        self.overlay_layout_dirty = true;
     }
 
     pub fn take_overlay_dirty(&mut self) -> bool {
-        let d = self.overlay_dirty;
+        let d = self.overlay_dirty || self.overlay_layout_dirty;
         self.overlay_dirty = false;
         d
     }
 
-    pub fn is_pointer_locked(&self) -> bool {
-        if self.gate != InputGateState::MappingActive {
-            return false;
+    pub fn take_overlay_layout_dirty(&mut self) -> bool {
+        let d = self.overlay_layout_dirty;
+        self.overlay_layout_dirty = false;
+        d
+    }
+
+    fn refresh_aim_lock_cache(&mut self) {
+        let mut locked = false;
+        let mut suspended = false;
+        for c in &self.controls {
+            if let RuntimeControl::AimPanShoot { state, .. } = &c.runtime {
+                if state.locked {
+                    if state.suspended {
+                        suspended = true;
+                    } else {
+                        locked = true;
+                    }
+                }
+            }
         }
-        self.controls.iter().any(|c| match &c.runtime {
-            RuntimeControl::AimPanShoot { state, .. } => state.locked && !state.suspended,
-            _ => false,
-        })
+        self.aim_locked_cached = self.gate == InputGateState::MappingActive && locked;
+        self.aim_suspended_cached = suspended;
+    }
+
+    pub fn is_pointer_locked(&self) -> bool {
+        self.aim_locked_cached
     }
 
     pub fn is_aim_suspended(&self) -> bool {
-        self.controls.iter().any(|c| match &c.runtime {
-            RuntimeControl::AimPanShoot { state, .. } => state.locked && state.suspended,
-            _ => false,
-        })
+        self.aim_suspended_cached
+    }
+
+    /// Computes compact active-control flags without cloning any control strings.
+    pub fn overlay_active_state(&self) -> OverlayActiveState {
+        let mut out = OverlayActiveState {
+            has_active_profile: self.has_active_profile,
+            aim_locked: self.aim_locked_cached,
+            aim_suspended: self.aim_suspended_cached,
+            active_mask_lo: 0,
+            active_mask_hi: 0,
+            active_extra: Vec::new(),
+        };
+        for (idx, meta) in self.controls.iter().enumerate() {
+            let (_, _, active, _) = control_overlay_info(&meta.runtime);
+            if active {
+                out.set_active(idx);
+            }
+        }
+        out
     }
 
     pub fn bookmarked_schemes(&self) -> Vec<&ControlScheme> {
@@ -1038,6 +1146,7 @@ impl KeymapperEngine {
             .ok_or_else(|| InputError::SchemeNotFound(scheme_id.to_string()))?;
         scheme.bookmarked = bookmarked;
         self.overlay_dirty = true;
+        self.overlay_layout_dirty = true;
         Ok(())
     }
 
@@ -1060,6 +1169,7 @@ impl KeymapperEngine {
         self.rebuild_runtime_controls();
         self.recompute_gate(sink)?;
         self.overlay_dirty = true;
+        self.overlay_layout_dirty = true;
         Ok(())
     }
 
@@ -1083,6 +1193,7 @@ impl KeymapperEngine {
         self.rebuild_runtime_controls();
         self.recompute_gate(sink)?;
         self.overlay_dirty = true;
+        self.overlay_layout_dirty = true;
         Ok(())
     }
 
@@ -1196,6 +1307,12 @@ impl KeymapperEngine {
             HostInputEvent::KeyUp { key, qcode } => {
                 self.handle_key_up(&key, qcode, now, sink)?;
             }
+            HostInputEvent::KeyDownCow { key, qcode } => {
+                self.handle_key_down(&key, qcode, now, sink)?;
+            }
+            HostInputEvent::KeyUpCow { key, qcode } => {
+                self.handle_key_up(&key, qcode, now, sink)?;
+            }
             HostInputEvent::MouseButton { button, down, x, y } => {
                 let norm = self.viewport.surface_to_norm_clamped(x, y);
                 self.last_cursor_norm = norm;
@@ -1209,7 +1326,7 @@ impl KeymapperEngine {
                         self.confirm_manual_moba_skills(sink)?;
                     }
                     let consumed = if down {
-                        self.pressed_tokens.insert(token.to_string());
+                        self.pressed_tokens.insert(Cow::Borrowed(token));
                         self.dispatch_token_down(token, now, sink)?
                     } else {
                         self.pressed_tokens.remove(token);
@@ -1267,7 +1384,7 @@ impl KeymapperEngine {
                     self.update_cursor_dependent_controls(norm, now, sink)?;
                 }
                 if self.direct_pointer_down && !self.is_pointer_locked() {
-                    let pan_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
+                    let pan_interval = self.pan_step_interval;
                     let ready = self
                         .direct_pointer_last_emit_at
                         .is_none_or(|t| now >= t + pan_interval);
@@ -1283,7 +1400,12 @@ impl KeymapperEngine {
             }
             HostInputEvent::MouseMoveRel { dx, dy } => {
                 if self.gate == InputGateState::MappingActive {
-                    self.handle_mouse_rel(dx, dy, now, sink)?;
+                    self.handle_mouse_rel(dx, dy, false, now, sink)?;
+                }
+            }
+            HostInputEvent::MouseMoveRelPaced { dx, dy } => {
+                if self.gate == InputGateState::MappingActive {
+                    self.handle_mouse_rel(dx, dy, true, now, sink)?;
                 }
             }
             HostInputEvent::Scroll { dx, dy } => {
@@ -1445,7 +1567,7 @@ impl KeymapperEngine {
         {
             consider(
                 self.direct_pointer_last_emit_at.unwrap_or_else(Instant::now)
-                    + Duration::from_millis(PAN_STEP_INTERVAL_MS),
+                    + self.pan_step_interval,
             );
         }
         if self.gate != InputGateState::MappingActive {
@@ -1489,7 +1611,7 @@ impl KeymapperEngine {
                     {
                         consider(
                             state.last_pan_emit_at.unwrap_or_else(Instant::now)
-                                + Duration::from_millis(PAN_STEP_INTERVAL_MS),
+                                + self.pan_step_interval,
                         );
                     } else if state.stick_vec.0.abs() > 0.01 || state.stick_vec.1.abs() > 0.01 {
                         consider(state.last_tick_at.unwrap_or_else(Instant::now) + tick_delta);
@@ -1615,7 +1737,7 @@ impl KeymapperEngine {
         }
         if self.direct_pointer_down && !self.is_pointer_locked() {
             if let Some(norm) = self.direct_pointer_pending_norm {
-                let pan_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
+                let pan_interval = self.pan_step_interval;
                 let ready = self
                     .direct_pointer_last_emit_at
                     .is_none_or(|t| now >= t + pan_interval);
@@ -1637,6 +1759,7 @@ impl KeymapperEngine {
             }
         }
         let vp = self.viewport;
+        let pan_interval = self.pan_step_interval;
         let cursor = self.last_cursor_norm;
         let aim_locked_now = self.is_pointer_locked();
         let mut aim_requests: Vec<ScriptAimAction> = Vec::new();
@@ -1812,13 +1935,12 @@ impl KeymapperEngine {
                         && (state.pending_dx.abs() > 1e-4 || state.pending_dy.abs() > 1e-4)
                     {
                         state.pan_settle_until = None;
-                        let pan_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
                         let due_at = state.last_pan_emit_at.map(|t| t + pan_interval);
                         let ready = due_at.is_none_or(|d| now >= d);
                         if ready {
                             state.last_tick_at = Some(now);
                             let mag = state.pending_dx.hypot(state.pending_dy);
-                            let step_ms = PAN_STEP_INTERVAL_MS as f64;
+                            let step_ms = pan_interval.as_secs_f64() * 1000.0;
                             let max_step = if state.pending_from_recenter {
                                 (state.ema_vel_pct_per_ms * 1.25 * step_ms).clamp(
                                     AIM_MIN_DRAIN_VEL_PCT_PER_MS * step_ms,
@@ -1852,6 +1974,7 @@ impl KeymapperEngine {
                                 step_dy,
                                 *edge_margin_pct as f64,
                                 *recenter_delay_ms,
+                                pan_interval,
                                 now,
                                 &vp,
                                 state,
@@ -1894,6 +2017,8 @@ impl KeymapperEngine {
                             dy,
                             *edge_margin_pct as f64,
                             *recenter_delay_ms,
+                            pan_interval,
+                            false,
                             prev_tick_at,
                             now,
                             &vp,
@@ -2340,7 +2465,9 @@ impl KeymapperEngine {
                 self.direct_pointer_pending_norm = None;
                 self.pool.release_all(sink)?;
             }
+            self.refresh_aim_lock_cache();
             self.overlay_dirty = true;
+            self.overlay_layout_dirty = true;
         }
         Ok(())
     }
@@ -2461,6 +2588,7 @@ impl KeymapperEngine {
                 RuntimeControl::GamepadBinding { active, .. } => *active = false,
             }
         }
+        self.refresh_aim_lock_cache();
         Ok(())
     }
 
@@ -2484,13 +2612,13 @@ impl KeymapperEngine {
             InputGateState::MappingActive => {}
         }
 
-        let token = normalize_binding_token(raw_key);
+        let token = normalize_binding_token_cow(raw_key);
         let is_repeat = !self.pressed_tokens.insert(token.clone());
         if is_repeat {
             return Ok(());
         }
 
-        let consumed = self.dispatch_token_down(&token, now, sink)?;
+        let consumed = self.dispatch_token_down(token.as_ref(), now, sink)?;
         if !consumed && self.scheme_file.unmapped_key_policy == UnmappedKeyPolicy::Forward {
             if let Some(qc) = qcode {
                 self.forwarded_qcodes.insert(qc);
@@ -2523,9 +2651,9 @@ impl KeymapperEngine {
             InputGateState::MappingActive => {}
         }
 
-        let token = normalize_binding_token(raw_key);
-        self.pressed_tokens.remove(&token);
-        let _consumed = self.dispatch_token_up(&token, now, sink)?;
+        let token = normalize_binding_token_cow(raw_key);
+        self.pressed_tokens.remove(token.as_ref());
+        let _consumed = self.dispatch_token_up(token.as_ref(), now, sink)?;
         if let Some(qc) = qcode {
             if self.forwarded_qcodes.remove(&qc) {
                 sink.send(GuestInputEvent::Key {
@@ -2753,6 +2881,7 @@ impl KeymapperEngine {
                                         fdy,
                                         *edge_margin_pct as f64,
                                         *recenter_delay_ms,
+                                        self.pan_step_interval,
                                         now,
                                         &vp,
                                         state,
@@ -3233,6 +3362,7 @@ impl KeymapperEngine {
             self.exclusive_until = Some(until);
         }
         if overlay_changed {
+            self.refresh_aim_lock_cache();
             self.overlay_dirty = true;
         }
         if started_script {
@@ -3672,6 +3802,7 @@ impl KeymapperEngine {
             }
         }
         if overlay_changed {
+            self.refresh_aim_lock_cache();
             self.overlay_dirty = true;
         }
         Ok(consumed)
@@ -3681,10 +3812,12 @@ impl KeymapperEngine {
         &mut self,
         dx: f64,
         dy: f64,
+        pre_paced: bool,
         now: Instant,
         sink: &mut dyn InputSink,
     ) -> Result<(), InputError> {
         let vp = self.viewport;
+        let pan_interval = self.pan_step_interval;
         for (idx, meta) in self.controls.iter_mut().enumerate() {
             let ctrl_idx = idx as u16;
             match &mut meta.runtime {
@@ -3750,6 +3883,8 @@ impl KeymapperEngine {
                         sy,
                         *edge_margin_pct as f64,
                         *recenter_delay_ms,
+                        pan_interval,
+                        pre_paced,
                         prev_move_at,
                         now,
                         &vp,
@@ -4127,6 +4262,7 @@ impl KeymapperEngine {
                 self.overlay_dirty = true;
             }
         }
+        self.refresh_aim_lock_cache();
         Ok(())
     }
 
@@ -4135,6 +4271,8 @@ impl KeymapperEngine {
         self.script_aim_resume_rect = None;
         self.script_aim_resume_at = None;
         self.controls.clear();
+        self.aim_locked_cached = false;
+        self.aim_suspended_cached = false;
         let Some(scheme) = self.scheme_file.active_scheme() else {
             return;
         };
@@ -4751,6 +4889,8 @@ fn apply_pan_delta(
     dy: f64,
     edge_margin_pct: f64,
     recenter_delay_ms: u32,
+    pan_interval: Duration,
+    pre_paced: bool,
     prev_move_at: Option<Instant>,
     now: Instant,
     vp: &ViewportGeometry,
@@ -4759,13 +4899,14 @@ fn apply_pan_delta(
     sink: &mut dyn InputSink,
 ) -> Result<(), InputError> {
     let step_mag = dx.hypot(dy);
+    let pan_ms = (pan_interval.as_secs_f64() * 1000.0).max(0.5);
     let raw_dt_ms = prev_move_at
         .map(|t| now.saturating_duration_since(t).as_secs_f64() * 1000.0)
-        .unwrap_or(PAN_STEP_INTERVAL_MS as f64);
+        .unwrap_or(pan_ms);
     let is_after_rest = prev_move_at.is_none() || raw_dt_ms > AIM_VEL_RESET_GAP_MS;
     let dt_ms = if is_after_rest {
         // After a pause, the delta arrived in the active packet interval rather than across the silence.
-        PAN_STEP_INTERVAL_MS as f64
+        pan_ms
     } else {
         raw_dt_ms.clamp(0.125, AIM_VEL_RESET_GAP_MS)
     };
@@ -4785,10 +4926,17 @@ fn apply_pan_delta(
         let alpha = 1.0 - (-dt_ms / tau_ms).exp();
         state.ema_vel_pct_per_ms += alpha * (inst_vel - state.ema_vel_pct_per_ms);
     }
-    let pan_interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
     let has_pending = state.pending_dx.abs() > 1e-4 || state.pending_dy.abs() > 1e-4;
-    let pacing_wait =
-        state.pan_down && state.last_pan_emit_at.is_some_and(|t| now < t + pan_interval);
+    // When upstream evdev coalescing already paced this delta, avoid fighting a second pacer clock;
+    // for unpaced sources (Wayland relative_pointer), allow 1/8 interval phase tolerance against
+    // scheduling jitter so packets arriving ~100-250 us early do not stall by a full step.
+    let pacing_wait = if pre_paced {
+        false
+    } else {
+        let phase_tol = pan_interval / 8;
+        let min_step = pan_interval.saturating_sub(phase_tol);
+        state.pan_down && state.last_pan_emit_at.is_some_and(|t| now < t + min_step)
+    };
     let in_recenter_gap = state.recenter_at.is_some()
         || !state.pan_down
         || state.pan_settle_until.is_some_and(|t| now < t);
@@ -4809,6 +4957,7 @@ fn apply_pan_delta(
         dy,
         edge_margin_pct,
         recenter_delay_ms,
+        pan_interval,
         now,
         vp,
         state,
@@ -4825,6 +4974,7 @@ fn apply_pan_step_direct(
     dy: f64,
     edge_margin_pct: f64,
     recenter_delay_ms: u32,
+    pan_interval: Duration,
     now: Instant,
     vp: &ViewportGeometry,
     state: &mut AimState,
@@ -4886,11 +5036,10 @@ fn apply_pan_step_direct(
         state.cur_y = ny;
         let (gx, gy) = vp.norm_to_guest_px(nx, ny);
         pool.update(&owner, gx, gy, sink)?;
-        let interval = Duration::from_millis(PAN_STEP_INTERVAL_MS);
         state.last_pan_emit_at = Some(match state.last_pan_emit_at {
             Some(prev) => {
-                let target = prev + interval;
-                if now >= target && now < target + interval {
+                let target = prev + pan_interval;
+                if now >= target && now < target + pan_interval {
                     target
                 } else {
                     now
@@ -5893,4 +6042,219 @@ fn sample_polyline(points: &[(f64, f64)], t: f64) -> (f64, f64) {
         (a.0 + (b.0 - a.0) * local_t).clamp(0.0, 100.0),
         (a.1 + (b.1 - a.1) * local_t).clamp(0.0, 100.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qp_core::keymap::{
+        ExclusiveConfig, OverlayConfig, RecenterConfig, SchemeOrigin, SCHEMA_VERSION,
+    };
+
+    #[derive(Default)]
+    struct VecSink(Vec<GuestInputEvent>);
+    impl InputSink for VecSink {
+        fn send(&mut self, event: GuestInputEvent) -> Result<(), InputError> {
+            self.0.push(event);
+            Ok(())
+        }
+    }
+
+    fn fps_scheme() -> ControlSchemeFile {
+        ControlSchemeFile {
+            schema_version: SCHEMA_VERSION,
+            package_id: "com.test.fps".to_string(),
+            unmapped_key_policy: UnmappedKeyPolicy::Suppress,
+            active_scheme_id: "fps".to_string(),
+            schemes: vec![ControlScheme {
+                id: "fps".to_string(),
+                name: "FPS".to_string(),
+                origin: SchemeOrigin::User,
+                bookmarked: false,
+                keyboard_layout: "en-US".to_string(),
+                overlay_opacity: 0.7,
+                controls: vec![
+                    ControlItem {
+                        id: "tap_jump".to_string(),
+                        category: "action".to_string(),
+                        label: LocalizedText::new("Jump", "Jump"),
+                        overlay: OverlayConfig::default(),
+                        exclusive: ExclusiveConfig::default(),
+                        note: None,
+                        kind: ControlKind::Tap {
+                            anchor: Point2D::new(80.0, 75.0),
+                            keys: vec!["Space".to_string()],
+                        },
+                    },
+                    ControlItem {
+                        id: "aim".to_string(),
+                        category: "aim".to_string(),
+                        label: LocalizedText::new("Aim", "Aim"),
+                        overlay: OverlayConfig::default(),
+                        exclusive: ExclusiveConfig::default(),
+                        note: None,
+                        kind: ControlKind::AimPanShoot {
+                            anchor: Point2D::new(60.0, 50.0),
+                            toggle_keys: vec!["F1".to_string()],
+                            suspend_keys: vec!["AltLeft".to_string()],
+                            sensitivity_x: 1.0,
+                            sensitivity_ratio_y: 1.0,
+                            mouse_acceleration: false,
+                            recenter: RecenterConfig {
+                                edge_margin_pct: 5.0,
+                                delay_ms: 2,
+                            },
+                            fire: None,
+                            free_look: None,
+                            ads_modifier: None,
+                            gamepad_stick: None,
+                            gamepad_sensitivity: 1.0,
+                            auto_disable: false,
+                        },
+                    },
+                ],
+            }],
+            gamepad_settings: Default::default(),
+        }
+    }
+
+    #[test]
+    fn aim_lock_cache_and_compact_overlay_active_state_stay_in_sync() {
+        let mut eng = KeymapperEngine::new(fps_scheme(), ViewportGeometry::new(1600, 900), 10);
+        let mut sink = VecSink::default();
+        let t0 = Instant::now();
+        eng.handle_event(HostInputEvent::FocusChanged(true), t0, &mut sink).unwrap();
+        assert!(!eng.is_pointer_locked());
+        assert!(!eng.is_aim_suspended());
+
+        // Zero-alloc Cow key press activates Tap control #0 without marking layout dirty.
+        let _ = eng.take_overlay_layout_dirty();
+        let _ = eng.take_overlay_dirty();
+        eng.handle_event(
+            HostInputEvent::KeyDownCow {
+                key: Cow::Borrowed("Space"),
+                qcode: Some(0x39),
+            },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(eng.take_overlay_dirty());
+        assert!(!eng.take_overlay_layout_dirty());
+        let active = eng.overlay_active_state();
+        assert!(active.is_active(0));
+        assert!(!active.is_active(1));
+
+        // Toggle aim lock via Cow key -> cached lock becomes true, suspend toggles cleanly.
+        eng.handle_event(
+            HostInputEvent::KeyDownCow {
+                key: Cow::Borrowed("F1"),
+                qcode: Some(0x3b),
+            },
+            t0 + Duration::from_millis(2),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(eng.is_pointer_locked());
+        assert!(eng.overlay_active_state().aim_locked);
+        assert!(eng.overlay_active_state().is_active(1));
+
+        eng.handle_event(
+            HostInputEvent::KeyDownCow {
+                key: Cow::Borrowed("AltLeft"),
+                qcode: Some(0x38),
+            },
+            t0 + Duration::from_millis(4),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!eng.is_pointer_locked());
+        assert!(eng.is_aim_suspended());
+
+        eng.handle_event(
+            HostInputEvent::KeyUpCow {
+                key: Cow::Borrowed("AltLeft"),
+                qcode: Some(0x38),
+            },
+            t0 + Duration::from_millis(6),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(eng.is_pointer_locked());
+        assert!(!eng.is_aim_suspended());
+
+        // Focus loss clears cached aim lock immediately.
+        eng.handle_event(
+            HostInputEvent::FocusChanged(false),
+            t0 + Duration::from_millis(8),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(!eng.is_pointer_locked());
+        assert!(!eng.is_aim_suspended());
+    }
+
+    #[test]
+    fn pre_paced_evdev_pan_does_not_stall_on_early_jitter_and_ultra_fps_uses_1ms() {
+        assert_eq!(pan_interval_for_target_fps(60), Duration::from_millis(2));
+        assert_eq!(pan_interval_for_target_fps(240), Duration::from_millis(2));
+        assert_eq!(pan_interval_for_target_fps(241), Duration::from_millis(1));
+        assert_eq!(pan_interval_for_target_fps(1000), Duration::from_millis(1));
+
+        let mut eng = KeymapperEngine::new(fps_scheme(), ViewportGeometry::new(1600, 900), 10);
+        let mut sink = VecSink::default();
+        let t0 = Instant::now();
+        eng.handle_event(HostInputEvent::FocusChanged(true), t0, &mut sink).unwrap();
+        eng.handle_event(
+            HostInputEvent::KeyDownCow {
+                key: Cow::Borrowed("F1"),
+                qcode: None,
+            },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+        sink.0.clear();
+
+        // First pre-paced evdev delta at t0, second arriving 1900 us later (100 us early jitter):
+        // must emit immediately without getting trapped in a 2 ms second-pacer stall.
+        eng.handle_event(
+            HostInputEvent::MouseMoveRelPaced { dx: 10.0, dy: 0.0 },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+        eng.handle_event(
+            HostInputEvent::MouseMoveRelPaced { dx: 10.0, dy: 0.0 },
+            t0 + Duration::from_micros(1900),
+            &mut sink,
+        )
+        .unwrap();
+        let updates = sink
+            .0
+            .iter()
+            .filter(|e| matches!(e, GuestInputEvent::Touch { kind: TouchKind::Update, .. }))
+            .count();
+        assert_eq!(updates, 2, "pre-paced evdev motion must not stall on sub-ms phase jitter");
+
+        // Ultra-high FPS (480 Hz) lowers engine pan pacing interval to 1 ms.
+        eng.set_target_fps(480);
+        assert_eq!(eng.pan_step_interval(), Duration::from_millis(1));
+        sink.0.clear();
+        let t1 = t0 + Duration::from_millis(10);
+        eng.handle_event(HostInputEvent::MouseMoveRel { dx: 8.0, dy: 0.0 }, t1, &mut sink)
+            .unwrap();
+        eng.handle_event(
+            HostInputEvent::MouseMoveRel { dx: 8.0, dy: 0.0 },
+            t1 + Duration::from_millis(1),
+            &mut sink,
+        )
+        .unwrap();
+        let updates_1ms = sink
+            .0
+            .iter()
+            .filter(|e| matches!(e, GuestInputEvent::Touch { kind: TouchKind::Update, .. }))
+            .count();
+        assert_eq!(updates_1ms, 2, "1 ms pan cadence must emit back-to-back 1 ms deltas at >240 Hz");
+    }
 }

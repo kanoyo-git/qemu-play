@@ -1,4 +1,19 @@
 # Sourced in the initramfs after the hardware profile has been resolved.
+QP_DEX2OAT_THREADS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 4)
+case "$QP_DEX2OAT_THREADS" in ''|*[!0-9]*) QP_DEX2OAT_THREADS=4 ;; esac
+QP_DEX2OAT_THREADS=$((QP_DEX2OAT_THREADS - 1))
+[ "$QP_DEX2OAT_THREADS" -lt 2 ] && QP_DEX2OAT_THREADS=2
+[ "$QP_DEX2OAT_THREADS" -gt 6 ] && QP_DEX2OAT_THREADS=6
+QP_REAL_RAM_KB=$(busybox awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
+case "$QP_REAL_RAM_KB" in ''|*[!0-9]*) QP_REAL_RAM_KB=0 ;; esac
+if [ "$QP_REAL_RAM_KB" -ge 3670016 ]; then
+    QP_HEAP_GROWTH="384m"
+    QP_HEAP_SIZE="512m"
+else
+    QP_HEAP_GROWTH="256m"
+    QP_HEAP_SIZE="512m"
+fi
+
 cat > /tmp/qp_device.prop <<PROPEOF
 ro.hardware.hwcomposer=drm_minigbm
 ro.hardware.gralloc=minigbm_gbm_mesa
@@ -34,7 +49,25 @@ debug.sf.auto_latch_unsignaled=true
 debug.sf.disable_backpressure=1
 debug.sf.enable_gl_backpressure=0
 debug.sf.predict_hwc_composition_strategy=0
+ro.input.resampling=0
 persist.sys.sf.native_mode=1
+ro.sf.disable_blurs=1
+dalvik.vm.usejitprofiles=true
+dalvik.vm.heapstartsize=16m
+dalvik.vm.heapgrowthlimit=$QP_HEAP_GROWTH
+dalvik.vm.heapsize=$QP_HEAP_SIZE
+dalvik.vm.heapminfree=8m
+dalvik.vm.heapmaxfree=32m
+dalvik.vm.heaptargetutilization=0.75
+dalvik.vm.image-dex2oat-filter=speed
+dalvik.vm.dex2oat64.enabled=true
+dalvik.vm.dex2oat-threads=$QP_DEX2OAT_THREADS
+pm.dexopt.install=speed-profile
+pm.dexopt.bg-dexopt=speed-profile
+ro.lmk.use_psi=true
+ro.lmk.psi_partial_stall_ms=70
+ro.lmk.psi_complete_stall_ms=700
+ro.lmk.kill_heaviest_task=true
 ro.product.manufacturer=$P_MFR
 ro.product.brand=$P_BRAND
 ro.product.model=$P_MODEL

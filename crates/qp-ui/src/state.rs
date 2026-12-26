@@ -46,7 +46,8 @@ use qp_qemu::command::{AudioDeviceKind, VmLaunchSpec};
 use qp_qemu::gpu::{probe_host_capabilities, select_gpu, HostCapabilities};
 use qp_qemu::lifecycle::{AdbBootProbe, GuestCommandSender, InstanceRunner, LifecycleEvent};
 use qp_qemu::provision::{
-    create_sparse_userdata, ensure_initrd_current, ensure_teto_overlay, resolve_kernel_bzimage,
+    create_sparse_userdata, ensure_initrd_current, ensure_teto_overlay, resolve_a17_kernel_bzimage,
+    resolve_kernel_bzimage,
     ensure_a17_runtime, resolve_qemu_binary, InitrdPatchConfig, ProvisionStage, DEFAULT_USERDATA_SIZE_GB, TETO_OVERLAY_FILENAME,
 };
 use qp_qemu::FrameMailbox;
@@ -111,7 +112,7 @@ impl AudioWorkerHandle {
             .spawn(move || {
                 let mut last_guest_vol: HashMap<InstanceId, (Option<u32>, u8)> = HashMap::new();
                 let mut host_unity_pid: HashMap<InstanceId, Option<u32>> = HashMap::new();
-                let mut last_mute_all: Option<(bool, Vec<(InstanceId, Option<u32>)>)> = None;
+                let mut last_mute_all: Option<MuteAllRequest> = None;
                 loop {
                     let (cmds, mute_all_req) = {
                         let (lock, cv) = &*worker_state;
@@ -962,7 +963,7 @@ impl AppStateInner {
         let (system_efs, kernel, initrd, teto_overlay) = if a17 {
             (
                 self.paths.a17_system(),
-                self.paths.a17_kernel(),
+                resolve_a17_kernel_bzimage(&self.paths),
                 self.paths.a17_initrd(),
                 self.paths.a17_bridge(),
             )

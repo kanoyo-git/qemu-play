@@ -2,6 +2,8 @@
 //! (AT Set 1 scancodes with `0x80` set for `0xE0`-extended keys), matching
 //! `/usr/share/qemu/keymaps/en-us` and `org.qemu.Display1.Keyboard.Press/Release`.
 
+use std::borrow::Cow;
+
 /// Maps a canonical key name (or common alias such as `"W"`, `"LeftShift"`, `"KEY_SPACE"`)
 /// to its QEMU `qnum` keyboard code.
 pub fn canonical_name_to_qnum(raw: &str) -> Option<u32> {
@@ -110,8 +112,15 @@ pub fn canonical_name_to_qnum(raw: &str) -> Option<u32> {
         };
     }
 
-    let norm = normalize_key_lookup(key);
-    match norm.as_str() {
+    let mut stack_buf = [0u8; 64];
+    let owned_norm;
+    let norm_str = if let Some(s) = normalize_key_lookup_buf(key, &mut stack_buf) {
+        s
+    } else {
+        owned_norm = normalize_key_lookup(key);
+        owned_norm.as_str()
+    };
+    match norm_str {
         // Letters (DOM `KeyA`..`KeyZ` and `KEY_A`..`KEY_Z`)
         "keya" => Some(0x1e),
         "keyb" => Some(0x30),
@@ -796,6 +805,162 @@ pub fn canonicalize_binding_token(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Reverse lookup from QEMU `qnum` to lowercase normalized binding token (zero allocation).
+pub fn qnum_to_normalized(qnum: u32) -> Option<&'static str> {
+    match qnum {
+        0x01 => Some("escape"),
+        0x02 => Some("digit1"),
+        0x03 => Some("digit2"),
+        0x04 => Some("digit3"),
+        0x05 => Some("digit4"),
+        0x06 => Some("digit5"),
+        0x07 => Some("digit6"),
+        0x08 => Some("digit7"),
+        0x09 => Some("digit8"),
+        0x0a => Some("digit9"),
+        0x0b => Some("digit0"),
+        0x0c => Some("minus"),
+        0x0d => Some("equal"),
+        0x0e => Some("backspace"),
+        0x0f => Some("tab"),
+        0x10 => Some("q"),
+        0x11 => Some("w"),
+        0x12 => Some("e"),
+        0x13 => Some("r"),
+        0x14 => Some("t"),
+        0x15 => Some("y"),
+        0x16 => Some("u"),
+        0x17 => Some("i"),
+        0x18 => Some("o"),
+        0x19 => Some("p"),
+        0x1a => Some("bracketleft"),
+        0x1b => Some("bracketright"),
+        0x1c => Some("enter"),
+        0x1d => Some("controlleft"),
+        0x1e => Some("a"),
+        0x1f => Some("s"),
+        0x20 => Some("d"),
+        0x21 => Some("f"),
+        0x22 => Some("g"),
+        0x23 => Some("h"),
+        0x24 => Some("j"),
+        0x25 => Some("k"),
+        0x26 => Some("l"),
+        0x27 => Some("semicolon"),
+        0x28 => Some("quote"),
+        0x29 => Some("backquote"),
+        0x2a => Some("shiftleft"),
+        0x2b => Some("backslash"),
+        0x2c => Some("z"),
+        0x2d => Some("x"),
+        0x2e => Some("c"),
+        0x2f => Some("v"),
+        0x30 => Some("b"),
+        0x31 => Some("n"),
+        0x32 => Some("m"),
+        0x33 => Some("comma"),
+        0x34 => Some("period"),
+        0x35 => Some("slash"),
+        0x36 => Some("shiftright"),
+        0x37 => Some("numpadmultiply"),
+        0x38 => Some("altleft"),
+        0x39 => Some("space"),
+        0x3a => Some("capslock"),
+        0x3b => Some("f1"),
+        0x3c => Some("f2"),
+        0x3d => Some("f3"),
+        0x3e => Some("f4"),
+        0x3f => Some("f5"),
+        0x40 => Some("f6"),
+        0x41 => Some("f7"),
+        0x42 => Some("f8"),
+        0x43 => Some("f9"),
+        0x44 => Some("f10"),
+        0x45 => Some("numlock"),
+        0x46 => Some("scrolllock"),
+        0x47 => Some("numpad7"),
+        0x48 => Some("numpad8"),
+        0x49 => Some("numpad9"),
+        0x4a => Some("numpadsubtract"),
+        0x4b => Some("numpad4"),
+        0x4c => Some("numpad5"),
+        0x4d => Some("numpad6"),
+        0x4e => Some("numpadadd"),
+        0x4f => Some("numpad1"),
+        0x50 => Some("numpad2"),
+        0x51 => Some("numpad3"),
+        0x52 => Some("numpad0"),
+        0x53 => Some("numpaddecimal"),
+        0x54 => Some("printscreen"),
+        0x57 => Some("f11"),
+        0x58 => Some("f12"),
+        0x9c => Some("numpadenter"),
+        0x9d => Some("controlright"),
+        0xb5 => Some("numpaddivide"),
+        0xb8 => Some("altright"),
+        0xc6 => Some("pause"),
+        0xc7 => Some("home"),
+        0xc8 => Some("arrowup"),
+        0xc9 => Some("pageup"),
+        0xcb => Some("arrowleft"),
+        0xcd => Some("arrowright"),
+        0xcf => Some("end"),
+        0xd0 => Some("arrowdown"),
+        0xd1 => Some("pagedown"),
+        0xd2 => Some("insert"),
+        0xd3 => Some("delete"),
+        0xdb => Some("metaleft"),
+        0xdc => Some("metaright"),
+        0xdd => Some("menu"),
+        _ => None,
+    }
+}
+
+/// Zero-allocation variant of [`normalize_binding_token`] returning `Cow::Borrowed` for all
+/// standard keyboard keys and mouse tokens.
+pub fn normalize_binding_token_cow(raw: &str) -> Cow<'static, str> {
+    let trimmed = raw.trim();
+    if let Some(qnum) = canonical_name_to_qnum(trimmed) {
+        if let Some(norm) = qnum_to_normalized(qnum) {
+            return Cow::Borrowed(norm);
+        }
+    }
+    if trimmed.is_ascii() {
+        let mut stack_buf = [0u8; 64];
+        if trimmed.len() <= stack_buf.len() {
+            for (dst, &b) in stack_buf.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&stack_buf[..trimmed.len()]) {
+                if let Some(rest) = lower.strip_prefix("mouse:") {
+                    return match rest {
+                        "lmb" | "left" | "button1" => Cow::Borrowed("mouse:left"),
+                        "rmb" | "right" | "button3" => Cow::Borrowed("mouse:right"),
+                        "mmb" | "middle" | "button2" => Cow::Borrowed("mouse:middle"),
+                        "x1" | "aux1" | "back" | "button4" => Cow::Borrowed("mouse:x1"),
+                        "x2" | "aux2" | "forward" | "button5" => Cow::Borrowed("mouse:x2"),
+                        "wheel_up" | "wheelup" => Cow::Borrowed("mouse:wheel_up"),
+                        "wheel_down" | "wheeldown" => Cow::Borrowed("mouse:wheel_down"),
+                        other => Cow::Owned(format!("mouse:{other}")),
+                    };
+                }
+                if lower.starts_with("gamepad") {
+                    return Cow::Owned(lower.replace('-', "_"));
+                }
+                match lower {
+                    "mouseright" | "rmb" => return Cow::Borrowed("mouse:right"),
+                    "mouseleft" | "lmb" => return Cow::Borrowed("mouse:left"),
+                    "mousemiddle" | "mmb" => return Cow::Borrowed("mouse:middle"),
+                    "mousex1" => return Cow::Borrowed("mouse:x1"),
+                    "mousex2" => return Cow::Borrowed("mouse:x2"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Cow::Owned(normalize_binding_token(trimmed))
+}
+
 /// Normalizes a binding token (keyboard, mouse, or gamepad) into lowercase canonical form
 /// for fast matching inside the keymapper engine.
 pub fn normalize_binding_token(raw: &str) -> String {
@@ -826,8 +991,8 @@ pub fn normalize_binding_token(raw: &str) -> String {
         _ => {}
     }
     if let Some(qnum) = canonical_name_to_qnum(trimmed) {
-        if let Some(canon) = qnum_to_canonical(qnum) {
-            return canon.to_ascii_lowercase();
+        if let Some(canon) = qnum_to_normalized(qnum) {
+            return canon.to_string();
         }
     }
     normalize_key_lookup(trimmed)
@@ -866,6 +1031,36 @@ pub fn token_matches(pattern: &str, pressed: &str) -> bool {
     }
 }
 
+/// Zero-allocation ASCII normalizer into a stack buffer (strips `KEY_`, `_`, `-`, spaces).
+fn normalize_key_lookup_buf<'a>(raw: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    if !trimmed.is_ascii() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let start = if bytes.len() >= 4
+        && bytes[0].eq_ignore_ascii_case(&b'k')
+        && bytes[1].eq_ignore_ascii_case(&b'e')
+        && bytes[2].eq_ignore_ascii_case(&b'y')
+        && bytes[3] == b'_'
+    {
+        4
+    } else {
+        0
+    };
+    let mut len = 0usize;
+    for &b in &bytes[start..] {
+        if b != b'_' && b != b'-' && b != b' ' {
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = b.to_ascii_lowercase();
+            len += 1;
+        }
+    }
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
 /// Strips optional `KEY_` prefix, underscores, hyphens, and spaces for lookup.
 fn normalize_key_lookup(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
@@ -877,4 +1072,30 @@ fn normalize_key_lookup(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qnum_to_normalized_matches_qnum_to_canonical_lowercase() {
+        for qnum in 0u32..=0xff {
+            let expected = qnum_to_canonical(qnum).map(str::to_ascii_lowercase);
+            let actual = qnum_to_normalized(qnum).map(str::to_string);
+            assert_eq!(actual, expected, "mismatch for qnum {qnum:#x}");
+        }
+    }
+
+    #[test]
+    fn normalize_binding_token_cow_borrows_standard_keys_and_mouse_tokens() {
+        for raw in ["W", "ShiftLeft", "F1", "Space", "Digit4", "mouse:left", "RMB", "Escape"] {
+            let cow = normalize_binding_token_cow(raw);
+            assert!(
+                matches!(cow, Cow::Borrowed(_)),
+                "expected zero-alloc Cow::Borrowed for {raw}, got {cow:?}"
+            );
+            assert_eq!(cow.as_ref(), normalize_binding_token(raw));
+        }
+    }
 }

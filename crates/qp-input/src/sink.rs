@@ -1,5 +1,7 @@
 //! Host/guest input event contracts, viewport coordinate mapping, and `InputSink`.
 
+use std::borrow::Cow;
+
 use qp_core::models::OrientationMode;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,15 @@ pub enum GuestInputEvent {
 pub trait InputSink: Send + 'static {
     fn send(&mut self, event: GuestInputEvent) -> Result<(), InputError>;
 
+    /// Marks the start of a coalesced host input frame so transports supporting batched
+    /// multi-touch (e.g. `MultiTouch.SendEvents`) can combine simultaneous slot updates.
+    fn begin_batch(&mut self) {}
+
+    /// Flushes any events buffered since [`Self::begin_batch`].
+    fn end_batch(&mut self) -> Result<(), InputError> {
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<(), InputError> {
         Ok(())
     }
@@ -82,6 +93,16 @@ pub enum HostInputEvent {
         key: String,
         qcode: Option<u32>,
     },
+    /// Zero-allocation key press carrying a borrowed static canonical key token (or owned fallback).
+    KeyDownCow {
+        key: Cow<'static, str>,
+        qcode: Option<u32>,
+    },
+    /// Zero-allocation key release carrying a borrowed static canonical key token (or owned fallback).
+    KeyUpCow {
+        key: Cow<'static, str>,
+        qcode: Option<u32>,
+    },
     MouseButton {
         button: HostMouseButton,
         down: bool,
@@ -93,6 +114,12 @@ pub enum HostInputEvent {
         y: f64,
     },
     MouseMoveRel {
+        dx: f64,
+        dy: f64,
+    },
+    /// Relative pointer motion already paced by an upstream coalescer (e.g. direct `evdev`),
+    /// avoiding a redundant second pacer stall in `KeymapperEngine`.
+    MouseMoveRelPaced {
         dx: f64,
         dy: f64,
     },

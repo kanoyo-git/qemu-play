@@ -423,6 +423,9 @@ static int qp_wrap_create_inst(const void *ci, const void *alloc, void **inst) {
 }
 
 static pfn_vk_void qp_wrap_hal_gipa(void *instance, const char *name) {
+    if (__atomic_load_n(&g_real_gipa, __ATOMIC_ACQUIRE) != NULL) {
+        return vk_icdGetInstanceProcAddr(instance, name);
+    }
     qp_hwvulkan_device_t *real_dev = NULL;
     qp_lock_acquire();
     for (int i = 0; i < QP_MAX_HAL_DEVS; ++i) {
@@ -459,6 +462,9 @@ static int qp_hal_open(const hw_module_t *module, const char *id, hw_device_t **
             slot = &g_dev_pool[i];
             slot->in_use = 1;
             slot->real_dev = (qp_hwvulkan_device_t *)real_dev;
+            if (slot->real_dev->GetInstanceProcAddr) {
+                __atomic_store_n(&g_real_gipa, slot->real_dev->GetInstanceProcAddr, __ATOMIC_RELEASE);
+            }
             memcpy(&slot->wrapper, slot->real_dev, sizeof(slot->wrapper));
             slot->wrapper.common.close = qp_wrap_dev_close;
             slot->wrapper.EnumerateInstanceExtensionProperties = qp_wrap_enum_ext;

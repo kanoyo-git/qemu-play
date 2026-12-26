@@ -186,6 +186,7 @@ pub fn vendor_env_vars_with_icds_mode(
             vars.push(("__GL_SHADER_DISK_CACHE", "1"));
             vars.push(("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"));
             vars.push(("__GL_SHADER_DISK_CACHE_SIZE", "2147483648"));
+            vars.push(("VK_LOADER_LAYERS_DISABLE", "all"));
             vars
         }
         GpuVendor::Amd => {
@@ -204,6 +205,7 @@ pub fn vendor_env_vars_with_icds_mode(
             vars.push(("mesa_glthread", "true"));
             vars.push(("MESA_SHADER_CACHE_DISABLE", "false"));
             vars.push(("MESA_SHADER_CACHE_MAX_SIZE", "2G"));
+            vars.push(("VK_LOADER_LAYERS_DISABLE", "all"));
             vars
         }
         GpuVendor::Intel => {
@@ -222,11 +224,13 @@ pub fn vendor_env_vars_with_icds_mode(
             vars.push(("mesa_glthread", "true"));
             vars.push(("MESA_SHADER_CACHE_DISABLE", "false"));
             vars.push(("MESA_SHADER_CACHE_MAX_SIZE", "2G"));
+            vars.push(("VK_LOADER_LAYERS_DISABLE", "all"));
             vars
         }
         GpuVendor::Unknown => vec![
             ("__GL_SYNC_TO_VBLANK", nv_vblank),
             ("vblank_mode", mesa_vblank),
+            ("VK_LOADER_LAYERS_DISABLE", "all"),
         ],
     }
 }
@@ -636,6 +640,7 @@ mod tests {
                 ("mesa_glthread", "true"),
                 ("MESA_SHADER_CACHE_DISABLE", "false"),
                 ("MESA_SHADER_CACHE_MAX_SIZE", "2G"),
+                ("VK_LOADER_LAYERS_DISABLE", "all"),
             ]
         );
         fs::write(&fake_intel, "{}").expect("write fake intel icd");
@@ -661,6 +666,8 @@ mod tests {
         assert!(env_nv.contains(&("__GL_SHADER_DISK_CACHE", "1")));
         assert!(env_nv.contains(&("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")));
         assert!(env_nv.contains(&("__GL_SHADER_DISK_CACHE_SIZE", "2147483648")));
+        assert!(env_nv.contains(&("VK_LOADER_LAYERS_DISABLE", "all")));
+        assert!(env_amd.contains(&("VK_LOADER_LAYERS_DISABLE", "all")));
         let env_nv_vsync = vendor_env_vars_with_icds_mode(&nv, &icds, true);
         assert!(env_nv_vsync.contains(&("__GL_SYNC_TO_VBLANK", "1")));
     }

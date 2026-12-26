@@ -520,9 +520,9 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
         display_arg,
         // Intentionally omit virtio-tablet-pci so BTN_TOUCH routes exclusively to virtio-multitouch-pci.
         "-device".to_string(),
-        "virtio-multitouch-pci,serial=FTS3528A01".to_string(),
+        "virtio-multitouch-pci,packed=on,disable-legacy=on,serial=FTS3528A01".to_string(),
         "-device".to_string(),
-        "virtio-keyboard-pci,serial=GPIOKEYS01".to_string(),
+        "virtio-keyboard-pci,packed=on,disable-legacy=on,serial=GPIOKEYS01".to_string(),
         "-device".to_string(),
         "virtio-rng-pci".to_string(),
         "-audiodev".to_string(),
@@ -540,9 +540,9 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
     match spec.audio_device {
         AudioDeviceKind::VirtioSound => {
             let sound_dev = if spec.settings.audio.input_device == "disabled" {
-                "virtio-sound-pci,audiodev=qp_audio,streams=1"
+                "virtio-sound-pci,packed=on,disable-legacy=on,audiodev=qp_audio,streams=1"
             } else {
-                "virtio-sound-pci,audiodev=qp_audio"
+                "virtio-sound-pci,packed=on,disable-legacy=on,audiodev=qp_audio"
             };
             args.extend(["-device".to_string(), sound_dev.to_string()]);
         }
@@ -744,7 +744,7 @@ androidboot.verifiedbootstate=green androidboot.flash.locked=1 androidboot.vbmet
 
     args.extend([
         "-device".to_string(),
-        "virtio-serial-pci,id=qp_vserial".to_string(),
+        "virtio-serial-pci,packed=on,disable-legacy=on,id=qp_vserial".to_string(),
         "-chardev".to_string(),
         format!(
             "socket,id=qp_ctrl,path={},server=on,wait=off",
@@ -925,11 +925,15 @@ mod tests {
         }
         assert!(joined.contains("virtio-gpu-gl-pci,packed=on,disable-legacy=on,edid=off,xres=1600,yres=900,blob=on,ioeventfd=on,venus=on,hostmem=2G,max_hostmem=2G"));
         assert!(joined.contains("dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD129"));
-        assert!(joined.contains("virtio-multitouch-pci,serial=FTS3528A01"));
+        assert!(joined.contains("virtio-multitouch-pci,packed=on,disable-legacy=on,serial=FTS3528A01"));
         assert!(!joined.contains("virtio-tablet-pci"));
-        assert!(joined.contains("virtio-keyboard-pci,serial=GPIOKEYS01"));
+        assert!(joined.contains("virtio-keyboard-pci,packed=on,disable-legacy=on,serial=GPIOKEYS01"));
         assert!(joined.contains("virtio-rng-pci"));
-        assert!(joined.contains("virtio-sound-pci,audiodev=qp_audio,streams=1"));
+        assert!(joined.contains("virtio-sound-pci,packed=on,disable-legacy=on,audiodev=qp_audio,streams=1"));
+        assert!(cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "VK_LOADER_LAYERS_DISABLE" && v == "all"));
         assert!(joined.contains("8250.nr_uarts=1"));
         assert!(joined.contains("loglevel=3 mitigations=off audit=0 skew_tick=1 nowatchdog nmi_watchdog=0 kfence.sample_interval=0 transparent_hugepage=madvise tsc=reliable clocksource=tsc"));
         assert!(joined.contains("GRALLOC=minigbm_gbm_mesa"));
@@ -956,7 +960,7 @@ mod tests {
         assert!(joined.contains("QP_TARGET_FPS=240"));
         assert!(joined.contains("QP_AUDIO_VOLUME=80"));
         assert!(joined.contains("video=Virtual-1:1600x900MR@240"));
-        assert!(joined.contains("-device virtio-serial-pci,id=qp_vserial"));
+        assert!(joined.contains("-device virtio-serial-pci,packed=on,disable-legacy=on,id=qp_vserial"));
         assert!(joined.contains("-chardev socket,id=qp_ctrl,path=/tmp/run/test1/ctrl.sock,server=on,wait=off"));
         assert!(joined.contains("-device virtserialport,bus=qp_vserial.0,chardev=qp_ctrl,name=qemuplay.ctrl"));
         assert!(joined.contains("-chardev socket,id=qp_serial,path=/tmp/run/test1/serial.sock,server=on,wait=off,logfile=/tmp/run/test1/serial.log,logappend=off"));
@@ -989,8 +993,8 @@ mod tests {
         let mut mic_spec = sample_spec(RendererMode::VirGl, false);
         mic_spec.settings.audio.input_device = "default".to_string();
         let mic_joined = build_qemu_command(&mic_spec).expect("mic").args.join(" ");
-        assert!(mic_joined.contains("virtio-sound-pci,audiodev=qp_audio"));
-        assert!(!mic_joined.contains("virtio-sound-pci,audiodev=qp_audio,streams=1"));
+        assert!(mic_joined.contains("virtio-sound-pci,packed=on,disable-legacy=on,audiodev=qp_audio"));
+        assert!(!mic_joined.contains("virtio-sound-pci,packed=on,disable-legacy=on,audiodev=qp_audio,streams=1"));
 
         // Only without teto_overlay does it fall back to legacy QP_BRIDGE=ndk.
         let mut legacy_spec = sample_spec(RendererMode::VirGl, false);
@@ -1049,6 +1053,7 @@ mod tests {
         assert!(sw_joined.contains("intel-hda"));
         assert!(sw_joined.contains("hda-duplex,audiodev=qp_audio"));
         assert!(sw_joined.contains("media=cdrom"));
+        assert!(!sw.env.iter().any(|(k, _)| k == "VK_LOADER_LAYERS_DISABLE"));
     }
 
     #[test]

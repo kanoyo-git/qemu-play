@@ -63,7 +63,12 @@ if grep -q 'QP_RAW_SYSTEM=1' /proc/cmdline; then
     mkdir -p /sfs /android /mnt /qp_ov /dev/.qp_s /dev/block/by-name
     [ -b /dev/loop0 ] || mknod -m 660 /dev/loop0 b 7 0
     mount -t erofs -o ro /dev/vdb /sfs || qp_fail system.efs
-    mount -o loop,ro /sfs/system.img /android || qp_fail system.img
+    if (losetup --direct-io=on /dev/loop0 /sfs/system.img 2>/dev/null && mount -o ro /dev/loop0 /android 2>/dev/null); then
+        :
+    else
+        losetup -d /dev/loop0 2>/dev/null || true
+        mount -o loop,ro /sfs/system.img /android || qp_fail system.img
+    fi
     export MODE_BASE=/android SRC=
     ln -sf android/system android/vendor /
     ln -sf /vendor/firmware /system/lib/modules /lib

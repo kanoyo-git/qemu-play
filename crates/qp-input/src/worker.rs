@@ -13,7 +13,10 @@ use qp_core::keymap::ControlSchemeFile;
 use qp_core::macro_model::{MacroEvent, MacroScript, PointerButton};
 use qp_core::models::InstanceId;
 
-use crate::engine::{InputGateState, KeymapperEngine, OverlaySnapshot, SchemeStore};
+use crate::engine::{
+    pan_interval_for_target_fps, InputGateState, KeymapperEngine, OverlayActiveState,
+    OverlaySnapshot, SchemeStore, PAN_STEP_INTERVAL_MS,
+};
 use crate::gamepad::{GamepadConfig, GamepadPollEvent, GamepadPoller, NativeGamepadEvent};
 use crate::macro_engine::{MacroPlaybackStatus, MacroPlayer, MacroRecorder, RecorderState};
 use crate::qkey::qnum_to_canonical;
@@ -93,6 +96,7 @@ enum RuntimeCommand {
         reply: Sender<Result<(), InputError>>,
     },
     SetOverlayOpacity(f32),
+    SetTargetFps(u32),
     SetGamepadConfig(GamepadConfig),
     StartMacroRecording,
     PauseMacroRecording,
@@ -131,8 +135,10 @@ struct SharedState {
     macro_active: AtomicBool,
     sync_leader: AtomicBool,
     overlay_version: AtomicU64,
+    pan_interval_us: AtomicU64,
     viewport: RwLock<ViewportGeometry>,
     overlay: RwLock<OverlaySnapshot>,
+    overlay_active: RwLock<OverlayActiveState>,
     macro_status: RwLock<MacroPlaybackStatus>,
     sync_state: RwLock<SyncVisualState>,
     connected_gamepads: RwLock<Vec<(u8, String)>>,
@@ -140,8 +146,14 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn publish_overlay(&self, snap: OverlaySnapshot) {
+    fn publish_overlay_full(&self, snap: OverlaySnapshot, active: OverlayActiveState) {
         *self.overlay.write() = snap;
+        *self.overlay_active.write() = active;
+        self.overlay_version.fetch_add(1, Ordering::Release);
+    }
+
+    fn publish_overlay_active(&self, active: OverlayActiveState) {
+        *self.overlay_active.write() = active;
         self.overlay_version.fetch_add(1, Ordering::Release);
     }
 
@@ -201,12 +213,41 @@ impl InputHandle {
         self.shared.overlay_version.load(Ordering::Acquire)
     }
 
+    /// Returns the active pan cadence interval (2 ms <= 240 Hz, 1 ms > 240 Hz) lock-free.
+    pub fn pan_interval(&self) -> Duration {
+        Duration::from_micros(self.shared.pan_interval_us.load(Ordering::Acquire).max(500))
+    }
+
+    /// Updates guest target FPS for pan cadence tuning (1 ms > 240 Hz, 2 ms <= 240 Hz).
+    pub fn set_target_fps(&self, target_fps: u32) -> Result<(), InputError> {
+        let interval = pan_interval_for_target_fps(target_fps);
+        self.shared
+            .pan_interval_us
+            .store(interval.as_micros() as u64, Ordering::Release);
+        self.tx
+            .send(RuntimeCommand::SetTargetFps(target_fps))
+            .map_err(|_| InputError::ChannelClosed)
+    }
+
     pub fn viewport(&self) -> ViewportGeometry {
         *self.shared.viewport.read()
     }
 
+    /// Returns compact active-control HUD state without cloning any control strings.
+    pub fn overlay_active_state(&self) -> OverlayActiveState {
+        self.shared.overlay_active.read().clone()
+    }
+
     pub fn overlay_snapshot(&self) -> OverlaySnapshot {
-        self.shared.overlay.read().clone()
+        let mut snap = self.shared.overlay.read().clone();
+        let active = self.shared.overlay_active.read();
+        snap.has_active_profile = active.has_active_profile;
+        snap.aim_locked = active.aim_locked;
+        snap.aim_suspended = active.aim_suspended;
+        for (idx, ctrl) in snap.controls.iter_mut().enumerate() {
+            ctrl.active = active.is_active(idx);
+        }
+        snap
     }
 
     pub fn macro_status(&self) -> MacroPlaybackStatus {
@@ -415,6 +456,7 @@ impl InputRuntime {
         }
 
         let initial_overlay = engine.overlay_snapshot();
+        let initial_overlay_active = engine.overlay_active_state();
         let initial_gate = engine.gate_state();
         let initial_vp = config.viewport;
         let sync = SyncController::new(config.instance_id.clone(), config.sync_registry);
@@ -428,8 +470,10 @@ impl InputRuntime {
             macro_active: AtomicBool::new(false),
             sync_leader: AtomicBool::new(false),
             overlay_version: AtomicU64::new(1),
+            pan_interval_us: AtomicU64::new(PAN_STEP_INTERVAL_MS * 1_000),
             viewport: RwLock::new(initial_vp),
             overlay: RwLock::new(initial_overlay),
+            overlay_active: RwLock::new(initial_overlay_active),
             macro_status: RwLock::new(MacroPlaybackStatus::default()),
             sync_state: RwLock::new(initial_sync),
             connected_gamepads: RwLock::new(Vec::new()),
@@ -493,6 +537,14 @@ impl<S: InputSink> InputSink for MirroringSink<S> {
             self.sync.mirror_guest_event(&event, &self.viewport);
         }
         self.inner.send(event)
+    }
+
+    fn begin_batch(&mut self) {
+        self.inner.begin_batch();
+    }
+
+    fn end_batch(&mut self) -> Result<(), InputError> {
+        self.inner.end_batch()
     }
 
     fn flush(&mut self) -> Result<(), InputError> {
@@ -573,13 +625,22 @@ fn run_worker_loop<S: InputSink>(
         }
 
         let batch_now = Instant::now();
-        let mut batch_pan: Option<(f64, f64)> = None;
+        msink.begin_batch();
+        let mut batch_pan: Option<(f64, f64, bool)> = None;
         let mut batch_abs: Option<(f64, f64)> = None;
         let debug_pan = tracing::enabled!(tracing::Level::DEBUG);
         for cmd in batch.drain(..) {
             if let RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx, dy }) = cmd {
-                let (bx, by) = batch_pan.unwrap_or((0.0, 0.0));
-                batch_pan = Some((bx + dx, by + dy));
+                let (bx, by, paced) = batch_pan.unwrap_or((0.0, 0.0, false));
+                batch_pan = Some((bx + dx, by + dy, paced));
+                if debug_pan {
+                    pan_stat_rel_in = pan_stat_rel_in.saturating_add(1);
+                }
+                continue;
+            }
+            if let RuntimeCommand::Host(HostInputEvent::MouseMoveRelPaced { dx, dy }) = cmd {
+                let (bx, by, _) = batch_pan.unwrap_or((0.0, 0.0, true));
+                batch_pan = Some((bx + dx, by + dy, true));
                 if debug_pan {
                     pan_stat_rel_in = pan_stat_rel_in.saturating_add(1);
                 }
@@ -604,7 +665,7 @@ fn run_worker_loop<S: InputSink>(
                 );
             }
             if is_pan_barrier(&cmd) {
-                if let Some((bx, by)) = batch_pan.take() {
+                if let Some((bx, by, paced)) = batch_pan.take() {
                     if bx != 0.0 || by != 0.0 {
                         let pan_now = Instant::now();
                         if debug_pan {
@@ -616,8 +677,13 @@ fn run_worker_loop<S: InputSink>(
                             }
                             pan_stat_prev_emit = Some(pan_now);
                         }
+                        let pan_ev = if paced {
+                            HostInputEvent::MouseMoveRelPaced { dx: bx, dy: by }
+                        } else {
+                            HostInputEvent::MouseMoveRel { dx: bx, dy: by }
+                        };
                         let _ = handle_command(
-                            RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: bx, dy: by }),
+                            RuntimeCommand::Host(pan_ev),
                             pan_now,
                             &mut engine,
                             &mut recorder,
@@ -652,6 +718,7 @@ fn run_worker_loop<S: InputSink>(
         }
 
         if !running {
+            let _ = msink.end_batch();
             break;
         }
 
@@ -670,7 +737,7 @@ fn run_worker_loop<S: InputSink>(
             );
         }
 
-        if let Some((bx, by)) = batch_pan.take() {
+        if let Some((bx, by, paced)) = batch_pan.take() {
             if bx != 0.0 || by != 0.0 {
                 let pan_now = Instant::now();
                 if debug_pan {
@@ -682,8 +749,13 @@ fn run_worker_loop<S: InputSink>(
                     }
                     pan_stat_prev_emit = Some(pan_now);
                 }
+                let pan_ev = if paced {
+                    HostInputEvent::MouseMoveRelPaced { dx: bx, dy: by }
+                } else {
+                    HostInputEvent::MouseMoveRel { dx: bx, dy: by }
+                };
                 let _ = handle_command(
-                    RuntimeCommand::Host(HostInputEvent::MouseMoveRel { dx: bx, dy: by }),
+                    RuntimeCommand::Host(pan_ev),
                     pan_now,
                     &mut engine,
                     &mut recorder,
@@ -778,6 +850,9 @@ fn run_worker_loop<S: InputSink>(
                 tracing::warn!(?err, "macro playback tick failed");
             }
         }
+        if let Err(err) = msink.end_batch() {
+            tracing::warn!(?err, "failed to flush batched input events");
+        }
 
         publish_dirty_shared(
             &mut engine,
@@ -815,8 +890,12 @@ fn publish_dirty_shared(
         *last_gate = cur_gate;
         shared.gate_state.store(cur_gate, Ordering::Release);
     }
-    if engine.take_overlay_dirty() {
-        shared.publish_overlay(engine.overlay_snapshot());
+    let layout_dirty = engine.take_overlay_layout_dirty();
+    let active_dirty = engine.take_overlay_dirty();
+    if layout_dirty {
+        shared.publish_overlay_full(engine.overlay_snapshot(), engine.overlay_active_state());
+    } else if active_dirty {
+        shared.publish_overlay_active(engine.overlay_active_state());
     }
 }
 
@@ -850,7 +929,9 @@ fn handle_command<S: InputSink>(
         RuntimeCommand::SetScheme { file, reply } => {
             let res = engine.replace_scheme_file(file, msink);
             if res.is_ok() {
-                shared.publish_overlay(engine.overlay_snapshot());
+                let _ = engine.take_overlay_layout_dirty();
+                let _ = engine.take_overlay_dirty();
+                shared.publish_overlay_full(engine.overlay_snapshot(), engine.overlay_active_state());
             }
             publish_dirty_shared(engine, shared, last_locked, last_gate);
             let _ = reply.send(res);
@@ -858,7 +939,9 @@ fn handle_command<S: InputSink>(
         RuntimeCommand::SetSchemeAsync(file) => {
             match engine.replace_scheme_file(file, msink) {
                 Ok(()) => {
-                    shared.publish_overlay(engine.overlay_snapshot());
+                    let _ = engine.take_overlay_layout_dirty();
+                    let _ = engine.take_overlay_dirty();
+                    shared.publish_overlay_full(engine.overlay_snapshot(), engine.overlay_active_state());
                     publish_dirty_shared(engine, shared, last_locked, last_gate);
                 }
                 Err(err) => {
@@ -869,16 +952,21 @@ fn handle_command<S: InputSink>(
         RuntimeCommand::SetAppPackage { package, reply } => {
             let res = engine.load_app_scheme(&package, msink);
             if res.is_ok() {
-                shared.publish_overlay(engine.overlay_snapshot());
+                let _ = engine.take_overlay_layout_dirty();
+                let _ = engine.take_overlay_dirty();
+                shared.publish_overlay_full(engine.overlay_snapshot(), engine.overlay_active_state());
             }
             publish_dirty_shared(engine, shared, last_locked, last_gate);
             let _ = reply.send(res);
         }
         RuntimeCommand::SetOverlayOpacity(opacity) => {
             engine.set_overlay_opacity(opacity);
-            if engine.take_overlay_dirty() {
-                shared.publish_overlay(engine.overlay_snapshot());
+            if engine.take_overlay_layout_dirty() || engine.take_overlay_dirty() {
+                shared.publish_overlay_full(engine.overlay_snapshot(), engine.overlay_active_state());
             }
+        }
+        RuntimeCommand::SetTargetFps(target_fps) => {
+            engine.set_target_fps(target_fps);
         }
         RuntimeCommand::SetGamepadConfig(cfg) => {
             gamepad.set_config(cfg);
@@ -1046,6 +1134,18 @@ fn capture_macro_event(
             let name = qcode
                 .and_then(qnum_to_canonical)
                 .unwrap_or(key.as_str());
+            recorder.record_key(now, name, false);
+        }
+        HostInputEvent::KeyDownCow { key, qcode } => {
+            let name = qcode
+                .and_then(qnum_to_canonical)
+                .unwrap_or(key.as_ref());
+            recorder.record_key(now, name, true);
+        }
+        HostInputEvent::KeyUpCow { key, qcode } => {
+            let name = qcode
+                .and_then(qnum_to_canonical)
+                .unwrap_or(key.as_ref());
             recorder.record_key(now, name, false);
         }
         HostInputEvent::Text(text) => recorder.record_text(now, text),
