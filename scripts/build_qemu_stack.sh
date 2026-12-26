@@ -84,48 +84,50 @@ apply_patch_idempotent() {
     local src_dir="$1"
     local patch_file="$2"
     local label="$3"
+    local applied_copy="${src_dir}/.qp-applied.patch"
 
     if (cd "${src_dir}" && git apply --reverse --check "${patch_file}" >/dev/null 2>&1); then
         echo "[qp-qemu-stack] Patch already applied: ${label}"
+        cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
         return 0
     fi
 
     if (cd "${src_dir}" && git apply --check "${patch_file}" >/dev/null 2>&1); then
         echo "[qp-qemu-stack] Applying patch: ${label}"
         (cd "${src_dir}" && git apply "${patch_file}")
+        cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
         return 0
     fi
 
-    # The previous QemuPlay patch differs by two hunks in this file. Stage
-    # the upgrade away from the build tree and accept only the exact old and
-    # new Git blobs. Check the rest of the patch before changing any source.
-    local renderer="src/vrend/vrend_renderer.c"
-    if [ "$patch_file" = "$VIRGL_PATCH" ] &&
-       [ "$(git hash-object "$src_dir/$renderer")" = 62e13250150d7d857e8dc401e935ee3a51896cf2 ] &&
-       (cd "$src_dir" && git apply --reverse --check --exclude="$renderer" "$patch_file"); then
-        (
-            local stage
-            stage="$(mktemp -d "$src_dir/.qp-virgl-XXXXXX")"
-            trap 'rm -r -- "$stage"' EXIT
-            mkdir -p "$stage/src/vrend"
-            cp "$src_dir/$renderer" "$stage/$renderer"
-            # A cached source may itself be a checkout. Keep Git from resolving
-            # patch paths against that parent and silently skipping the file.
-            git init -q "$stage"
-            # Already-applied hunks create rejects in the private copy only.
-            local result=0
-            git -C "$stage" apply --reject --include="$renderer" "$patch_file" 2>"$stage/apply.log" || result=$?
-            if [ "$result" -gt 1 ] || [ "$(git hash-object "$stage/$renderer")" != 2203c211918688e9da516a0fcfde834dd5ac24ae ]; then
-                cat "$stage/apply.log" >&2
-                exit 1
-            fi
-            git -C "$stage" apply --reverse --check --include="$renderer" "$patch_file"
-            mv "$stage/$renderer" "$src_dir/$renderer"
-        )
-        git -C "$src_dir" apply --reverse --check "$patch_file"
-        echo "[qp-qemu-stack] Updated cached virglrenderer with DMA-BUF texture export"
+    # Cached build trees may already have an older QemuPlay patch applied.
+    if [ -f "${applied_copy}" ] &&
+       (cd "${src_dir}" && git apply --reverse --check "${applied_copy}" >/dev/null 2>&1); then
+        echo "[qp-qemu-stack] Reverting previous patch and applying updated: ${label}"
+        (cd "${src_dir}" && git apply --reverse "${applied_copy}" && git apply "${patch_file}")
+        cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
         return 0
     fi
+
+    # For managed Git trees under BUILD_ROOT with a clean upstream HEAD,
+    # verify the updated patch against HEAD before resetting tracked files.
+    case "${src_dir}" in
+        "${BUILD_ROOT}"/*)
+            if [ -d "${src_dir}/.git" ]; then
+                if (
+                    stage="$(mktemp -d "${BUILD_ROOT}/.qp-patch-stage-XXXXXX")"
+                    trap 'rm -rf -- "$stage"' EXIT
+                    git -C "${src_dir}" archive HEAD | tar -x -C "${stage}"
+                    (cd "${stage}" && git apply --check "${patch_file}" >/dev/null 2>&1)
+                ); then
+                    echo "[qp-qemu-stack] Refreshing cached tree to upstream HEAD and applying: ${label}"
+                    git -C "${src_dir}" checkout -- .
+                    (cd "${src_dir}" && git apply "${patch_file}")
+                    cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
+                    return 0
+                fi
+            fi
+            ;;
+    esac
 
     echo "[qp-qemu-stack] Patch does not apply cleanly (neither forward nor reverse): ${label}" >&2
     exit 1
