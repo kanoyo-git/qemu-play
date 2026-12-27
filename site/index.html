@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QemuPlay — Android-эмулятор для Linux</title>
+  <meta name="description" content="Открытый Android-эмулятор для Linux на KVM: Android 13 и 17, редактор управления, мультиинстансы, установка APK и единый AppImage.">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="header">
+    <div class="container header-inner">
+      <a class="brand" href="#">
+        <img src="assets/logo.svg" alt="QemuPlay">
+        <span>QemuPlay</span>
+      </a>
+
+      <nav class="nav" aria-label="Навигация">
+        <a href="#features" data-i18n="nav.features">Возможности</a>
+        <a href="#android" data-i18n="nav.android">Android 13 / 17</a>
+        <a href="#download" data-i18n="nav.download">Скачать</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="lang-toggle" class="icon-btn mono" type="button" aria-label="Сменить язык">EN</button>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Сменить тему">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"></path>
+          </svg>
+          <svg id="theme-icon-moon" style="display:none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/kanoyo-git/qemu-play" target="_blank" rel="noopener" aria-label="GitHub">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"></path>
+          </svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-head">
+          <h1 class="hero-title" data-i18n="hero.title">Android-эмулятор для Linux</h1>
+          <p class="hero-lead" data-i18n="hero.lead">
+            Запускает Android 13 и 17 на KVM с аппаратным ускорением графики. Один файл AppImage без root и установки QEMU.
+          </p>
+
+          <div class="hero-cta">
+            <a class="btn-primary" href="https://github.com/kanoyo-git/qemu-play/releases/latest/download/QemuPlay-x86_64.AppImage">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12m0 0-4-4m4 4 4-4"></path>
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+              </svg>
+              <span data-i18n="hero.dl">Скачать AppImage</span>
+              <span class="btn-sub">16 МБ</span>
+            </a>
+            <button id="hero-cli-toggle" class="btn-ghost" type="button" aria-expanded="false" aria-controls="hero-cli">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 17 10 11 4 5"></polyline>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+              <span data-i18n="hero.cli">Установить через терминал</span>
+            </button>
+          </div>
+
+          <div id="hero-cli" class="cmd-box hero-cli">
+            <div class="cmd-text">
+              <span class="cmd-prompt">$</span>curl -fsSL https://raw.githubusercontent.com/<wbr>kanoyo-git/qemu-play/main/<wbr>scripts/install.sh | bash
+            </div>
+            <button
+              class="copy-btn"
+              type="button"
+              data-copied="false"
+              data-cmd="curl -fsSL https://raw.githubusercontent.com/kanoyo-git/qemu-play/main/scripts/install.sh | bash"
+              data-i18n="hero.copy"
+            >Копировать</button>
+          </div>
+        </div>
+
+        <div class="carousel">
+          <div class="carousel-frame">
+            <div id="carousel-stage" class="carousel-stage" tabindex="0" aria-roledescription="carousel" aria-label="Скриншоты QemuPlay">
+              <div id="carousel-track" class="carousel-track">
+                <div class="carousel-slide">
+                  <img src="assets/slide-a17.png" alt="Android 17 — рабочий стол в QemuPlay">
+                </div>
+                <div class="carousel-slide">
+                  <img src="assets/slide-a17-apps.png" alt="Android 17 — список приложений в QemuPlay">
+                </div>
+                <div class="carousel-slide">
+                  <img src="assets/slide-a13.png" alt="Android 13 — рабочий стол в QemuPlay">
+                </div>
+                <div class="carousel-slide">
+                  <img src="assets/slide-launcher-dark.png" alt="QemuPlay — тёмная тема эмулятора">
+                </div>
+                <div class="carousel-slide">
+                  <img src="assets/slide-launcher-light.png" alt="QemuPlay — светлая тема эмулятора">
+                </div>
+              </div>
+            </div>
+
+            <button id="carousel-prev" class="carousel-arrow prev" type="button" aria-label="Предыдущий скриншот">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 18 9 12 15 6"></polyline>
+              </svg>
+            </button>
+            <button id="carousel-next" class="carousel-arrow next" type="button" aria-label="Следующий скриншот">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </button>
+          </div>
+
+          <div class="carousel-bar">
+            <span id="carousel-label" class="carousel-label" data-i18n="slide.0">Android 17 — рабочий стол</span>
+            <div class="carousel-controls">
+              <button id="carousel-prev-sm" class="carousel-mini-btn" type="button" aria-label="Предыдущий скриншот">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="15 18 9 12 15 6"></polyline>
+                </svg>
+              </button>
+              <div class="carousel-dots" role="tablist" aria-label="Слайды">
+                <button class="carousel-dot" role="tab" type="button" aria-selected="true" aria-label="Слайд 1"></button>
+                <button class="carousel-dot" role="tab" type="button" aria-selected="false" aria-label="Слайд 2"></button>
+                <button class="carousel-dot" role="tab" type="button" aria-selected="false" aria-label="Слайд 3"></button>
+                <button class="carousel-dot" role="tab" type="button" aria-selected="false" aria-label="Слайд 4"></button>
+                <button class="carousel-dot" role="tab" type="button" aria-selected="false" aria-label="Слайд 5"></button>
+              </div>
+              <button id="carousel-next-sm" class="carousel-mini-btn" type="button" aria-label="Следующий скриншот">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="9 18 15 12 9 6"></polyline>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title" data-i18n="feat.title">Возможности эмулятора</h2>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature">
+            <span class="feature-num mono tabular">01</span>
+            <h3 data-i18n="f1.t">Android 13 и Android 17</h3>
+            <p data-i18n="f1.d">Выбор версии системы при первом запуске или отдельно для каждого окна. Готовые образы загружаются сразу с проверкой SHA&#8209;256.</p>
+          </article>
+
+          <article class="feature">
+            <span class="feature-num mono tabular">02</span>
+            <h3 data-i18n="f2.t">Графика и ввод</h3>
+            <p data-i18n="f2.d">Прямой вывод кадров через DMABUF в GTK4/Wayland, мультитач, относительный захват мыши и выбор частоты обновления.</p>
+          </article>
+
+          <article class="feature">
+            <span class="feature-num mono tabular">03</span>
+            <h3 data-i18n="f3.t">Клавиатура и управление</h3>
+            <p data-i18n="f3.d">Редактор экранных кнопок, макросы, поддержка геймпадов и ввод текста в активной системной раскладке без экранной клавиатуры.</p>
+          </article>
+
+          <article class="feature">
+            <span class="feature-num mono tabular">04</span>
+            <h3 data-i18n="f4.t">Прямая установка пакетов</h3>
+            <p data-i18n="f4.d">Перетаскивайте APK, XAPK, APKM и OBB прямо в окно эмулятора — пакеты устанавливаются напрямую, даже если отладка отключена.</p>
+          </article>
+
+          <article class="feature">
+            <span class="feature-num mono tabular">05</span>
+            <h3 data-i18n="f5.t">Мультиинстансы</h3>
+            <p data-i18n="f5.d">Независимые окна с отдельными профилями устройств, клонирование дисков, синхронизация действий и экономичный режим.</p>
+          </article>
+
+          <article class="feature">
+            <span class="feature-num mono tabular">06</span>
+            <h3 data-i18n="f6.t">Всё в одном AppImage</h3>
+            <p data-i18n="f6.d">Патченный QEMU 11.1.4, virglrenderer 1.3.0 и прошивки уже внутри. Без системных пакетов и прав root.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="android" class="section section-surface">
+      <div class="container">
+        <div class="section-header">
+          <h2 class="section-title" data-i18n="and.title">Две версии Android</h2>
+          <div class="seg-switch" role="tablist" aria-label="Версия Android">
+            <button class="seg-btn" role="tab" type="button" data-ver="a13" aria-selected="false">Android 13</button>
+            <button class="seg-btn" role="tab" type="button" data-ver="a17" aria-selected="true">Android 17</button>
+          </div>
+        </div>
+
+        <div class="android-specs">
+          <div class="spec-cell">
+            <span class="spec-k" data-i18n="and.k1">Система и ядро</span>
+            <span id="and-v1" class="spec-v">BlissOS 20.2 · GKI 6.12</span>
+          </div>
+          <div class="spec-cell">
+            <span class="spec-k" data-i18n="and.k2">Графика</span>
+            <span id="and-v2" class="spec-v">Mesa Venus (Vulkan 1.4) + OpenGL ES</span>
+          </div>
+          <div class="spec-cell">
+            <span class="spec-k" data-i18n="and.k3">Трансляция ARM</span>
+            <span id="and-v3" class="spec-v">ARM64 dual-bridge (правила по приложениям)</span>
+          </div>
+          <div class="spec-cell">
+            <span class="spec-k" data-i18n="and.k4">Готовый образ</span>
+            <span id="and-v4" class="spec-v tabular">2.7 ГБ · Google Play встроен</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="section">
+      <div class="container">
+        <div class="download-box">
+          <div>
+            <h2 class="download-title" data-i18n="dl.title">Скачать QemuPlay v0.1.0</h2>
+            <p class="download-note" data-i18n="dl.note">Linux x86_64 с поддержкой /dev/kvm.</p>
+
+            <div class="download-actions">
+              <a class="btn-primary" href="https://github.com/kanoyo-git/qemu-play/releases/latest/download/QemuPlay-x86_64.AppImage">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12m0 0-4-4m4 4 4-4"></path>
+                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+                </svg>
+                <span data-i18n="dl.btn">Скачать AppImage</span>
+                <span class="btn-sub">16 МБ</span>
+              </a>
+              <a class="btn-ghost" href="https://github.com/kanoyo-git/qemu-play/releases" target="_blank" rel="noopener" data-i18n="dl.gh">
+                Все релизы
+              </a>
+            </div>
+
+            <div class="sha-line">
+              <span>SHA-256:</span>
+              <span>7a7c3e167b54a30dc5993b0e176e45aa28edf0802f58a6c5df2db548f53f4f10</span>
+            </div>
+          </div>
+
+          <div class="cmd-panel">
+            <div class="cmd-box">
+              <div class="cmd-text">
+                <span class="cmd-prompt">$</span>curl -fsSL https://raw.githubusercontent.com/<wbr>kanoyo-git/qemu-play/main/<wbr>scripts/install.sh | bash
+              </div>
+              <button
+                class="copy-btn"
+                type="button"
+                data-copied="false"
+                data-cmd="curl -fsSL https://raw.githubusercontent.com/kanoyo-git/qemu-play/main/scripts/install.sh | bash"
+                data-i18n="hero.copy"
+              >Копировать</button>
+            </div>
+            <p class="kvm-hint">
+              <span data-i18n="dl.kvm">Для доступа к KVM без root выполните один раз и перезайдите:</span>
+              <code>sudo usermod -aG kvm "$USER"</code>
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span class="mono">QemuPlay · GPL-3.0-or-later</span>
+      <div class="footer-links">
+        <a href="https://github.com/kanoyo-git/qemu-play" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/kanoyo-git/qemu-play/releases" target="_blank" rel="noopener" data-i18n="foot.releases">Релизы</a>
+        <a href="https://github.com/kanoyo-git/qemu-play/releases/tag/images-v1" target="_blank" rel="noopener" data-i18n="foot.images">Образы A13 / A17</a>
+        <a href="https://github.com/kanoyo-git/qemu-play/issues" target="_blank" rel="noopener" data-i18n="foot.issues">Сообщить о баге</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
