@@ -424,6 +424,10 @@ pub fn show_for_instance(
                 return;
             }
             let prev_inst = orig_ref.borrow().inst.clone();
+            let fps_changed = prev_inst.fps_cap != draft.inst.fps_cap
+                || prev_inst.high_fps_enabled != draft.inst.high_fps_enabled
+                || prev_inst.ultra_high_fps_enabled != draft.inst.ultra_high_fps_enabled
+                || prev_inst.vsync_enabled != draft.inst.vsync_enabled;
             let needs_restart = diff_restart_required(&prev_inst, &draft.inst);
             let is_running = state.lock().running.contains_key(&target_id);
 
@@ -497,9 +501,16 @@ pub fn show_for_instance(
 
                     st.emit(UiEvent::RefreshInstances);
                     st.toast(tr(locale, "toast.settings_saved"), false);
+                    let relaunch_for_fps = fps_changed && (restart_now || !is_running);
+                    if relaunch_for_fps {
+                        st.emit(UiEvent::RelaunchApp {
+                            instance_id: target_id.clone(),
+                            auto_start: is_running,
+                        });
+                    }
                     drop(st);
 
-                    if restart_now {
+                    if restart_now && !relaunch_for_fps {
                         AppStateInner::restart_instance_async(
                             Arc::clone(&state),
                             target_id.clone(),
@@ -508,7 +519,7 @@ pub fn show_for_instance(
 
                     *orig_ref.borrow_mut() = draft_in;
                     mark_dirty();
-                    if close_after {
+                    if close_after || relaunch_for_fps {
                         allow_c.set(true);
                         win_p.close();
                     }
@@ -2240,9 +2251,9 @@ fn build_gamepad_tab(
 fn build_preferences_tab(
     box_: &GtkBox,
     win: &Window,
-    parent_win: &Window,
+    _parent_win: &Window,
     state: AppState,
-    target_id: InstanceId,
+    _target_id: InstanceId,
     locale: Locale,
     orig: Rc<RefCell<SettingsSnapshot>>,
     draft: Rc<RefCell<SettingsSnapshot>>,
@@ -2269,9 +2280,7 @@ fn build_preferences_tab(
     {
         let st_l = Arc::clone(&state);
         let w_c = win.clone();
-        let p_c = parent_win.clone();
         let ac = Rc::clone(&allow_close);
-        let tid = target_id.clone();
         let o_ref = Rc::clone(&orig);
         let d_ref = Rc::clone(&draft);
         lang_dd.connect_selected_notify(move |dd| {
@@ -2283,12 +2292,20 @@ fn build_preferences_tab(
             if chosen == locale {
                 return;
             }
-            st_l.lock().set_locale(chosen);
+            let (active_id, was_running) = {
+                let mut st = st_l.lock();
+                st.set_locale(chosen);
+                st.flush_deferred_persist();
+                (st.active_instance_id.clone(), st.active_instance_running())
+            };
             o_ref.borrow_mut().global.locale = chosen.bcp47().to_string();
             d_ref.borrow_mut().global.locale = chosen.bcp47().to_string();
             ac.set(true);
             w_c.close();
-            show_for_instance(&p_c, Arc::clone(&st_l), tid.clone(), 5);
+            st_l.lock().emit(UiEvent::RelaunchApp {
+                instance_id: active_id,
+                auto_start: was_running,
+            });
         });
     }
 

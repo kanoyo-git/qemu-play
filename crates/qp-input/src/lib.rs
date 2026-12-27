@@ -75,9 +75,9 @@ pub use macro_engine::{
     MacroPlaybackStatus, MacroPlayer, MacroRecorder, PlaybackState, RecorderState,
 };
 pub use qkey::{
-    canonical_name_to_qnum, canonicalize_binding_token, evdev_to_qnum, gdk_event_to_canonical,
-    gdk_keyval_to_canonical, gdk_keyval_to_qnum, normalize_binding_token, parse_combo_tokens,
-    qnum_to_canonical, token_matches,
+    canonical_name_to_qnum, canonicalize_binding_token, evdev_to_qnum, gdk_ascii_keyval_to_qnum,
+    gdk_event_to_canonical, gdk_keyval_to_canonical, gdk_keyval_to_qnum, is_host_meta_qnum,
+    normalize_binding_token, parse_combo_tokens, qnum_to_canonical, token_matches,
 };
 pub use sink::{
     GuestInputEvent, GuestOrientation, HostInputEvent, HostMouseButton, InputSink, RectF,

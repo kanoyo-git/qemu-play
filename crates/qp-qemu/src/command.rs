@@ -752,6 +752,13 @@ androidboot.verifiedbootstate=green androidboot.flash.locked=1 androidboot.vbmet
         ),
         "-device".to_string(),
         "virtserialport,bus=qp_vserial.0,chardev=qp_ctrl,name=qemuplay.ctrl".to_string(),
+        "-chardev".to_string(),
+        format!(
+            "socket,id=qp_xfer,path={},server=on,wait=off",
+            escape_qemu_opt_value(&spec.paths.xfer_sock(id).display().to_string())
+        ),
+        "-device".to_string(),
+        "virtserialport,bus=qp_vserial.0,chardev=qp_xfer,name=qemuplay.xfer".to_string(),
         "-qmp".to_string(),
         format!(
             "unix:{},server=on,wait=off",

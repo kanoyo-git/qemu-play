@@ -26,7 +26,7 @@ pub const REQUIRED_GKI612_MODULES: [&str; 20] = [
     "bluetooth.ko",
     "hci_vhci.ko",
 ];
-pub const INITRD_A17_SCHEMA_VERSION: u32 = 3;
+pub const INITRD_A17_SCHEMA_VERSION: u32 = 7;
 pub const BLUEZ: ArtifactSpec = ArtifactSpec {
     id: "bluez_vhci",
     filename: "bluez-5.88.tar.xz",
@@ -35,7 +35,7 @@ pub const BLUEZ: ArtifactSpec = ArtifactSpec {
     sha256: "6952c39eb5f8b0ee712cc50ab3bcff03be17c410dd97ca640f4849d9a1653ba3",
 };
 const A17_BRIDGE_STAMP: &str = "a17-bridge.v1.sha256";
-const A17_GAPPS_STAMP: &str = "a17-gapps.v1.sha256";
+const A17_GAPPS_STAMP: &str = "a17-gapps.v2.sha256";
 
 fn invalid(msg: impl std::fmt::Display) -> QemuError {
     QemuError::InitrdPatch(format!("Android 17: {msg}"))
@@ -82,6 +82,8 @@ fn publish(tmp: &Path, image: &Path, stamp: &str, inputs: &str) -> QemuResult<()
 
 const SYSTEM_STAMP: &str = "system-a17.v1.sha256";
 const KERNEL_STAMP: &str = "kernel-a17.v1.sha256";
+const PREBUILT_KERNEL_STAMP: &str = "kernel-a17-prebuilt.v1.sha256";
+const PREBUILT_KERNEL_INPUT: &str = "prebuilt-a17-kernel-v1";
 
 fn local_teto_a17_so(paths: &AppPaths) -> Option<PathBuf> {
     let p = paths.cache_dir.join("teto/local/libberberis_arm64.so");
@@ -102,11 +104,38 @@ fn bridge_inputs(paths: &AppPaths) -> String {
 }
 
 pub fn a17_runtime_ready(paths: &AppPaths) -> bool {
+    let kernel_ok = current(&paths.a17_kernel(), KERNEL_STAMP, GKI612_BZIMAGE.sha256)
+        || current(
+            &paths.kernels_dir().join(QEMUPLAY_A17_KERNEL_FILENAME),
+            PREBUILT_KERNEL_STAMP,
+            PREBUILT_KERNEL_INPUT,
+        );
     current(&paths.a17_system(), SYSTEM_STAMP, BLISS20_ISO.sha256)
-        && current(&paths.a17_kernel(), KERNEL_STAMP, GKI612_BZIMAGE.sha256)
+        && kernel_ok
         && current(&paths.a17_bridge(), A17_BRIDGE_STAMP, &bridge_inputs(paths))
         && current(&paths.a17_gapps(), A17_GAPPS_STAMP, MTG_A17_ZIP.sha256)
         && current(&paths.a17_initrd(), &initrd_stamp(), initrd_inputs())
+}
+
+pub(super) fn stamp_prebuilt_outputs(paths: &AppPaths, kernel_path: Option<&Path>) -> QemuResult<()> {
+    let write_stamp = |image: &Path, stamp: &str, inputs: &str| -> QemuResult<()> {
+        let marker = image.with_file_name(stamp);
+        fs::write(&marker, signature(image, inputs)?)?;
+        Ok(())
+    };
+    write_stamp(&paths.a17_system(), SYSTEM_STAMP, BLISS20_ISO.sha256)?;
+    write_stamp(&paths.a17_bridge(), A17_BRIDGE_STAMP, &bridge_inputs(paths))?;
+    write_stamp(&paths.a17_gapps(), A17_GAPPS_STAMP, MTG_A17_ZIP.sha256)?;
+    write_stamp(&paths.a17_initrd(), &initrd_stamp(), initrd_inputs())?;
+    let kpath = kernel_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_a17_kernel_bzimage(paths));
+    if kpath.file_name().and_then(|n| n.to_str()) == Some(QEMUPLAY_A17_KERNEL_FILENAME) {
+        write_stamp(&kpath, PREBUILT_KERNEL_STAMP, PREBUILT_KERNEL_INPUT)?;
+    } else {
+        write_stamp(&kpath, KERNEL_STAMP, GKI612_BZIMAGE.sha256)?;
+    }
+    Ok(())
 }
 
 /// Reuse finished caches even when users have removed the source archives.
@@ -125,6 +154,16 @@ fn prepare(paths: &AppPaths, cb: &mut Progress, verify: bool) -> QemuResult<()> 
     let lock = File::create(dir.join(".a17.lock"))?;
     fs2::FileExt::lock_exclusive(&lock)?;
     if !verify && a17_runtime_ready(paths) {
+        return Ok(());
+    }
+    if prebuilt::try_provision_prebuilt(paths, 37, cb)? {
+        cb(ProvisionProgress {
+            stage: ProvisionStage::Completed,
+            artifact: "initrd-a17-gki612.img".into(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            fraction: 1.0,
+        });
         return Ok(());
     }
     let iso = ensure_artifact(&paths.images_dir(), &BLISS20_ISO, cb)?;
@@ -262,6 +301,10 @@ fn include_gapp(path: &Path) -> bool {
                         | "Wellbeing"
                         | "GoogleRestore"
                         | "wellbeing.xml"
+                        | "GoogleCalendarSyncAdapter"
+                        | "GoogleContactsSyncAdapter"
+                        | "PrebuiltExchange3Google"
+                        | "AndroidAutoStub"
                 )
             )
         })
@@ -343,6 +386,7 @@ fn initrd_inputs() -> &'static str {
             QP_BOOTANIMATION_ZIP,
             QP_OVERLAY_FRAMEWORK_APK,
             QP_OVERLAY_SETTINGS_APK,
+            QP_IME_APK,
         ] {
             hash.update(asset);
         }
@@ -484,6 +528,7 @@ fn build_a17_gki612_initrd(
     ] {
         fs::write(mods.join(format!("QemuPlay{name}Overlay.apk")), apk)?;
     }
+    fs::write(mods.join("QemuPlayIME.apk"), QP_IME_APK)?;
     compile_qp_apk_label(&rt.join("qp_apk_label"))?;
     compile_qp_wallpaper_gen(&mods.join("qp_wallpaper_gen"))?;
     compile_static_c_helper(
@@ -645,6 +690,13 @@ mod tests {
         for needle in [
             "set-fixed-performance-mode-enabled true",
             "window_animation_scale 0",
+            "animator_duration_scale 0.1",
+            "show_ime_with_hard_keyboard 0",
+            "com.qemuplay.ime/.HostKeyboardService",
+            ".qp_debloat_a17_v1",
+            "trust_warnings",
+            "navbar.gestural",
+            "stop thermal-daemon",
             "cached_apps_freezer enabled",
             "/dev/cpuctl/top-app/cpu.shares",
             "/dev/cpuctl/background/cpu.shares",
@@ -682,6 +734,10 @@ mod tests {
             "system/addon.d/run.sh",
             "system/system_ext/priv-app/SetupWizard/x.apk",
             "system/product/overlay/GmsSetupWizardOverlay.apk",
+            "system/product/app/GoogleCalendarSyncAdapter/GoogleCalendarSyncAdapter.apk",
+            "system/product/app/GoogleContactsSyncAdapter/GoogleContactsSyncAdapter.apk",
+            "system/product/app/PrebuiltExchange3Google/PrebuiltExchange3Google.apk",
+            "system/product/priv-app/AndroidAutoStub/AndroidAutoStub.apk",
         ] {
             assert!(!include_gapp(Path::new(path)));
         }

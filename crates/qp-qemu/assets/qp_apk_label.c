@@ -8,16 +8,27 @@
  *   qp_apk_label --meminfo-once <target_kb> <src> <dst>
  *   qp_apk_label --meminfo-loop <target_kb> <src> <dst> <interval_sec>
  */
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+
+#define QP_IME_BRIDGE_PORT 28941
+#define QP_IME_CONNECTED_FLAG "/dev/.qp_ime_connected"
+#define QP_INSTALL_STAGE_DIR "/data/local/tmp/qp_install"
 
 #define RES_STRING_POOL_TYPE      0x0001u
 #define RES_TABLE_TYPE            0x0002u
@@ -1026,17 +1037,69 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+static int write_all_nonblock(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                if (poll(&pfd, 1, 50) <= 0) return -1;
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int open_ime_listener(void) {
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(QP_IME_BRIDGE_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 4) != 0) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
 static void feed_serial_rx_bytes(
     const char *raw,
     ssize_t n,
     char *line,
     size_t line_cap,
     size_t *lpos,
-    int *overflow
+    int *overflow,
+    int *ime_fd
 ) {
     for (ssize_t i = 0; i < n; i++) {
         char ch = raw[i];
         if (ch == '\r' || ch == '\n') {
+            if (!*overflow && *lpos > 12 && strncmp(line, "QP_CMD:TEXT:", 12) == 0 &&
+                ime_fd && *ime_fd >= 0) {
+                /* Forward directly to QemuPlayIME as "TEXT:<b64>\n" without waking the shell loop. */
+                line[*lpos] = '\n';
+                if (write_all_nonblock(*ime_fd, line + 7, (*lpos - 7) + 1) == 0) {
+                    *lpos = 0;
+                    *overflow = 0;
+                    continue;
+                }
+                close(*ime_fd);
+                *ime_fd = -1;
+            }
             if (!*overflow && *lpos > 7 && strncmp(line, "QP_CMD:", 7) == 0) {
                 line[*lpos] = '\0';
                 puts(line);
@@ -1045,7 +1108,7 @@ static void feed_serial_rx_bytes(
             *lpos = 0;
             *overflow = 0;
         } else if (!*overflow) {
-            if (*lpos + 1 < line_cap) {
+            if (*lpos + 2 < line_cap) {
                 line[(*lpos)++] = ch;
             } else {
                 *overflow = 1;
@@ -1054,7 +1117,43 @@ static void feed_serial_rx_bytes(
     }
 }
 
+static int emit_ime_state(int ctrl_fd, int state, int *last_state) {
+    if (state == *last_state) return 0;
+    *last_state = state;
+    if (ctrl_fd < 0) return 0;
+    const char *msg = state ? "QP_IME=1\n" : "QP_IME=0\n";
+    return write_all_fd(ctrl_fd, msg, 9);
+}
+
+static int feed_ime_rx_bytes(
+    const char *raw,
+    ssize_t n,
+    char *line,
+    size_t line_cap,
+    size_t *lpos,
+    int ctrl_fd,
+    int *last_ime_state
+) {
+    for (ssize_t i = 0; i < n; i++) {
+        char ch = raw[i];
+        if (ch == '\r' || ch == '\n') {
+            if (*lpos == 5 && memcmp(line, "IME=1", 5) == 0) {
+                if (emit_ime_state(ctrl_fd, 1, last_ime_state) != 0) return -1;
+            } else if (*lpos == 5 && memcmp(line, "IME=0", 5) == 0) {
+                if (emit_ime_state(ctrl_fd, 0, last_ime_state) != 0) return -1;
+            }
+            *lpos = 0;
+        } else if (*lpos + 1 < line_cap) {
+            line[(*lpos)++] = ch;
+        } else {
+            *lpos = 0;
+        }
+    }
+    return 0;
+}
+
 static int run_serial_rx_mode(const char *dev_path, const char *tx_fifo_path) {
+    (void)signal(SIGPIPE, SIG_IGN);
     int fd = open(dev_path, (tx_fifo_path ? O_RDWR : O_RDONLY) | O_NOCTTY);
     if (fd < 0) return 1;
 
@@ -1067,63 +1166,69 @@ static int run_serial_rx_mode(const char *dev_path, const char *tx_fifo_path) {
         tcsetattr(fd, TCSANOW, &tio);
     }
 
-    char raw[512];
-    char line[512];
+    int listen_fd = open_ime_listener();
+    int ime_fd = -1;
+    int last_ime_state = -1;
+    int ctrl_tx_fd = tx_fifo_path ? fd : -1;
+    unlink(QP_IME_CONNECTED_FLAG);
+
+    char raw[1024];
+    char line[4096];
     size_t lpos = 0;
     int overflow = 0;
+    char ime_raw[256];
+    char ime_line[64];
+    size_t ime_lpos = 0;
 
-    if (!tx_fifo_path) {
-        for (;;) {
-            ssize_t n = read(fd, raw, sizeof(raw));
-            if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN) continue;
-                break;
-            }
-            if (n == 0) break;
-            feed_serial_rx_bytes(raw, n, line, sizeof(line), &lpos, &overflow);
-            if (ferror(stdout)) break;
+    int fifo_fd = -1;
+    if (tx_fifo_path) {
+        char tmp_path[512];
+        int tlen = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tx_fifo_path);
+        if (tlen < 0 || (size_t)tlen >= sizeof(tmp_path)) {
+            if (listen_fd >= 0) close(listen_fd);
+            close(fd);
+            return 1;
         }
-        close(fd);
-        return 0;
-    }
-
-    char tmp_path[512];
-    int tlen = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", tx_fifo_path);
-    if (tlen < 0 || (size_t)tlen >= sizeof(tmp_path)) {
-        close(fd);
-        return 1;
-    }
-    unlink(tmp_path);
-    if (mkfifo(tmp_path, 0600) != 0) {
-        close(fd);
-        return 1;
-    }
-    /* Keep O_RDWR so shell writers never block on open() and EOF never spins poll(). */
-    int fifo_fd = open(tmp_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (fifo_fd < 0 || rename(tmp_path, tx_fifo_path) != 0) {
-        if (fifo_fd >= 0) close(fifo_fd);
         unlink(tmp_path);
-        close(fd);
-        return 1;
+        if (mkfifo(tmp_path, 0600) != 0) {
+            if (listen_fd >= 0) close(listen_fd);
+            close(fd);
+            return 1;
+        }
+        /* Keep O_RDWR so shell writers never block on open() and EOF never spins poll(). */
+        fifo_fd = open(tmp_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fifo_fd < 0 || rename(tmp_path, tx_fifo_path) != 0) {
+            if (fifo_fd >= 0) close(fifo_fd);
+            unlink(tmp_path);
+            if (listen_fd >= 0) close(listen_fd);
+            close(fd);
+            return 1;
+        }
     }
-
-    struct pollfd fds[2];
-    fds[0].fd = fd;
-    fds[0].events = POLLIN;
-    fds[1].fd = fifo_fd;
-    fds[1].events = POLLIN;
 
     char txbuf[4096];
     int done = 0;
     while (!done) {
+        struct pollfd fds[4];
+        fds[0].fd = fd;
+        fds[0].events = POLLIN;
         fds[0].revents = 0;
+        fds[1].fd = fifo_fd;
+        fds[1].events = (fifo_fd >= 0) ? POLLIN : 0;
         fds[1].revents = 0;
-        int rc = poll(fds, 2, -1);
+        fds[2].fd = listen_fd;
+        fds[2].events = (listen_fd >= 0) ? POLLIN : 0;
+        fds[2].revents = 0;
+        fds[3].fd = ime_fd;
+        fds[3].events = (ime_fd >= 0) ? POLLIN : 0;
+        fds[3].revents = 0;
+
+        int rc = poll(fds, 4, -1);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (fds[1].revents & POLLIN) {
+        if (fifo_fd >= 0 && (fds[1].revents & POLLIN)) {
             for (;;) {
                 ssize_t m = read(fifo_fd, txbuf, sizeof(txbuf));
                 if (m > 0) {
@@ -1141,6 +1246,63 @@ static int run_serial_rx_mode(const char *dev_path, const char *tx_fifo_path) {
             }
             if (done) break;
         }
+        if (listen_fd >= 0 && (fds[2].revents & POLLIN)) {
+            for (;;) {
+                int cfd = accept(listen_fd, NULL, NULL);
+                if (cfd < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                int fl = fcntl(cfd, F_GETFL, 0);
+                if (fl >= 0) (void)fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+                int fdfl = fcntl(cfd, F_GETFD, 0);
+                if (fdfl >= 0) (void)fcntl(cfd, F_SETFD, fdfl | FD_CLOEXEC);
+                int one = 1;
+                (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                if (ime_fd >= 0) close(ime_fd);
+                ime_fd = cfd;
+                ime_lpos = 0;
+                {
+                    int mfd = open(QP_IME_CONNECTED_FLAG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                    if (mfd >= 0) close(mfd);
+                }
+            }
+        }
+        if (ime_fd >= 0 && (fds[3].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int drop_ime = 0;
+            if (fds[3].revents & POLLIN) {
+                for (;;) {
+                    ssize_t k = read(ime_fd, ime_raw, sizeof(ime_raw));
+                    if (k > 0) {
+                        if (feed_ime_rx_bytes(ime_raw, k, ime_line, sizeof(ime_line), &ime_lpos,
+                                              ctrl_tx_fd, &last_ime_state) != 0) {
+                            done = 1;
+                            break;
+                        }
+                    } else if (k == 0) {
+                        drop_ime = 1;
+                        break;
+                    } else if (errno == EINTR) {
+                        continue;
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    } else {
+                        drop_ime = 1;
+                        break;
+                    }
+                }
+            }
+            if (done) break;
+            if (drop_ime || (fds[3].revents & (POLLHUP | POLLERR))) {
+                close(ime_fd);
+                ime_fd = -1;
+                ime_lpos = 0;
+                unlink(QP_IME_CONNECTED_FLAG);
+                if (last_ime_state == 1) {
+                    if (emit_ime_state(ctrl_tx_fd, 0, &last_ime_state) != 0) break;
+                }
+            }
+        }
         if (fds[0].revents & POLLIN) {
             ssize_t n = read(fd, raw, sizeof(raw));
             if (n < 0) {
@@ -1148,7 +1310,7 @@ static int run_serial_rx_mode(const char *dev_path, const char *tx_fifo_path) {
             } else if (n == 0) {
                 break;
             } else {
-                feed_serial_rx_bytes(raw, n, line, sizeof(line), &lpos, &overflow);
+                feed_serial_rx_bytes(raw, n, line, sizeof(line), &lpos, &overflow, &ime_fd);
                 if (ferror(stdout)) break;
             }
         }
@@ -1158,7 +1320,396 @@ static int run_serial_rx_mode(const char *dev_path, const char *tx_fifo_path) {
         }
     }
 
-    close(fifo_fd);
+    if (ime_fd >= 0) close(ime_fd);
+    unlink(QP_IME_CONNECTED_FLAG);
+    if (listen_fd >= 0) close(listen_fd);
+    if (fifo_fd >= 0) close(fifo_fd);
+    close(fd);
+    return 0;
+}
+
+static int is_safe_basename(const char *s) {
+    if (!s || !s[0]) return 0;
+    size_t len = strlen(s);
+    if (len > 160 || strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int is_safe_pkg_name(const char *s) {
+    if (!is_safe_basename(s)) return 0;
+    return strchr(s, '.') != NULL;
+}
+
+static void clear_install_stage_dir(void) {
+    DIR *d = opendir(QP_INSTALL_STAGE_DIR);
+    if (d) {
+        struct dirent *de;
+        char p[512];
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            int n = snprintf(p, sizeof(p), "%s/%s", QP_INSTALL_STAGE_DIR, de->d_name);
+            if (n > 0 && (size_t)n < sizeof(p)) (void)unlink(p);
+        }
+        closedir(d);
+    }
+    (void)mkdir(QP_INSTALL_STAGE_DIR, 0755);
+    (void)chmod(QP_INSTALL_STAGE_DIR, 0755);
+}
+
+static int xfer_write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd = { fd, POLLOUT, 0 };
+                int rc = poll(&pfd, 1, 5000);
+                if (rc <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_exact_fd(int fd, uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd = { fd, POLLIN, 0 };
+                int rc = poll(&pfd, 1, 15000);
+                if (rc <= 0) return -1;
+                if ((pfd.revents & (POLLERR | POLLNVAL)) ||
+                    ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN))) {
+                    return -1;
+                }
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+/* Returns line length >= 0, -1 on host disconnect mid-line/stream, -2 on fatal device error. */
+static int read_line_fd(int fd, char *out, size_t cap, int wait_connect) {
+    size_t pos = 0;
+    for (;;) {
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int rc = poll(&pfd, 1, wait_connect ? -1 : 15000);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -2;
+        }
+        if (rc == 0) {
+            return -1;
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) {
+            return -2;
+        }
+        if (!(pfd.revents & POLLIN)) {
+            if (pfd.revents & POLLHUP) {
+                if (wait_connect) {
+                    /* Keep the virtio-serial port open while host is disconnected so QEMU never
+                     * marks guest_connected=false and drops the first bytes of the next transfer. */
+                    pos = 0;
+                    (void)poll(NULL, 0, 50);
+                    continue;
+                }
+                return -1;
+            }
+            continue;
+        }
+        char ch = 0;
+        ssize_t n = read(fd, &ch, 1);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -2;
+        }
+        if (n == 0) {
+            if (wait_connect) {
+                pos = 0;
+                (void)poll(NULL, 0, 50);
+                continue;
+            }
+            return -1;
+        }
+        if (ch == '\n') {
+            out[pos] = '\0';
+            return (int)pos;
+        }
+        if (ch == '\r') continue;
+        if (pos + 1 < cap) {
+            out[pos++] = ch;
+        }
+    }
+}
+
+static int run_sh_capture(const char *script, char *err_out, size_t err_cap) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        execl("/system/bin/sh", "sh", "-c", script, (char *)NULL);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t pos = 0;
+    char tmp[256];
+    for (;;) {
+        ssize_t n = read(pfd[0], tmp, sizeof(tmp));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n && pos + 1 < err_cap; i++) {
+            char c = tmp[i];
+            if (c == '\r' || c == '\n') c = ' ';
+            if ((unsigned char)c >= 0x20 && (unsigned char)c < 0x7f) {
+                err_out[pos++] = c;
+            }
+        }
+    }
+    err_out[pos] = '\0';
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int run_xfer_rx_mode(const char *dev_path) {
+    (void)signal(SIGPIPE, SIG_IGN);
+    int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) return 1;
+
+    struct termios tio;
+    if (tcgetattr(fd, &tio) == 0) {
+        tio.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        tio.c_oflag &= ~(tcflag_t)OPOST;
+        tio.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        tio.c_cflag &= ~(tcflag_t)(CSIZE | PARENB);
+        tio.c_cflag |= CS8;
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        tcsetattr(fd, TCSANOW, &tio);
+    }
+
+    uint8_t *iobuf = (uint8_t *)malloc(65536);
+    if (!iobuf) {
+        close(fd);
+        return 1;
+    }
+
+    char line[512];
+    for (;;) {
+        int lrc = read_line_fd(fd, line, sizeof(line), 1);
+        if (lrc == -2) break;
+        if (lrc < 0 || line[0] == '\0') continue;
+
+        if (strcmp(line, "PING") == 0) {
+            (void)xfer_write_all(fd, "PONG\n", 5);
+        } else if (strcmp(line, "CLEAR") == 0) {
+            clear_install_stage_dir();
+            (void)xfer_write_all(fd, "OK\n", 3);
+        } else if (strncmp(line, "PUT ", 4) == 0) {
+            char *sp = strchr(line + 4, ' ');
+            if (!sp) {
+                (void)xfer_write_all(fd, "ERR bad_put\n", 12);
+                continue;
+            }
+            *sp = '\0';
+            uint64_t total = strtoull(line + 4, NULL, 10);
+            const char *fname = sp + 1;
+            if (!is_safe_basename(fname)) {
+                /* Drain payload to keep stream aligned even on rejected filename. */
+                uint64_t rem = total;
+                int aborted = 0;
+                while (rem > 0) {
+                    size_t chunk = rem > 65536 ? 65536 : (size_t)rem;
+                    if (read_exact_fd(fd, iobuf, chunk) != 0) { aborted = 1; break; }
+                    rem -= chunk;
+                }
+                if (aborted) {
+                    clear_install_stage_dir();
+                    continue;
+                }
+                (void)xfer_write_all(fd, "ERR bad_name\n", 13);
+                continue;
+            }
+            (void)mkdir(QP_INSTALL_STAGE_DIR, 0755);
+            (void)chmod(QP_INSTALL_STAGE_DIR, 0755);
+            char dst[512];
+            int dlen = snprintf(dst, sizeof(dst), "%s/%s", QP_INSTALL_STAGE_DIR, fname);
+            int wfd = (dlen > 0 && (size_t)dlen < sizeof(dst))
+                ? open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)
+                : -1;
+            int write_ok = (wfd >= 0);
+            int aborted = 0;
+            uint64_t rem = total;
+            while (rem > 0) {
+                size_t chunk = rem > 65536 ? 65536 : (size_t)rem;
+                if (read_exact_fd(fd, iobuf, chunk) != 0) {
+                    aborted = 1;
+                    break;
+                }
+                if (write_ok && write_all_fd(wfd, (const char *)iobuf, chunk) != 0) {
+                    write_ok = 0;
+                }
+                rem -= chunk;
+            }
+            if (wfd >= 0) {
+                if (write_ok && !aborted) (void)fsync(wfd);
+                close(wfd);
+            }
+            if (aborted) {
+                clear_install_stage_dir();
+                continue;
+            }
+            if (write_ok) {
+                (void)xfer_write_all(fd, "OK\n", 3);
+            } else {
+                (void)xfer_write_all(fd, "ERR write_failed\n", 17);
+            }
+        } else if (strncmp(line, "INSTALL ", 8) == 0) {
+            unsigned int n_apks = 0, n_obbs = 0;
+            if (sscanf(line + 8, "%u %u", &n_apks, &n_obbs) != 2 || n_apks == 0 || n_apks > 64 || n_obbs > 16) {
+                (void)xfer_write_all(fd, "ERR bad_install_args\n", 21);
+                continue;
+            }
+            char apks[64][176];
+            char obb_src[16][176];
+            char obb_pkg[16][176];
+            char obb_dst[16][176];
+            int valid = 1;
+            int aborted = 0;
+            for (unsigned int i = 0; i < n_apks; i++) {
+                if (read_line_fd(fd, line, sizeof(line), 0) < 0) { aborted = 1; break; }
+                if (!is_safe_basename(line) || strlen(line) >= sizeof(apks[0])) valid = 0;
+                else strcpy(apks[i], line);
+            }
+            for (unsigned int i = 0; !aborted && i < n_obbs; i++) {
+                if (read_line_fd(fd, line, sizeof(line), 0) < 0) { aborted = 1; break; }
+                char *p1 = strchr(line, '|');
+                char *p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+                if (!p1 || !p2) { valid = 0; continue; }
+                *p1 = '\0';
+                *p2 = '\0';
+                const char *s = line;
+                const char *pkg = p1 + 1;
+                const char *dst = p2 + 1;
+                if (!is_safe_basename(s) || !is_safe_pkg_name(pkg) || !is_safe_basename(dst) ||
+                    strlen(s) >= sizeof(obb_src[0]) || strlen(pkg) >= sizeof(obb_pkg[0]) || strlen(dst) >= sizeof(obb_dst[0])) {
+                    valid = 0;
+                } else {
+                    strcpy(obb_src[i], s);
+                    strcpy(obb_pkg[i], pkg);
+                    strcpy(obb_dst[i], dst);
+                }
+            }
+            if (aborted) {
+                clear_install_stage_dir();
+                continue;
+            }
+            if (!valid) {
+                clear_install_stage_dir();
+                (void)xfer_write_all(fd, "ERR invalid_manifest\n", 21);
+                continue;
+            }
+            /* Build POSIX sh command using strictly validated basenames. */
+            char *script = (char *)malloc(32768);
+            if (!script) {
+                clear_install_stage_dir();
+                (void)xfer_write_all(fd, "ERR oom\n", 8);
+                continue;
+            }
+            size_t spos = 0;
+            spos += (size_t)snprintf(
+                script + spos, 32768 - spos,
+                "settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1 || true\n"
+                "settings put global package_verifier_enable 0 >/dev/null 2>&1 || true\n"
+                "settings put global package_verifier_user_consent -1 >/dev/null 2>&1 || true\n"
+            );
+            if (n_apks == 1) {
+                spos += (size_t)snprintf(
+                    script + spos, 32768 - spos,
+                    "set -e; pm install -r -g '%s/%s'\n",
+                    QP_INSTALL_STAGE_DIR, apks[0]
+                );
+            } else {
+                spos += (size_t)snprintf(
+                    script + spos, 32768 - spos,
+                    "set -e\n"
+                    "OUT=$(pm install-create -r -g 2>&1)\n"
+                    "SID=$(printf '%%s' \"$OUT\" | sed -n 's/.*\\[\\([0-9][0-9]*\\)\\].*/\\1/p' | head -n 1)\n"
+                    "[ -n \"$SID\" ] || { echo \"$OUT\"; exit 1; }\n"
+                );
+                for (unsigned int i = 0; i < n_apks && spos + 512 < 32768; i++) {
+                    spos += (size_t)snprintf(
+                        script + spos, 32768 - spos,
+                        "F='%s/%s'; SZ=$(wc -c < \"$F\" | tr -d ' '); pm install-write -S \"$SZ\" \"$SID\" 's%u.apk' \"$F\" || { pm install-abandon \"$SID\" >/dev/null 2>&1 || true; exit 1; }\n",
+                        QP_INSTALL_STAGE_DIR, apks[i], i
+                    );
+                }
+                spos += (size_t)snprintf(
+                    script + spos, 32768 - spos,
+                    "pm install-commit \"$SID\" || { pm install-abandon \"$SID\" >/dev/null 2>&1 || true; exit 1; }\n"
+                );
+            }
+            for (unsigned int i = 0; i < n_obbs && spos + 512 < 32768; i++) {
+                spos += (size_t)snprintf(
+                    script + spos, 32768 - spos,
+                    "mkdir -p '/sdcard/Android/obb/%s' && mv -f '%s/%s' '/sdcard/Android/obb/%s/%s' && chmod 0644 '/sdcard/Android/obb/%s/%s'\n",
+                    obb_pkg[i], QP_INSTALL_STAGE_DIR, obb_src[i], obb_pkg[i], obb_dst[i], obb_pkg[i], obb_dst[i]
+                );
+            }
+            char err_buf[384];
+            err_buf[0] = '\0';
+            int ok = run_sh_capture(script, err_buf, sizeof(err_buf));
+            free(script);
+            clear_install_stage_dir();
+            if (ok == 0) {
+                (void)xfer_write_all(fd, "OK\n", 3);
+            } else {
+                char resp[448];
+                int rlen = snprintf(resp, sizeof(resp), "ERR %s\n", err_buf[0] ? err_buf : "pm_install_failed");
+                if (rlen > 0) (void)xfer_write_all(fd, resp, (size_t)rlen);
+            }
+        } else {
+            (void)xfer_write_all(fd, "ERR unknown_cmd\n", 16);
+        }
+    }
+
+    free(iobuf);
     close(fd);
     return 0;
 }
@@ -1262,6 +1813,9 @@ int main(int argc, char **argv) {
         const char *dev = (argc >= 3 && argv[2][0]) ? argv[2] : "/dev/ttyS0";
         const char *tx_fifo = (argc >= 4 && argv[3][0]) ? argv[3] : NULL;
         return run_serial_rx_mode(dev, tx_fifo);
+    }
+    if (strcmp(argv[1], "--xfer-rx") == 0 && argc >= 3 && argv[2][0]) {
+        return run_xfer_rx_mode(argv[2]);
     }
     if (strcmp(argv[1], "--meminfo-once") == 0 && argc >= 5) {
         uint64_t target_kb = strtoull(argv[2], NULL, 10);

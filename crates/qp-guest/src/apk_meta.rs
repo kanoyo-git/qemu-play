@@ -141,6 +141,81 @@ pub fn extract_apk_label_from_zip(apk_path: &Path, preferred_lang: Option<&str>)
     extract_apk_label_from_bytes(&manifest_bytes, arsc_bytes.as_deref(), preferred_lang)
 }
 
+/// Extracts the `<manifest package="...">` identifier from an APK archive on disk.
+pub fn extract_apk_package_name_from_zip(apk_path: &Path) -> Option<String> {
+    let file = File::open(apk_path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let mut manifest_bytes = Vec::new();
+    {
+        let mut entry = archive.by_name("AndroidManifest.xml").ok()?;
+        if entry.size() > MAX_MANIFEST_BYTES {
+            return None;
+        }
+        entry.read_to_end(&mut manifest_bytes).ok()?;
+    }
+    extract_apk_package_name_from_bytes(&manifest_bytes)
+}
+
+/// Extracts the `<manifest package="...">` identifier from raw binary `AndroidManifest.xml`.
+pub fn extract_apk_package_name_from_bytes(manifest_axml: &[u8]) -> Option<String> {
+    if manifest_axml.len() < 8 || read_u16(manifest_axml, 0)? != RES_XML_TYPE {
+        return None;
+    }
+    let header_size = read_u16(manifest_axml, 2)? as usize;
+    let total_size = (read_u32(manifest_axml, 4)? as usize).min(manifest_axml.len());
+    if header_size > total_size {
+        return None;
+    }
+    let mut pool: Option<StringPool<'_>> = None;
+    let mut res_map: Vec<u32> = Vec::new();
+    let mut pos = header_size;
+    while pos + 8 <= total_size {
+        let c_type = read_u16(manifest_axml, pos)?;
+        let c_hdr = read_u16(manifest_axml, pos + 2)? as usize;
+        let c_size = read_u32(manifest_axml, pos + 4)? as usize;
+        if c_size < 8 || pos.checked_add(c_size)? > total_size || c_hdr > c_size {
+            break;
+        }
+        let chunk = &manifest_axml[pos..pos + c_size];
+        match c_type {
+            RES_STRING_POOL_TYPE => pool = StringPool::parse(chunk),
+            RES_XML_RESOURCE_MAP_TYPE => {
+                res_map.clear();
+                let mut i = c_hdr;
+                while i + 4 <= c_size {
+                    res_map.push(read_u32(chunk, i)?);
+                    i += 4;
+                }
+            }
+            RES_XML_START_ELEMENT_TYPE => {
+                if let Some(ref sp) = pool {
+                    if c_size >= 36 {
+                        let name_idx = read_u32(chunk, 20)?;
+                        if sp.get(name_idx).as_deref() == Some("manifest") {
+                            let attr_start = read_u16(chunk, 24)? as usize;
+                            let attr_size = read_u16(chunk, 26)? as usize;
+                            let attr_count = read_u16(chunk, 28)? as usize;
+                            let attrs_base = 16usize.checked_add(attr_start)?;
+                            if let Some(LabelValue::StringIdx(sidx)) = find_attr_value(
+                                chunk, attrs_base, attr_size, attr_count, 0, "package", sp,
+                                &res_map,
+                            ) {
+                                let pkg = sp.get(sidx)?;
+                                if !pkg.is_empty() && pkg.contains('.') {
+                                    return Some(pkg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos += c_size;
+    }
+    None
+}
+
 /// Extracts the human-readable app label from raw binary `AndroidManifest.xml` and optional `resources.arsc`.
 pub fn extract_apk_label_from_bytes(
     manifest_axml: &[u8],

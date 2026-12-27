@@ -2,7 +2,7 @@
 //! the 4-state input handling gate, safe bounded script interpreter, and JSON/TOML scheme store.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use qp_core::paths::AppPaths;
 use serde::{Deserialize, Serialize};
 
 use crate::qkey::{
-    canonical_name_to_qnum, canonicalize_binding_token, normalize_binding_token,
-    normalize_binding_token_cow, parse_combo_tokens, token_matches,
+    canonical_name_to_qnum, canonicalize_binding_token, is_host_meta_qnum,
+    normalize_binding_token, normalize_binding_token_cow, parse_combo_tokens, token_matches,
 };
 use crate::sink::{GuestInputEvent, HostInputEvent, InputSink, TouchKind, ViewportGeometry};
 use crate::touch_pool::{SlotOwner, TouchPool};
@@ -946,6 +946,8 @@ pub struct KeymapperEngine {
     overlay_opacity: f32,
     pressed_tokens: HashSet<Cow<'static, str>>,
     forwarded_qcodes: HashSet<u32>,
+    forwarded_qcode_by_phys: HashMap<u32, u32>,
+    text_consumed_keys: HashSet<u32>,
     last_cursor_norm: (f64, f64),
     direct_pointer_down: bool,
     direct_pointer_down_norm: Option<(f64, f64)>,
@@ -985,6 +987,8 @@ impl KeymapperEngine {
             overlay_opacity: opacity,
             pressed_tokens: HashSet::new(),
             forwarded_qcodes: HashSet::new(),
+            forwarded_qcode_by_phys: HashMap::new(),
+            text_consumed_keys: HashSet::new(),
             last_cursor_norm: (50.0, 50.0),
             direct_pointer_down: false,
             direct_pointer_down_norm: None,
@@ -1269,6 +1273,9 @@ impl KeymapperEngine {
             }
             HostInputEvent::ImeActive(active) => {
                 self.ime_active = active;
+                if !active {
+                    self.text_consumed_keys.clear();
+                }
                 self.recompute_gate(sink)?;
             }
             HostInputEvent::SetBypass(bypass) => {
@@ -1302,16 +1309,31 @@ impl KeymapperEngine {
             HostInputEvent::NavHome => sink.send(GuestInputEvent::NavHome)?,
             HostInputEvent::NavRecent => sink.send(GuestInputEvent::NavRecent)?,
             HostInputEvent::KeyDown { key, qcode } => {
-                self.handle_key_down(&key, qcode, now, sink)?;
+                self.handle_key_down(&key, qcode, None, None, now, sink)?;
             }
             HostInputEvent::KeyUp { key, qcode } => {
-                self.handle_key_up(&key, qcode, now, sink)?;
+                self.handle_key_up(&key, qcode, None, now, sink)?;
             }
             HostInputEvent::KeyDownCow { key, qcode } => {
-                self.handle_key_down(&key, qcode, now, sink)?;
+                self.handle_key_down(&key, qcode, None, None, now, sink)?;
             }
             HostInputEvent::KeyUpCow { key, qcode } => {
-                self.handle_key_up(&key, qcode, now, sink)?;
+                self.handle_key_up(&key, qcode, None, now, sink)?;
+            }
+            HostInputEvent::KeyDownLocalized {
+                key,
+                qcode,
+                layout_qcode,
+                text,
+            } => {
+                self.handle_key_down(&key, qcode, layout_qcode, text, now, sink)?;
+            }
+            HostInputEvent::KeyUpLocalized {
+                key,
+                qcode,
+                layout_qcode,
+            } => {
+                self.handle_key_up(&key, qcode, layout_qcode, now, sink)?;
             }
             HostInputEvent::MouseButton { button, down, x, y } => {
                 let norm = self.viewport.surface_to_norm_clamped(x, y);
@@ -2473,6 +2495,8 @@ impl KeymapperEngine {
     }
 
     fn release_forwarded_keys(&mut self, sink: &mut dyn InputSink) -> Result<(), InputError> {
+        self.forwarded_qcode_by_phys.clear();
+        self.text_consumed_keys.clear();
         for qcode in self.forwarded_qcodes.drain() {
             sink.send(GuestInputEvent::Key { qcode, down: false })?;
         }
@@ -2596,14 +2620,33 @@ impl KeymapperEngine {
         &mut self,
         raw_key: &str,
         explicit_qcode: Option<u32>,
+        layout_qcode: Option<u32>,
+        text_char: Option<char>,
         now: Instant,
         sink: &mut dyn InputSink,
     ) -> Result<(), InputError> {
-        let qcode = explicit_qcode.or_else(|| canonical_name_to_qnum(raw_key));
+        let phys_qcode = explicit_qcode.or_else(|| canonical_name_to_qnum(raw_key));
+        if phys_qcode.is_some_and(is_host_meta_qnum) || layout_qcode.is_some_and(is_host_meta_qnum) {
+            return Ok(());
+        }
         match self.gate {
             InputGateState::NoFocus => return Ok(()),
             InputGateState::TextImeAutoSuspend | InputGateState::RawBypass => {
-                if let Some(qc) = qcode {
+                if self.ime_active {
+                    if let Some(ch) = text_char {
+                        if let Some(pq) = phys_qcode {
+                            self.text_consumed_keys.insert(pq);
+                        }
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        sink.send(GuestInputEvent::Text(s.to_owned()))?;
+                        return Ok(());
+                    }
+                }
+                if let Some(qc) = layout_qcode.or(phys_qcode) {
+                    if let Some(pq) = phys_qcode {
+                        self.forwarded_qcode_by_phys.insert(pq, qc);
+                    }
                     self.forwarded_qcodes.insert(qc);
                     sink.send(GuestInputEvent::Key { qcode: qc, down: true })?;
                 }
@@ -2620,7 +2663,8 @@ impl KeymapperEngine {
 
         let consumed = self.dispatch_token_down(token.as_ref(), now, sink)?;
         if !consumed && self.scheme_file.unmapped_key_policy == UnmappedKeyPolicy::Forward {
-            if let Some(qc) = qcode {
+            if let Some(qc) = phys_qcode {
+                self.forwarded_qcode_by_phys.insert(qc, qc);
                 self.forwarded_qcodes.insert(qc);
                 sink.send(GuestInputEvent::Key { qcode: qc, down: true })?;
             }
@@ -2632,14 +2676,27 @@ impl KeymapperEngine {
         &mut self,
         raw_key: &str,
         explicit_qcode: Option<u32>,
+        layout_qcode: Option<u32>,
         now: Instant,
         sink: &mut dyn InputSink,
     ) -> Result<(), InputError> {
-        let qcode = explicit_qcode.or_else(|| canonical_name_to_qnum(raw_key));
+        let phys_qcode = explicit_qcode.or_else(|| canonical_name_to_qnum(raw_key));
+        if phys_qcode.is_some_and(is_host_meta_qnum) || layout_qcode.is_some_and(is_host_meta_qnum) {
+            return Ok(());
+        }
+        if let Some(pq) = phys_qcode {
+            if self.text_consumed_keys.remove(&pq) {
+                return Ok(());
+            }
+        }
         match self.gate {
             InputGateState::NoFocus => return Ok(()),
             InputGateState::TextImeAutoSuspend | InputGateState::RawBypass => {
-                if let Some(qc) = qcode {
+                let release_qc = phys_qcode
+                    .and_then(|pq| self.forwarded_qcode_by_phys.remove(&pq))
+                    .or(layout_qcode)
+                    .or(phys_qcode);
+                if let Some(qc) = release_qc {
                     self.forwarded_qcodes.remove(&qc);
                     sink.send(GuestInputEvent::Key {
                         qcode: qc,
@@ -2654,10 +2711,11 @@ impl KeymapperEngine {
         let token = normalize_binding_token_cow(raw_key);
         self.pressed_tokens.remove(token.as_ref());
         let _consumed = self.dispatch_token_up(token.as_ref(), now, sink)?;
-        if let Some(qc) = qcode {
-            if self.forwarded_qcodes.remove(&qc) {
+        if let Some(pq) = phys_qcode {
+            let release_qc = self.forwarded_qcode_by_phys.remove(&pq).unwrap_or(pq);
+            if self.forwarded_qcodes.remove(&release_qc) {
                 sink.send(GuestInputEvent::Key {
-                    qcode: qc,
+                    qcode: release_qc,
                     down: false,
                 })?;
             }
@@ -6256,5 +6314,180 @@ mod tests {
             .filter(|e| matches!(e, GuestInputEvent::Touch { kind: TouchKind::Update, .. }))
             .count();
         assert_eq!(updates_1ms, 2, "1 ms pan cadence must emit back-to-back 1 ms deltas at >240 Hz");
+    }
+
+    #[test]
+    fn localized_text_ime_layout_and_meta_blocking_work_across_gate_states() {
+        assert_eq!(canonical_name_to_qnum("AndroidRecent"), Some(0x8b));
+
+        let mut eng = KeymapperEngine::new(fps_scheme(), ViewportGeometry::new(1600, 900), 10);
+        let mut sink = VecSink::default();
+        let t0 = Instant::now();
+        eng.handle_event(HostInputEvent::FocusChanged(true), t0, &mut sink).unwrap();
+
+        // 1. In MappingActive on Russian layout, physical Space still fires mapped touch (not Text).
+        eng.handle_event(
+            HostInputEvent::KeyDownLocalized {
+                key: Cow::Borrowed("Space"),
+                qcode: Some(0x39),
+                layout_qcode: Some(0x39),
+                text: Some(' '),
+            },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(
+            sink.0.iter().any(|e| matches!(e, GuestInputEvent::Touch { kind: TouchKind::Begin, .. })),
+            "MappingActive must use physical keybindings even when printable text is present"
+        );
+        assert!(!sink.0.iter().any(|e| matches!(e, GuestInputEvent::Text(_))));
+        eng.handle_event(
+            HostInputEvent::KeyUpLocalized {
+                key: Cow::Borrowed("Space"),
+                qcode: Some(0x39),
+                layout_qcode: Some(0x39),
+            },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+
+        // 2. MetaLeft / MetaRight (Win key) must NEVER forward to Android in any gate state.
+        sink.0.clear();
+        for bypass in [false, true] {
+            eng.handle_event(HostInputEvent::SetBypass(bypass), t0, &mut sink).unwrap();
+            eng.handle_event(
+                HostInputEvent::KeyDownLocalized {
+                    key: Cow::Borrowed("MetaLeft"),
+                    qcode: Some(0xdb),
+                    layout_qcode: None,
+                    text: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+            eng.handle_event(
+                HostInputEvent::KeyUpLocalized {
+                    key: Cow::Borrowed("MetaLeft"),
+                    qcode: Some(0xdb),
+                    layout_qcode: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+            eng.handle_event(
+                HostInputEvent::KeyDown {
+                    key: "MetaRight".into(),
+                    qcode: Some(0xdc),
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        assert!(
+            !sink.0.iter().any(|e| matches!(e, GuestInputEvent::Key { qcode: 0xdb | 0xdc, .. })),
+            "Win/Meta keys must never be forwarded to Android"
+        );
+
+        // 3. When IME is active (in RawBypass AND TextImeAutoSuspend), Cyrillic and Latin printable
+        // keys emit GuestInputEvent::Text without stray hardware KeyUp releases, while Backspace
+        // still forwards over virtio-keyboard.
+        for bypass in [true, false] {
+            eng.handle_event(HostInputEvent::SetBypass(bypass), t0, &mut sink).unwrap();
+            eng.handle_event(HostInputEvent::ImeActive(true), t0, &mut sink).unwrap();
+            sink.0.clear();
+
+            // Physical KeyF (0x21) in Russian layout produces 'а'.
+            eng.handle_event(
+                HostInputEvent::KeyDownLocalized {
+                    key: Cow::Borrowed("F"),
+                    qcode: Some(0x21),
+                    layout_qcode: None,
+                    text: Some('а'),
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+            eng.handle_event(
+                HostInputEvent::KeyUpLocalized {
+                    key: Cow::Borrowed("F"),
+                    qcode: Some(0x21),
+                    layout_qcode: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+            // Backspace has text=None and must pass through as hardware key 0x0e.
+            eng.handle_event(
+                HostInputEvent::KeyDownLocalized {
+                    key: Cow::Borrowed("Backspace"),
+                    qcode: Some(0x0e),
+                    layout_qcode: None,
+                    text: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+            eng.handle_event(
+                HostInputEvent::KeyUpLocalized {
+                    key: Cow::Borrowed("Backspace"),
+                    qcode: Some(0x0e),
+                    layout_qcode: None,
+                },
+                t0,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(
+                sink.0,
+                vec![
+                    GuestInputEvent::Text("а".to_string()),
+                    GuestInputEvent::Key { qcode: 0x0e, down: true },
+                    GuestInputEvent::Key { qcode: 0x0e, down: false },
+                ],
+                "bypass={bypass} IME routing mismatch"
+            );
+        }
+
+        // 4. RawBypass with IME inactive uses layout_qcode for AZERTY/QWERTZ ASCII and releases
+        // the exact pressed qcode even if the layout changes before KeyUp.
+        eng.handle_event(HostInputEvent::ImeActive(false), t0, &mut sink).unwrap();
+        eng.handle_event(HostInputEvent::SetBypass(true), t0, &mut sink).unwrap();
+        sink.0.clear();
+        eng.handle_event(
+            HostInputEvent::KeyDownLocalized {
+                key: Cow::Borrowed("Q"),
+                qcode: Some(0x10),
+                layout_qcode: Some(0x1e), // AZERTY 'a' on physical Q
+                text: Some('a'),
+            },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+        eng.handle_event(
+            HostInputEvent::KeyUpLocalized {
+                key: Cow::Borrowed("Q"),
+                qcode: Some(0x10),
+                layout_qcode: Some(0x10), // layout switched mid-hold
+            },
+            t0,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(
+            sink.0,
+            vec![
+                GuestInputEvent::Key { qcode: 0x1e, down: true },
+                GuestInputEvent::Key { qcode: 0x1e, down: false },
+            ]
+        );
     }
 }

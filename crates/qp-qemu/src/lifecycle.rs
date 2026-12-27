@@ -124,6 +124,197 @@ impl GuestCommandSender {
         }
         write_cmd_to_socket(&self.serial_sock, &self.serial_stream, payload.as_bytes())
     }
+
+    /// Sends arbitrary UTF-8 text to the in-guest `QemuPlayIME` via `QP_CMD:TEXT:<base64>`,
+    /// chunking cleanly on UTF-8 character boundaries to stay within `qp_apk_label`'s line buffer.
+    pub fn send_text(&self, text: &str) -> QemuResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut end = rest.floor_char_boundary(2400);
+            if end == 0 {
+                end = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            }
+            let b64 = glib::base64_encode(&rest.as_bytes()[..end]);
+            self.send_command(&format!("QP_CMD:TEXT:{b64}"))?;
+            rest = &rest[end..];
+        }
+        Ok(())
+    }
+}
+
+fn read_xfer_line(stream: &mut UnixStream) -> std::io::Result<String> {
+    let mut line = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                if line.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "xfer channel closed",
+                    ));
+                }
+                break;
+            }
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' && line.len() < 1024 {
+                    line.push(byte[0]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// Streams APK(s) and optional OBB expansion files into a running Android guest over the
+/// dedicated `qemuplay.xfer` virtio-serial port and invokes `pm install` without requiring ADB.
+pub fn install_via_xfer(
+    xfer_sock: &Path,
+    apks: &[PathBuf],
+    obbs: &[(PathBuf, String, String)],
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    if apks.is_empty() {
+        return Err("no APK files to install".to_string());
+    }
+    let mut stream = UnixStream::connect(xfer_sock)
+        .map_err(|e| format!("xfer socket unavailable ({}): {e}", xfer_sock.display()))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+
+    // Wait briefly for guest qp_apk_label --xfer-rx to respond to PING (also covers the 1s
+    // guest restart window right after a previous transfer closed the virtio-serial port).
+    let mut ready = false;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1200)))
+        .map_err(|e| e.to_string())?;
+    for _ in 0..8 {
+        if stream.write_all(b"PING\n").is_ok() && stream.flush().is_ok() {
+            if let Ok(resp) = read_xfer_line(&mut stream) {
+                if resp == "PONG" {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !ready {
+        return Err("guest_not_ready".to_string());
+    }
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(b"CLEAR\n")
+        .and_then(|()| stream.flush())
+        .map_err(|e| e.to_string())?;
+    // Drain any extra PONG replies produced if earlier PING retries were buffered in virtio-serial.
+    let mut clear_resp = read_xfer_line(&mut stream).map_err(|e| e.to_string())?;
+    for _ in 0..8 {
+        if clear_resp != "PONG" {
+            break;
+        }
+        clear_resp = read_xfer_line(&mut stream).map_err(|e| e.to_string())?;
+    }
+    if clear_resp != "OK" {
+        return Err(clear_resp);
+    }
+
+    let mut total_bytes: u64 = 0;
+    for apk in apks {
+        total_bytes = total_bytes
+            .saturating_add(fs::metadata(apk).map_err(|e| e.to_string())?.len());
+    }
+    for (obb_path, _, _) in obbs {
+        total_bytes = total_bytes
+            .saturating_add(fs::metadata(obb_path).map_err(|e| e.to_string())?.len());
+    }
+
+    let mut sent_bytes: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut remote_apks = Vec::with_capacity(apks.len());
+    let mut remote_obbs = Vec::with_capacity(obbs.len());
+
+    let mut upload_file = |stream: &mut UnixStream,
+                           local: &Path,
+                           remote_name: &str|
+     -> Result<(), String> {
+        let len = fs::metadata(local).map_err(|e| e.to_string())?.len();
+        let hdr = format!("PUT {len} {remote_name}\n");
+        stream
+            .write_all(hdr.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut f = File::open(local).map_err(|e| e.to_string())?;
+        let mut rem = len;
+        while rem > 0 {
+            let to_read = (rem as usize).min(buf.len());
+            let n = f.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err(format!("unexpected EOF reading {}", local.display()));
+            }
+            stream.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            rem -= n as u64;
+            sent_bytes = sent_bytes.saturating_add(n as u64);
+            if total_bytes > 0 {
+                on_progress((sent_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32 * 0.70);
+            }
+        }
+        stream.flush().map_err(|e| e.to_string())?;
+        let resp = read_xfer_line(stream).map_err(|e| e.to_string())?;
+        if resp != "OK" {
+            return Err(resp);
+        }
+        Ok(())
+    };
+
+    for (idx, apk) in apks.iter().enumerate() {
+        let remote = format!("pkg_{idx}.apk");
+        upload_file(&mut stream, apk, &remote)?;
+        remote_apks.push(remote);
+    }
+    for (idx, (obb_path, pkg, dest_name)) in obbs.iter().enumerate() {
+        let remote = format!("obb_{idx}.obb");
+        upload_file(&mut stream, obb_path, &remote)?;
+        remote_obbs.push((remote, pkg.clone(), dest_name.clone()));
+    }
+
+    on_progress(0.75);
+    let mut cmd = format!("INSTALL {} {}\n", remote_apks.len(), remote_obbs.len());
+    for a in &remote_apks {
+        cmd.push_str(a);
+        cmd.push('\n');
+    }
+    for (src, pkg, dst) in &remote_obbs {
+        cmd.push_str(&format!("{src}|{pkg}|{dst}\n"));
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_secs(300)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(cmd.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| e.to_string())?;
+    let install_resp = read_xfer_line(&mut stream).map_err(|e| e.to_string())?;
+    if install_resp == "OK" {
+        on_progress(1.0);
+        Ok(())
+    } else {
+        Err(install_resp
+            .strip_prefix("ERR ")
+            .unwrap_or(&install_resp)
+            .to_string())
+    }
 }
 
 /// Owns a single running QEMU instance, its exclusive lock, P2P D-Bus display client, and
@@ -137,6 +328,7 @@ pub struct InstanceRunner {
     display: Option<DbusDisplayClient>,
     qmp_sock: PathBuf,
     ctrl_sock: PathBuf,
+    xfer_sock: PathBuf,
     ctrl_stream: Arc<Mutex<Option<UnixStream>>>,
     ctrl_reader_handle: Option<JoinHandle<()>>,
     serial_sock: PathBuf,
@@ -196,6 +388,12 @@ impl InstanceRunner {
         if ctrl_sock.exists() {
             if let Err(err) = fs::remove_file(&ctrl_sock) {
                 tracing::debug!(?err, path = %ctrl_sock.display(), "failed to remove stale ctrl socket");
+            }
+        }
+        let xfer_sock = spec.paths.xfer_sock(&id);
+        if xfer_sock.exists() {
+            if let Err(err) = fs::remove_file(&xfer_sock) {
+                tracing::debug!(?err, path = %xfer_sock.display(), "failed to remove stale xfer socket");
             }
         }
         let serial_sock = spec.paths.serial_sock(&id);
@@ -445,6 +643,7 @@ impl InstanceRunner {
             display: Some(display),
             qmp_sock,
             ctrl_sock,
+            xfer_sock,
             ctrl_stream,
             ctrl_reader_handle,
             serial_sock,
@@ -484,6 +683,10 @@ impl InstanceRunner {
         &self.serial_log
     }
 
+    pub fn xfer_sock_path(&self) -> &Path {
+        &self.xfer_sock
+    }
+
     /// Returns a cloneable handle for sending `QP_CMD:*` control commands over `ctrl.sock`
     /// (falling back to `serial.sock`).
     pub fn guest_cmd_sender(&self) -> GuestCommandSender {
@@ -505,7 +708,10 @@ impl InstanceRunner {
     }
 
     pub fn input_sender(&self) -> Option<QemuInputSender> {
-        self.display.as_ref().map(DbusDisplayClient::input_sender)
+        let cmd = self.guest_cmd_sender();
+        self.display
+            .as_ref()
+            .map(|d| d.input_sender().with_guest_cmd(cmd))
     }
 
     pub fn display_stats(&self) -> Option<FrameStatsSnapshot> {
@@ -613,6 +819,7 @@ impl InstanceRunner {
 
         let _ = fs::remove_file(&self.qmp_sock);
         let _ = fs::remove_file(&self.ctrl_sock);
+        let _ = fs::remove_file(&self.xfer_sock);
         let _ = fs::remove_file(&self.serial_sock);
         let _ = fs::remove_file(&self.pid_file);
         *self.state.write() = PlayerState::Stopped;

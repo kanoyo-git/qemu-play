@@ -34,7 +34,8 @@ use qp_guest::installer::BundleFormat;
 use qp_guest::media::MediaKind;
 use qp_input::engine::OverlayActiveState;
 use qp_input::qkey::{
-    canonicalize_binding_token, evdev_to_qnum, gdk_event_to_canonical, gdk_keyval_to_qnum,
+    canonicalize_binding_token, evdev_to_qnum, gdk_ascii_keyval_to_qnum, gdk_event_to_canonical,
+    gdk_keyval_to_qnum, is_host_meta_qnum,
 };
 use qp_input::sink::{GuestOrientation, HostInputEvent, HostMouseButton, ViewportGeometry};
 use qp_input::worker::InputHandle;
@@ -1353,6 +1354,10 @@ impl GuestViewport {
         self.surface.set_wake_callback(Some(Rc::new(move || {
             vp.drain_event_driven();
         })));
+        let vp_map = self.clone();
+        self.surface.connect_map(move |_| {
+            vp_map.drain_event_driven();
+        });
         self.drain_event_driven();
     }
 
@@ -2222,6 +2227,16 @@ impl GuestViewport {
     }
 }
 
+fn is_blocked_host_keyval(raw: u32) -> bool {
+    matches!(
+        raw,
+        // Windows / Super / Meta keys must never minimize or leave Android apps.
+        0xffeb | 0xffec | 0xffe7 | 0xffe8
+        // XKB layout group switch keys (e.g. Alt+Shift -> ISO_Next_Group).
+        | 0xfe08..=0xfe0f
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_input_controllers(
     surface: &GpuSurface,
@@ -2236,15 +2251,16 @@ fn wire_input_controllers(
     cached_editor_open: Rc<Cell<bool>>,
     cached_pointer_locked: Rc<Cell<bool>>,
 ) {
-    // Keyboard events -> lock-free InputHandle channel (physical keycode first so Shift and
-    // non-Latin keyboard layouts like Russian ЙЦУКЕН never drop or stick mapped keys).
+    // Keyboard events -> lock-free InputHandle channel. Physical keycodes drive game bindings
+    // regardless of host layout, while printable Unicode characters from GTK4/XKB route to the
+    // guest IME when an Android text field is focused.
     let key_ctrl = EventControllerKey::new();
     {
         let h_press = Rc::clone(&cached_input_handle);
         let sl_press = Rc::clone(&cached_screen_locked);
         let ed_press = Rc::clone(&cached_editor_open);
         let pl_press = pointer_lock.clone();
-        key_ctrl.connect_key_pressed(move |_, keyval, keycode, _mods| {
+        key_ctrl.connect_key_pressed(move |_, keyval, keycode, mods| {
             if sl_press.get() || ed_press.get() {
                 return glib::Propagation::Proceed;
             }
@@ -2256,13 +2272,31 @@ fn wire_input_controllers(
             }
             let raw = keyval.into_glib();
             let phys_qnum = evdev_to_qnum(keycode.saturating_sub(8));
-            let Some(canonical) = gdk_event_to_canonical(keycode, raw) else {
+            if phys_qnum.is_some_and(is_host_meta_qnum) || is_blocked_host_keyval(raw) {
                 return glib::Propagation::Proceed;
+            }
+            let has_cmd_mod = mods.intersects(
+                gdk4::ModifierType::CONTROL_MASK
+                    | gdk4::ModifierType::ALT_MASK
+                    | gdk4::ModifierType::SUPER_MASK
+                    | gdk4::ModifierType::META_MASK,
+            );
+            let text = if has_cmd_mod {
+                None
+            } else {
+                keyval.to_unicode().filter(|ch| !ch.is_control())
             };
+            let canonical = gdk_event_to_canonical(keycode, raw);
+            if canonical.is_none() && text.is_none() {
+                return glib::Propagation::Proceed;
+            }
             let qcode = phys_qnum.or_else(|| gdk_keyval_to_qnum(raw));
-            let _ = handle.send(HostInputEvent::KeyDownCow {
-                key: Cow::Borrowed(canonical),
+            let layout_qcode = gdk_ascii_keyval_to_qnum(raw);
+            let _ = handle.send(HostInputEvent::KeyDownLocalized {
+                key: Cow::Borrowed(canonical.unwrap_or("")),
                 qcode,
+                layout_qcode,
+                text,
             });
             glib::Propagation::Stop
         });
@@ -2284,13 +2318,18 @@ fn wire_input_controllers(
             }
             let raw = keyval.into_glib();
             let phys_qnum = evdev_to_qnum(keycode.saturating_sub(8));
+            if phys_qnum.is_some_and(is_host_meta_qnum) || is_blocked_host_keyval(raw) {
+                return;
+            }
             let Some(canonical) = gdk_event_to_canonical(keycode, raw) else {
                 return;
             };
             let qcode = phys_qnum.or_else(|| gdk_keyval_to_qnum(raw));
-            let _ = handle.send(HostInputEvent::KeyUpCow {
+            let layout_qcode = gdk_ascii_keyval_to_qnum(raw);
+            let _ = handle.send(HostInputEvent::KeyUpLocalized {
                 key: Cow::Borrowed(canonical),
                 qcode,
+                layout_qcode,
             });
         });
     }
@@ -2328,6 +2367,22 @@ fn wire_input_controllers(
             let Some(button) = map_mouse_button(btn_ev.button()) else {
                 return glib::Propagation::Proceed;
             };
+            // Do not start a guest touch when clicking the active window resize border:
+            // toplevel.begin_resize steals the Wayland pointer grab without sending ButtonRelease,
+            // which would leave a stuck touch contact on Android's bottom gesture bar.
+            if down && button == HostMouseButton::Left && !pl_flag_btn.get() {
+                if let (Some((ev_x, ev_y)), Some(root_w)) = (event.position(), surf_ref.root()) {
+                    if let Ok(win) = root_w.downcast::<gtk4::Window>() {
+                        if !win.is_maximized() && !win.is_fullscreen() {
+                            let ww = win.width() as f64;
+                            let wh = win.height() as f64;
+                            if ev_x <= 5.0 || ev_x >= ww - 5.0 || ev_y <= 5.0 || ev_y >= wh - 5.0 {
+                                return glib::Propagation::Proceed;
+                            }
+                        }
+                    }
+                }
+            }
             // Flush any queued Wayland relative motion before button transitions to preserve causal order.
             if pl_btn.has_lock_request() && !pl_btn.is_evdev_active() {
                 pl_btn.dispatch_pending();

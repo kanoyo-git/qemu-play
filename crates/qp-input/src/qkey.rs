@@ -263,6 +263,7 @@ pub fn canonical_name_to_qnum(raw: &str) -> Option<u32> {
         "acback" | "browserback" | "androidback" => Some(0xea),
         "acforward" | "browserforward" => Some(0xe9),
         "achome" | "browserhome" | "androidhome" => Some(0xb2),
+        "androidrecent" | "androidrecents" | "appswitch" | "recentapps" => Some(0x8b),
         "acrefresh" | "browserrefresh" => Some(0xe7),
         "audiomute" | "volumemute" => Some(0xa0),
         "volumedown" | "audiovolumedown" => Some(0xae),
@@ -642,6 +643,22 @@ pub fn gdk_keyval_to_qnum(keyval: u32) -> Option<u32> {
     gdk_keyval_to_canonical(keyval).and_then(canonical_name_to_qnum)
 }
 
+/// Maps printable ASCII Latin X11/GDK keyvals (`0x0020..=0x007e`) to their layout-resolved
+/// QEMU `qnum` (e.g. AZERTY `a`/`z`, QWERTZ `y`/`z`), returning `None` for non-ASCII keysyms.
+pub fn gdk_ascii_keyval_to_qnum(keyval: u32) -> Option<u32> {
+    if (0x0020..=0x007e).contains(&keyval) {
+        gdk_keyval_to_qnum(keyval)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` for left/right Windows / Super / Meta keys (`0xdb`, `0xdc`) which must not
+/// be forwarded to Android (where Meta minimizes or leaves the active app).
+pub const fn is_host_meta_qnum(qnum: u32) -> bool {
+    matches!(qnum, 0xdb | 0xdc)
+}
+
 /// Reverse lookup from QEMU `qnum` to canonical key name.
 pub fn qnum_to_canonical(qnum: u32) -> Option<&'static str> {
     match qnum {
@@ -731,6 +748,7 @@ pub fn qnum_to_canonical(qnum: u32) -> Option<&'static str> {
         0x54 => Some("PrintScreen"),
         0x57 => Some("F11"),
         0x58 => Some("F12"),
+        0x8b => Some("AndroidRecent"),
         0x9c => Some("NumpadEnter"),
         0x9d => Some("ControlRight"),
         0xb5 => Some("NumpadDivide"),
@@ -894,6 +912,7 @@ pub fn qnum_to_normalized(qnum: u32) -> Option<&'static str> {
         0x54 => Some("printscreen"),
         0x57 => Some("f11"),
         0x58 => Some("f12"),
+        0x8b => Some("androidrecent"),
         0x9c => Some("numpadenter"),
         0x9d => Some("controlright"),
         0xb5 => Some("numpaddivide"),

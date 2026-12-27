@@ -103,6 +103,20 @@ pub enum HostInputEvent {
         key: Cow<'static, str>,
         qcode: Option<u32>,
     },
+    /// Layout-aware zero-allocation key press carrying physical `qcode`, optional layout-resolved
+    /// ASCII `layout_qcode`, and optional printable Unicode `text` for direct IME commit.
+    KeyDownLocalized {
+        key: Cow<'static, str>,
+        qcode: Option<u32>,
+        layout_qcode: Option<u32>,
+        text: Option<char>,
+    },
+    /// Layout-aware zero-allocation key release matching [`Self::KeyDownLocalized`].
+    KeyUpLocalized {
+        key: Cow<'static, str>,
+        qcode: Option<u32>,
+        layout_qcode: Option<u32>,
+    },
     MouseButton {
         button: HostMouseButton,
         down: bool,

@@ -28,6 +28,7 @@ const MONOCHROME_ICONS: &[&str] = &[
     "bell",
     "check",
     "controls-editor",
+    "controls-switch-off",
     "controls-switch",
     "copy",
     "download",

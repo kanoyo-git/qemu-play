@@ -713,9 +713,14 @@ scale slider {
 }
 
 switch {
+    min-width: 40px;
+    min-height: 22px;
+    padding: 2px;
     background-color: @qp_border_subtle;
+    background-image: none;
     border: 1px solid @qp_border;
     border-radius: 999px;
+    box-shadow: none;
 }
 
 switch:checked {
@@ -723,9 +728,17 @@ switch:checked {
     border-color: @qp_accent;
 }
 
+switch > slider,
 switch slider {
-    background-color: @qp_text;
+    min-width: 16px;
+    min-height: 16px;
+    margin: 0;
+    padding: 0;
+    background-color: #FFFFFF;
+    background-image: none;
+    border: none;
     border-radius: 999px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 
 dropdown > button {

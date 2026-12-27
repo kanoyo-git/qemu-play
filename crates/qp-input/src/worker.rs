@@ -1148,6 +1148,18 @@ fn capture_macro_event(
                 .unwrap_or(key.as_ref());
             recorder.record_key(now, name, false);
         }
+        HostInputEvent::KeyDownLocalized { key, qcode, .. } => {
+            let name = qcode
+                .and_then(qnum_to_canonical)
+                .unwrap_or(key.as_ref());
+            recorder.record_key(now, name, true);
+        }
+        HostInputEvent::KeyUpLocalized { key, qcode, .. } => {
+            let name = qcode
+                .and_then(qnum_to_canonical)
+                .unwrap_or(key.as_ref());
+            recorder.record_key(now, name, false);
+        }
         HostInputEvent::Text(text) => recorder.record_text(now, text),
         _ => {}
     }

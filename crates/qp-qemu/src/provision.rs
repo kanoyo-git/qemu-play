@@ -60,7 +60,9 @@ pub const TETO_A13_BUNDLE: ArtifactSpec = ArtifactSpec {
 };
 
 mod a17;
+mod prebuilt;
 pub use a17::*;
+pub use prebuilt::*;
 
 pub const BLISS20_ISO: ArtifactSpec = ArtifactSpec {
     id: "bliss20_iso",
@@ -127,6 +129,7 @@ const QP_OVERLAY_SETTINGS_APK: &[u8] =
     include_bytes!("../../../assets/overlays/QemuPlaySettingsOverlay.apk");
 const QP_OVERLAY_FRAMEWORK_APK: &[u8] =
     include_bytes!("../../../assets/overlays/QemuPlayFrameworkOverlay.apk");
+const QP_IME_APK: &[u8] = include_bytes!("../../../assets/ime/QemuPlayIME.apk");
 
 /// 14 GKI VirtIO kernel modules required in dependency order inside `initrd-gki61.img`.
 pub const REQUIRED_GKI61_MODULES: [&str; 14] = [
@@ -228,8 +231,8 @@ pub fn resolve_custom_qemu_lib_dir(paths: &AppPaths) -> Option<PathBuf> {
 }
 
 /// Schema revision embedded inside repacked `initrd-gki61.img` archives so older images rebuild.
-pub const INITRD_SCHEMA_VERSION: u32 = 38;
-pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v38";
+pub const INITRD_SCHEMA_VERSION: u32 = 42;
+pub const INITRD_SCHEMA_MARKER_REL: &str = "gki-mods/.qp_initrd_v42";
 
 const INIT_PATCH_MARKER_V1: &str = "# QemuPlay GKI initrd hook";
 const INIT_PATCH_MARKER: &str = "# QemuPlay GKI initrd hook v28";
@@ -562,8 +565,17 @@ settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
 settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
 settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
-settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+# Keep animator_duration_scale > 0 so Launcher3QuickStep RecentsAnimationController completes
+# asynchronously and never leaves a black leash + stuck recents_animation_input_consumer on swipe-up.
+settings put global animator_duration_scale 0.1 >/dev/null 2>&1 || true
+settings put secure one_handed_mode_enabled 0 >/dev/null 2>&1 || true
+settings put secure assist_touch_gesture_enabled 0 >/dev/null 2>&1 || true
+settings put secure assist_long_press_home_enabled 0 >/dev/null 2>&1 || true
+settings put secure show_ime_with_hard_keyboard 0 >/dev/null 2>&1 || true
 settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true
+settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1 || true
+settings put global package_verifier_enable 0 >/dev/null 2>&1 || true
+settings put global package_verifier_user_consent -1 >/dev/null 2>&1 || true
 settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1 || true
 dumpsys deviceidle disable >/dev/null 2>&1 || true
 cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
@@ -715,6 +727,22 @@ if [ ! -f /data/local/tmp/.qp_notif_defaults_v1 ]; then
     fi
 fi
 
+if [ ! -f /data/local/tmp/.qp_ime_v1 ]; then
+    _ime_try=0
+    while [ "$_ime_try" -lt 6 ]; do
+        if pm list packages com.qemuplay.ime 2>/dev/null | grep -q "com.qemuplay.ime"; then
+            ime enable com.qemuplay.ime/.HostKeyboardService >/dev/null 2>&1 || true
+            ime set com.qemuplay.ime/.HostKeyboardService >/dev/null 2>&1 || true
+            if [ "$(settings get secure default_input_method 2>/dev/null | tr -d '\r\n')" = "com.qemuplay.ime/.HostKeyboardService" ]; then
+                : > /data/local/tmp/.qp_ime_v1
+                break
+            fi
+        fi
+        _ime_try=$((_ime_try + 1))
+        sleep 1
+    done
+fi
+
 if [ ! -f /data/local/tmp/.qp_grid_v1 ]; then
     _g=0
     while [ "$_g" -lt 6 ]; do
@@ -798,13 +826,26 @@ fi
 # virtio_console allows only one open fd per port (-EBUSY on concurrent open), so qp_apk_label
 # owns the virtio-serial fd O_RDWR and multiplexes guest TX lines from QP_CTRL_FIFO.
 QP_CTRL_DEV="/dev/ttyS0"
+QP_XFER_DEV=""
 for _vp in /sys/class/virtio-ports/*; do
     [ -r "$_vp/name" ] || continue
-    if [ "$(cat "$_vp/name" 2>/dev/null)" = "qemuplay.ctrl" ]; then
+    _vp_name=$(cat "$_vp/name" 2>/dev/null)
+    if [ "$_vp_name" = "qemuplay.ctrl" ]; then
         _dev="/dev/${_vp##*/}"
-        [ -c "$_dev" ] && QP_CTRL_DEV="$_dev" && break
+        [ -c "$_dev" ] && QP_CTRL_DEV="$_dev"
+    elif [ "$_vp_name" = "qemuplay.xfer" ]; then
+        _dev="/dev/${_vp##*/}"
+        [ -c "$_dev" ] && QP_XFER_DEV="$_dev"
     fi
 done
+if [ -n "$QP_XFER_DEV" ] && [ -x /data/local/tmp/qp_apk_label ]; then
+    (
+        while true; do
+            /data/local/tmp/qp_apk_label --xfer-rx "$QP_XFER_DEV" >/dev/null 2>&1
+            sleep 1
+        done
+    ) &
+fi
 QP_CTRL="/dev/ttyS0"
 QP_CTRL_FIFO=""
 if [ "$QP_CTRL_DEV" != "/dev/ttyS0" ] && [ -x /data/local/tmp/qp_apk_label ]; then
@@ -974,7 +1015,7 @@ emit_app_icon() {
 
 is_ignored_pkg() {
     case "$1" in
-        android|com.android.systemui|com.android.permissioncontroller|com.google.android.permissioncontroller|com.android.packageinstaller|com.google.android.packageinstaller|com.android.inputmethod.latin|com.google.android.inputmethod.latin)
+        android|com.android.systemui|com.android.permissioncontroller|com.google.android.permissioncontroller|com.android.packageinstaller|com.google.android.packageinstaller|com.android.inputmethod.latin|com.google.android.inputmethod.latin|com.qemuplay.ime)
             return 0
             ;;
         *)
@@ -1044,6 +1085,7 @@ if [ -n "$RAM_KB" ] && [ -x /data/local/tmp/qp_apk_label ] && [ -r /dev/.qp_real
 fi
 
 emit_ime() {
+    [ -f /dev/.qp_ime_connected ] && return 0
     ime_val="$1"
     if [ -n "$ime_val" ] && [ "$ime_val" != "$last_ime" ]; then
         last_ime="$ime_val"
@@ -1061,6 +1103,14 @@ if [ -x /data/local/tmp/qp_apk_label ]; then
                 /data/local/tmp/qp_apk_label --serial-rx "$QP_CTRL_DEV" 2>/dev/null
             fi | while IFS= read -r _cmd; do
                 case "$_cmd" in
+                    QP_CMD:TEXT:*)
+                        # Fallback when QemuPlayIME is not yet connected (e.g. user switched IME).
+                        _text=$(printf '%s' "${_cmd#QP_CMD:TEXT:}" | base64 -d 2>/dev/null) || continue
+                        [ -n "$_text" ] && input text "$_text" >/dev/null 2>&1 || true
+                        ;;
+                    QP_CMD:NAV:RECENTS)
+                        input keyevent 187 >/dev/null 2>&1 || true
+                        ;;
                     QP_CMD:CLIP:*)
                         _payload="${_cmd#QP_CMD:CLIP:}"
                         case "$_payload" in
@@ -2448,6 +2498,15 @@ if [ -d /android/system/product/overlay ] && [ -f /gki-mods/QemuPlayLauncherOver
 		echo "[gki61] mounted QemuPlay RRO overlays on /android/system/product/overlay"
 	fi
 fi
+if [ -d /android/system/product/app ] && [ -f /gki-mods/QemuPlayIME.apk ] && ! grep -q " /android/system/product/app " /proc/mounts; then
+	mkdir -p /tmp/qp_ime_upper/QemuPlayIME
+	busybox cp -f /gki-mods/QemuPlayIME.apk /tmp/qp_ime_upper/QemuPlayIME/QemuPlayIME.apk
+	busybox chmod 0755 /tmp/qp_ime_upper /tmp/qp_ime_upper/QemuPlayIME
+	busybox chmod 0644 /tmp/qp_ime_upper/QemuPlayIME/QemuPlayIME.apk
+	if mount -t overlay overlay -o ro,lowerdir=/tmp/qp_ime_upper:/android/system/product/app /android/system/product/app; then
+		echo "[gki61] mounted QemuPlayIME on /android/system/product/app"
+	fi
+fi
 "#,
     );
 
@@ -2587,6 +2646,8 @@ pub fn build_gki61_initrd(
     let ov_framework_path = mods_dest.join("QemuPlayFrameworkOverlay.apk");
     fs::write(&ov_framework_path, QP_OVERLAY_FRAMEWORK_APK)
         .map_err(|err| QemuError::io_path(&ov_framework_path, err))?;
+    let ime_apk_path = mods_dest.join("QemuPlayIME.apk");
+    fs::write(&ime_apk_path, QP_IME_APK).map_err(|err| QemuError::io_path(&ime_apk_path, err))?;
     {
         use std::os::unix::fs::PermissionsExt;
         for script_path in [
@@ -2610,6 +2671,7 @@ pub fn build_gki61_initrd(
             &ov_launcher_path,
             &ov_settings_path,
             &ov_framework_path,
+            &ime_apk_path,
         ] {
             let mut perms = fs::metadata(asset_path)
                 .map_err(|err| QemuError::io_path(asset_path, err))?
@@ -2680,7 +2742,50 @@ pub fn build_gki61_initrd(
     Ok(out_path.to_path_buf())
 }
 
-/// Downloads/verifies BlissOS 16.9.7 + clean GKI 6.1.182 and builds `initrd-gki61.img` in XDG cache.
+/// Returns `true` when all ready-to-boot Android 13 runtime images are present and current
+/// (without requiring the upstream BlissOS ISO or GKI initramfs archive on disk).
+pub fn a13_runtime_ready(paths: &AppPaths) -> bool {
+    let runtime = paths.runtime_cache_dir();
+    let system_efs = runtime.join("system.efs");
+    let initrd = runtime.join("initrd-gki61.img");
+    let teto = runtime.join(TETO_OVERLAY_FILENAME);
+    let kernel = resolve_kernel_bzimage(paths);
+    let non_empty = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+    non_empty(&system_efs)
+        && non_empty(&kernel)
+        && non_empty(&teto)
+        && non_empty(&initrd)
+        && !initrd_needs_rebuild(&initrd)
+}
+
+/// Ensures ready-to-boot Android 13 runtime images exist, reusing finished local caches first,
+/// then trying prebuilt ready-to-boot images, and falling back to BlissOS ISO provisioning.
+pub fn ensure_a13_runtime(
+    paths: &AppPaths,
+    patch: &InitrdPatchConfig,
+    on_progress: &mut dyn FnMut(ProvisionProgress),
+) -> QemuResult<()> {
+    fs::create_dir_all(paths.runtime_cache_dir())?;
+    let lock = File::create(paths.runtime_cache_dir().join(".a13.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    if a13_runtime_ready(paths) {
+        return Ok(());
+    }
+    if prebuilt::try_provision_prebuilt(paths, 33, on_progress)? {
+        on_progress(ProvisionProgress {
+            stage: ProvisionStage::Completed,
+            artifact: "initrd-gki61.img".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            fraction: 1.0,
+        });
+        return Ok(());
+    }
+    provision_bliss16_gki61_locked(paths, patch, on_progress).map(|_| ())
+}
+
+/// Downloads/verifies BlissOS 16.9.7 + clean GKI 6.1.182 and builds `initrd-gki61.img` in XDG cache,
+/// preferring ready-to-boot prebuilt images when a matching verified manifest is available.
 pub fn provision_bliss16_gki61(
     paths: &AppPaths,
     patch: &InitrdPatchConfig,
@@ -2690,6 +2795,33 @@ pub fn provision_bliss16_gki61(
     fs::create_dir_all(paths.runtime_cache_dir())?;
     let lock = File::create(paths.runtime_cache_dir().join(".a13.lock"))?;
     fs2::FileExt::lock_exclusive(&lock)?;
+    if prebuilt::try_provision_prebuilt(paths, 33, on_progress)? {
+        let runtime_dir = paths.runtime_cache_dir();
+        on_progress(ProvisionProgress {
+            stage: ProvisionStage::Completed,
+            artifact: "initrd-gki61.img".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            fraction: 1.0,
+        });
+        return Ok(ProvisionedAssets {
+            iso_path: paths.images_dir().join(BLISS16_ISO.filename),
+            kernel_bzimage: resolve_kernel_bzimage(paths),
+            kernel_initramfs: paths.kernels_dir().join(GKI61_INITRAMFS.filename),
+            system_efs: runtime_dir.join("system.efs"),
+            base_initrd: runtime_dir.join("initrd.img"),
+            initrd_gki61: runtime_dir.join("initrd-gki61.img"),
+            teto_overlay: runtime_dir.join(TETO_OVERLAY_FILENAME),
+        });
+    }
+    provision_bliss16_gki61_locked(paths, patch, on_progress)
+}
+
+fn provision_bliss16_gki61_locked(
+    paths: &AppPaths,
+    patch: &InitrdPatchConfig,
+    on_progress: &mut dyn FnMut(ProvisionProgress),
+) -> QemuResult<ProvisionedAssets> {
     let iso_path = ensure_artifact(&paths.images_dir(), &BLISS16_ISO, on_progress)?;
     let _stock_bzimage = ensure_artifact(&paths.kernels_dir(), &GKI61_BZIMAGE, on_progress)?;
     let kernel_bzimage = resolve_kernel_bzimage(paths);
@@ -4221,8 +4353,8 @@ exec ${SWITCH:-switch_root} /android /init\n";
         assert!(QP_PROC_SPOOF_SCRIPT.contains("/proc/irq/${_irq}/smp_affinity"));
         assert!(QP_POST_BOOT_SCRIPT.contains("echo \"${_bg_start}-${_last}\" > /dev/cpuset/background/cpus"));
         assert!(QP_POST_BOOT_SCRIPT.contains("/proc/irq/${_irq}/smp_affinity"));
-        assert_eq!(INITRD_SCHEMA_VERSION, 38);
-        assert_eq!(INITRD_SCHEMA_MARKER_REL, "gki-mods/.qp_initrd_v38");
+        assert_eq!(INITRD_SCHEMA_VERSION, 42);
+        assert_eq!(INITRD_SCHEMA_MARKER_REL, "gki-mods/.qp_initrd_v42");
         assert!(once.contains("if [ \"$_qp_sf_fps\" -gt 240 ]; then"));
         assert!(once.contains("qp_patch_exec_bytes11 \"/android/system/bin/surfaceflinger\""));
         assert!(QP_POST_BOOT_SCRIPT.contains("USER_PREF_MATCHES=1"));

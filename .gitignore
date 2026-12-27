@@ -1,4 +1,5 @@
 target/
+dist/
 reference/
 docs/cleanroom-spec/
 docs/userspace-benchmark.md
@@ -11,6 +12,8 @@ config-temp/
 *.qcow2
 *.apk
 !assets/overlays/*.apk
+!assets/ime/QemuPlayIME.apk
+*.idsig
 *.xapk
 *.apkm
 *.apks

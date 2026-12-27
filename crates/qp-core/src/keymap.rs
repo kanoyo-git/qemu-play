@@ -1596,6 +1596,7 @@ mod tests {
             "edit.svg",
             "reset.svg",
             "nav-recent.svg",
+            "controls-switch-off.svg",
         ];
 
         for name in required {

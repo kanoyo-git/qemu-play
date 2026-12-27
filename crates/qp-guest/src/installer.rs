@@ -74,6 +74,7 @@ pub struct ExtractedBundle {
 pub struct InstallResult {
     pub package_name: Option<String>,
     pub display_name: Option<String>,
+    pub icon_png: Option<Vec<u8>>,
     pub installed_apks: usize,
     pub installed_obbs: usize,
     pub verified_installed: bool,
@@ -213,6 +214,30 @@ impl PackageInstaller {
         cancel: Option<&AtomicBool>,
         progress_tx: Option<&Sender<InstallProgress>>,
     ) -> GuestResult<InstallResult> {
+        self.install_with_fallback(
+            adb,
+            package_path,
+            target_abis,
+            cancel,
+            progress_tx,
+            |_, _, _| Err("guest_not_ready".to_string()),
+        )
+    }
+
+    /// Validates, extracts (if `.xapk`/`.apkm`/`.apks`), and installs a package using ADB when
+    /// available or `fallback_install` (e.g. virtio-serial `xfer.sock`) when ADB is disabled.
+    pub fn install_with_fallback<F>(
+        &self,
+        adb: Option<&AdbClient>,
+        package_path: &Path,
+        target_abis: &[&str],
+        cancel: Option<&AtomicBool>,
+        progress_tx: Option<&Sender<InstallProgress>>,
+        fallback_install: F,
+    ) -> GuestResult<InstallResult>
+    where
+        F: FnOnce(&[PathBuf], &[ObbEntry], &mut dyn FnMut(f32)) -> Result<(), String>,
+    {
         let _guard = BusyGuard::try_acquire(&self.busy)?;
         check_cancelled(cancel)?;
 
@@ -251,70 +276,104 @@ impl PackageInstaller {
             None
         };
         check_cancelled(cancel)?;
-        emit_progress(
-            progress_tx,
-            &display_label,
-            InstallStage::WaitingForInstance,
-            0.25,
-        );
-        let adb = adb
-            .filter(|client| client.is_ready())
-            .ok_or(GuestError::GuestNotReady)?;
 
-        let Some(bundle) = bundle else {
-            emit_progress(
-                progress_tx,
-                &display_label,
-                InstallStage::InstallingApks,
-                0.45,
-            );
-            adb.install_apk(package_path, INSTALL_TIMEOUT)?;
-            emit_progress(progress_tx, &display_label, InstallStage::Finalizing, 0.95);
-            return Ok(InstallResult {
-                package_name: None,
-                display_name: Some(display_label),
-                installed_apks: 1,
-                installed_obbs: 0,
-                verified_installed: true,
-            });
+        let apk_paths: Vec<PathBuf> = match &bundle {
+            Some(b) => b.apk_files.clone(),
+            None => vec![package_path.to_path_buf()],
         };
-        let pkg_label = bundle
-            .display_name
+        let obb_entries: Vec<ObbEntry> = match &bundle {
+            Some(b) => b.obb_files.clone(),
+            None => Vec::new(),
+        };
+        let meta_apk = apk_paths.first().map(PathBuf::as_path);
+        let package_name = bundle
+            .as_ref()
+            .and_then(|b| b.package_name.clone())
+            .or_else(|| meta_apk.and_then(crate::apk_meta::extract_apk_package_name_from_zip));
+        let display_name = bundle
+            .as_ref()
+            .and_then(|b| b.display_name.clone())
+            .or_else(|| meta_apk.and_then(|p| crate::apk_meta::extract_apk_label_from_zip(p, None)))
+            .or_else(|| Some(display_label.clone()));
+        let icon_png = apk_paths
+            .iter()
+            .find_map(|p| crate::apps::extract_apk_icon_from_zip(p).ok().flatten());
+        let pkg_label = display_name
             .as_deref()
-            .or(bundle.package_name.as_deref())
+            .or(package_name.as_deref())
             .unwrap_or(&display_label)
             .to_string();
 
+        emit_progress(
+            progress_tx,
+            &pkg_label,
+            InstallStage::WaitingForInstance,
+            0.25,
+        );
+
+        let ready_adb = adb.filter(|client| client.is_ready());
+        let Some(adb) = ready_adb else {
+            emit_progress(progress_tx, &pkg_label, InstallStage::InstallingApks, 0.30);
+            let mut progress_cb = |frac: f32| {
+                let stage = if frac < 0.72 {
+                    InstallStage::InstallingApks
+                } else {
+                    InstallStage::Finalizing
+                };
+                emit_progress(progress_tx, &pkg_label, stage, 0.30 + frac.clamp(0.0, 1.0) * 0.65);
+            };
+            fallback_install(&apk_paths, &obb_entries, &mut progress_cb).map_err(|detail| {
+                if detail == "guest_not_ready" || detail.starts_with("xfer socket unavailable") {
+                    GuestError::GuestNotReady
+                } else {
+                    GuestError::Install {
+                        kind: parse_install_error(&detail),
+                        detail,
+                    }
+                }
+            })?;
+            emit_progress(progress_tx, &pkg_label, InstallStage::Finalizing, 0.98);
+            return Ok(InstallResult {
+                package_name,
+                display_name,
+                icon_png,
+                installed_apks: apk_paths.len(),
+                installed_obbs: obb_entries.len(),
+                verified_installed: true,
+            });
+        };
+
         check_cancelled(cancel)?;
         emit_progress(progress_tx, &pkg_label, InstallStage::InstallingApks, 0.50);
-        if bundle.apk_files.len() == 1 {
-            adb.install_apk(&bundle.apk_files[0], INSTALL_TIMEOUT)?;
+        if apk_paths.len() == 1 {
+            adb.install_apk(&apk_paths[0], INSTALL_TIMEOUT)?;
         } else {
-            adb.install_multiple(&bundle.apk_files, INSTALL_TIMEOUT)?;
+            adb.install_multiple(&apk_paths, INSTALL_TIMEOUT)?;
         }
 
         let mut pushed_obbs = 0usize;
-        if !bundle.obb_files.is_empty() {
+        if !obb_entries.is_empty() {
             emit_progress(progress_tx, &pkg_label, InstallStage::CopyingObb, 0.72);
-            for (idx, obb) in bundle.obb_files.iter().enumerate() {
+            for (idx, obb) in obb_entries.iter().enumerate() {
                 check_cancelled(cancel)?;
                 push_and_verify_obb(adb, obb)?;
                 pushed_obbs += 1;
-                let frac = 0.72 + 0.20 * ((idx + 1) as f32 / bundle.obb_files.len() as f32);
+                let frac = 0.72 + 0.20 * ((idx + 1) as f32 / obb_entries.len() as f32);
                 emit_progress(progress_tx, &pkg_label, InstallStage::CopyingObb, frac);
             }
         }
 
         emit_progress(progress_tx, &pkg_label, InstallStage::Finalizing, 0.95);
-        let verified_installed = match &bundle.package_name {
+        let verified_installed = match &package_name {
             Some(pkg) => verify_package_installed(adb, pkg),
             None => true,
         };
 
         Ok(InstallResult {
-            package_name: bundle.package_name.clone(),
-            display_name: bundle.display_name.clone().or(Some(pkg_label)),
-            installed_apks: bundle.apk_files.len(),
+            package_name,
+            display_name,
+            icon_png,
+            installed_apks: apk_paths.len(),
             installed_obbs: pushed_obbs,
             verified_installed,
         })
@@ -365,6 +424,7 @@ impl PackageInstaller {
         Ok(InstallResult {
             package_name: None,
             display_name: Some(label),
+            icon_png: None,
             installed_apks: apk_paths.len(),
             installed_obbs: 0,
             verified_installed: true,

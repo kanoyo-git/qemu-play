@@ -319,6 +319,15 @@ pub enum UiEvent {
     },
     ActiveInstanceChanged,
     RefreshInstances,
+    AppInstalled {
+        id: InstanceId,
+        entry: AppEntry,
+    },
+    InstallFinished,
+    RelaunchApp {
+        instance_id: InstanceId,
+        auto_start: bool,
+    },
     QuitRequested,
     ShutdownComplete,
 }
@@ -1170,11 +1179,11 @@ impl AppStateInner {
                     let result = if a17 {
                         ensure_a17_runtime(&paths, &mut progress)
                     } else {
-                        qp_qemu::provision::provision_bliss16_gki61(
+                        qp_qemu::provision::ensure_a13_runtime(
                             &paths,
                             &InitrdPatchConfig::default(),
                             &mut progress,
-                        ).map(|_| ())
+                        )
                     };
                     if let Err(err) = result {
                         fail_start(err.to_string());
@@ -1859,10 +1868,17 @@ impl AppStateInner {
 
     pub fn install_package_async(&self, path: PathBuf) {
         let adb = self.active_adb();
-        if adb.is_none() && self.active_instance().android_version().supports_arm32() {
+        let xfer_sock = self
+            .running
+            .get(&self.active_instance_id)
+            .map(|r| r.runner.xfer_sock_path().to_path_buf());
+        if adb.is_none()
+            && xfer_sock.is_none()
+            && self.active_instance().android_version().supports_arm32()
+        {
             self.toast(self.tr("install.err_guest_not_ready"), true);
             return;
-        };
+        }
         if self.installer.is_busy() {
             self.toast(self.tr("install.err_busy"), true);
             return;
@@ -1889,15 +1905,39 @@ impl AppStateInner {
                     }
                 });
 
-                let res = installer.install_if_ready(adb.as_deref(), &path, abis, None, Some(&ptx));
+                let res = installer.install_with_fallback(
+                    adb.as_deref(),
+                    &path,
+                    abis,
+                    None,
+                    Some(&ptx),
+                    |apks, obbs, prog_cb| {
+                        let Some(ref sock) = xfer_sock else {
+                            return Err("guest_not_ready".to_string());
+                        };
+                        let obb_args: Vec<(PathBuf, String, String)> = obbs
+                            .iter()
+                            .map(|o| {
+                                (
+                                    o.local_path.clone(),
+                                    o.package_name.clone(),
+                                    o.filename.clone(),
+                                )
+                            })
+                            .collect();
+                        qp_qemu::install_via_xfer(sock, apks, &obb_args, prog_cb)
+                    },
+                );
                 drop(ptx);
                 let _ = prog_thread.join();
+                let _ = ui_tx.send(UiEvent::InstallFinished);
 
                 match res {
                     Ok(ok) => {
                         let app_name = ok
                             .display_name
-                            .or(ok.package_name)
+                            .clone()
+                            .or_else(|| ok.package_name.clone())
                             .unwrap_or_else(|| {
                                 path.file_stem()
                                     .and_then(|s| s.to_str())
@@ -1912,6 +1952,27 @@ impl AppStateInner {
                             adb.and_then(|client| list_installed_apps(&client, &paths, false).ok())
                         {
                             let _ = ui_tx.send(UiEvent::AppsRefreshed { id, apps });
+                        } else if let Some(pkg) = ok.package_name {
+                            let icon_path = ok.icon_png.and_then(|bytes| {
+                                let dst = paths.app_icon_file(&pkg);
+                                if let Some(parent) = dst.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                std::fs::write(&dst, bytes).ok().map(|()| dst)
+                            });
+                            let entry = AppEntry {
+                                package_id: pkg,
+                                label: app_name,
+                                version_name: String::new(),
+                                version_code: 0,
+                                launch_activity: None,
+                                is_system: false,
+                                icon_path,
+                                install_state: qp_core::models::AppInstallState::Installed,
+                                has_notification: false,
+                                requires_gles3: false,
+                            };
+                            let _ = ui_tx.send(UiEvent::AppInstalled { id, entry });
                         }
                     }
                     Err(err) => {
@@ -2394,12 +2455,20 @@ impl AppStateInner {
         }
     }
 
-    #[allow(dead_code)]
     pub fn nav_recent(&self) {
         if let Some(h) = self.active_input_handle() {
             if h.send(HostInputEvent::NavRecent).is_ok() {
                 return;
             }
+        }
+        if let Some(run) = self.running.get(&self.active_instance_id) {
+            let tx = run.runner.guest_cmd_sender();
+            thread::spawn(move || {
+                if let Err(err) = tx.send_command("QP_CMD:NAV:RECENTS") {
+                    debug!(?err, "nav_recent via ctrl.sock failed");
+                }
+            });
+            return;
         }
         if let Some(adb) = self.active_adb() {
             thread::spawn(move || {
@@ -2465,8 +2534,19 @@ impl AppStateInner {
     }
 
     pub fn send_unicode_text_async(&self, text: String) {
-        // The native Display1 keyboard transport has no text events.
-        if let Some(adb) = self.active_adb() {
+        if let Some(run) = self.running.get(&self.active_instance_id) {
+            let tx = run.runner.guest_cmd_sender();
+            let ui = self.ui_tx.clone();
+            thread::spawn(move || {
+                if let Err(err) = tx.send_text(&text) {
+                    warn!(?err, "unicode text send via ctrl.sock failed");
+                    let _ = ui.send(UiEvent::Toast {
+                        message: err.to_string(),
+                        is_error: true,
+                    });
+                }
+            });
+        } else if let Some(adb) = self.active_adb() {
             let ui_tx = self.ui_tx.clone();
             let locale = self.locale();
             thread::spawn(move || {
@@ -2476,42 +2556,6 @@ impl AppStateInner {
                         message: tr(locale, err.i18n_key()).to_string(),
                         is_error: true,
                     });
-                }
-            });
-        } else if let Some(run) = self
-            .running
-            .get(&self.active_instance_id)
-            .filter(|_| self.active_instance().android_api_level == 37)
-        {
-            let tx = run.runner.guest_cmd_sender();
-            let commands = match qp_guest::clipboard::encode_input_text_commands(&text) {
-                Ok(commands) => commands,
-                Err(err) => return self.toast(self.tr(err.i18n_key()), true),
-            };
-            let ui = self.ui_tx.clone();
-            thread::spawn(move || {
-                for cmd in commands {
-                    let mut rest = cmd[2].as_str();
-                    while !rest.is_empty() {
-                        // Each encoded line must fit qp_apk_label's 512 byte buffer.
-                        let mut end = rest.floor_char_boundary(360);
-                        if rest[..end].ends_with('%') && rest[end..].starts_with('s') {
-                            end -= 1;
-                        }
-                        let payload = if cmd[1] == "keyevent" {
-                            format!("key:{rest}")
-                        } else {
-                            format!("text:{}", glib::base64_encode(&rest.as_bytes()[..end]))
-                        };
-                        if let Err(e) = tx.send_command(&format!("QP_CMD:CLIP:{payload}")) {
-                            let _ = ui.send(UiEvent::Toast {
-                                message: e.to_string(),
-                                is_error: true,
-                            });
-                            return;
-                        }
-                        rest = &rest[end..];
-                    }
                 }
             });
         } else {

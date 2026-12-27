@@ -17,8 +17,17 @@ settings put global stay_on_while_plugged_in 7 >/dev/null 2>&1 || true
 settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
 settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
-settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+# Keep animator_duration_scale > 0 so Launcher3QuickStep RecentsAnimationController completes
+# asynchronously and never leaves a black leash + stuck recents_animation_input_consumer on swipe-up.
+settings put global animator_duration_scale 0.1 >/dev/null 2>&1 || true
+settings put secure one_handed_mode_enabled 0 >/dev/null 2>&1 || true
+settings put secure assist_touch_gesture_enabled 0 >/dev/null 2>&1 || true
+settings put secure assist_long_press_home_enabled 0 >/dev/null 2>&1 || true
+settings put secure show_ime_with_hard_keyboard 0 >/dev/null 2>&1 || true
 settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true
+settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1 || true
+settings put global package_verifier_enable 0 >/dev/null 2>&1 || true
+settings put global package_verifier_user_consent -1 >/dev/null 2>&1 || true
 settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1 || true
 dumpsys deviceidle disable >/dev/null 2>&1 || true
 cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true
@@ -26,10 +35,131 @@ svc power stayon true >/dev/null 2>&1 || true
 locksettings set-disabled true >/dev/null 2>&1 || true
 settings put secure lockscreen.disabled 1 >/dev/null 2>&1 || true
 wm dismiss-keyguard >/dev/null 2>&1 || true
+stop thermal-daemon >/dev/null 2>&1 || true
 pm uninstall --user 0 me.weishu.kernelsu >/dev/null 2>&1 || true
-pm disable-user --user 0 org.blissroms.about.bliss >/dev/null 2>&1 || true
-pm disable-user --user 0 org.blissroms.updater >/dev/null 2>&1 || true
-pm disable-user --user 0 org.blissroms.setupwizard >/dev/null 2>&1 || true
+
+# Debloat Android 17 down to Android 13's lean gaming package/process footprint while keeping
+# Play Store, GMS/GSF, Bluetooth VHCI, Settings, Files, Launcher3, WebView, and QemuPlayIME intact.
+if [ ! -f /data/local/tmp/.qp_debloat_a17_v1 ]; then
+	for _pkg in \
+		org.blissroms.about.bliss \
+		org.blissroms.updater \
+		org.blissroms.setupwizard \
+		com.google.android.setupwizard \
+		com.android.cellbroadcastreceiver.module \
+		com.google.android.gm.exchange \
+		com.google.android.projection.gearhead \
+		com.google.android.syncadapters.calendar \
+		com.google.android.syncadapters.contacts \
+		com.android.printspooler \
+		com.android.bips \
+		com.android.printservice.recommendation \
+		com.android.dynsystem \
+		com.android.imsserviceentitlement \
+		com.android.smspush \
+		org.omnirom.omnijaws \
+		org.lineageos.backgrounds \
+		com.stevesoltys.seedvault \
+		org.calyxos.backup.contacts \
+		com.android.rkpdapp \
+		com.android.healthconnect.controller \
+		com.android.health.connect.backuprestore \
+		com.android.devicediagnostics \
+		com.android.ondevicepersonalization.services \
+		com.android.federatedcompute.services \
+		com.android.adservices.api \
+		org.lineageos.audiofx \
+		com.libremobileos.sidebar \
+		com.libremobileos.freeform \
+		org.retro.style \
+		com.example.ethernetconfig \
+		com.android.deskclock \
+		com.android.calculator2 \
+		com.android.contacts \
+		com.android.dialer \
+		com.android.messaging \
+		com.android.dreams.basic \
+		com.android.dreams.phototable \
+		com.android.egg \
+		com.android.eyedropper \
+		com.android.wallpaper \
+		com.android.wallpaper.livepicker \
+		com.android.avatarpicker \
+		com.android.frameworks.core.batterystatsviewer \
+		com.android.systemui.accessibility.accessibilitymenu \
+		com.google.android.apps.googlecamera.fishfood \
+		io.chaldeaprjkt.gamespace \
+		org.blissroms.neuron \
+		org.lineageos.aperture \
+		org.lineageos.camelot \
+		org.lineageos.canvas \
+		org.lineageos.etar \
+		org.lineageos.glimpse \
+		org.lineageos.jelly \
+		org.lineageos.profiles \
+		org.lineageos.recorder \
+		org.lineageos.twelve
+	do
+		pm disable-user --user 0 "$_pkg" >/dev/null 2>&1 || true
+		am force-stop "$_pkg" >/dev/null 2>&1 || true
+	done
+	am force-stop com.android.launcher3 >/dev/null 2>&1 || true
+	: > /data/local/tmp/.qp_debloat_a17_v1
+fi
+
+if [ ! -f /data/local/tmp/.qp_ime_v1 ]; then
+	_ime_try=0
+	while [ "$_ime_try" -lt 6 ]; do
+		if pm list packages com.qemuplay.ime 2>/dev/null | grep -q "com.qemuplay.ime"; then
+			ime enable com.qemuplay.ime/.HostKeyboardService >/dev/null 2>&1 || true
+			ime set com.qemuplay.ime/.HostKeyboardService >/dev/null 2>&1 || true
+			if [ "$(settings get secure default_input_method 2>/dev/null | tr -d '\r\n')" = "com.qemuplay.ime/.HostKeyboardService" ]; then
+				: > /data/local/tmp/.qp_ime_v1
+				break
+			fi
+		fi
+		_ime_try=$((_ime_try + 1))
+		sleep 1
+	done
+fi
+
+if [ ! -f /data/local/tmp/.qp_notif_defaults_v3 ]; then
+	settings put global heads_up_notifications_enabled 0 >/dev/null 2>&1 || true
+	settings put secure notification_bubbles 0 >/dev/null 2>&1 || true
+	settings put system notification_sound_set 1 >/dev/null 2>&1 || true
+	settings delete system notification_sound >/dev/null 2>&1 || true
+	settings delete system notification_sound_cache >/dev/null 2>&1 || true
+	settings delete system ringtone >/dev/null 2>&1 || true
+	settings delete system ringtone_cache >/dev/null 2>&1 || true
+	MUSIC_VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null \
+		| sed -n 's/.*volume is \([0-9][0-9]*\).*/\1/p' | head -n 1)
+	cmd media_session volume --stream 5 --set 0 >/dev/null 2>&1 || true
+	cmd media_session volume --stream 2 --set 0 >/dev/null 2>&1 || true
+	MUSIC_AFTER=$(cmd media_session volume --stream 3 --get 2>/dev/null \
+		| sed -n 's/.*volume is \([0-9][0-9]*\).*/\1/p' | head -n 1)
+	if [ -n "$MUSIC_VOL" ] && [ "$MUSIC_VOL" -gt 0 ] 2>/dev/null && [ "$MUSIC_AFTER" = "0" ]; then
+		cmd media_session volume --stream 3 --set "$MUSIC_VOL" >/dev/null 2>&1 || true
+	fi
+	# Suppress LineageOS Trust SELinux / build-key warnings and ongoing serial-console alert permanently.
+	content insert --uri content://lineagesettings/secure --bind name:s:trust_warnings --bind value:i:0 >/dev/null 2>&1 || true
+	content update --uri content://lineagesettings/secure --where "name='trust_warnings'" --bind value:i:0 >/dev/null 2>&1 || true
+	pm disable --user 0 org.lineageos.lineageparts/.BootReceiver >/dev/null 2>&1 || true
+	cmd notification snooze --for 31536000000 '0|android|1|null|1000' >/dev/null 2>&1 || true
+	cmd notification snooze --for 31536000000 '-1|android|55|null|1000' >/dev/null 2>&1 || true
+	if [ "$(settings get global heads_up_notifications_enabled 2>/dev/null | tr -d '\r\n')" = "0" ]; then
+		: > /data/local/tmp/.qp_notif_defaults_v3
+	fi
+fi
+
+if [ ! -f /data/local/tmp/.qp_nav_gestural_v1 ]; then
+	cmd overlay disable com.android.internal.systemui.navbar.threebutton >/dev/null 2>&1 || true
+	cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural >/dev/null 2>&1 || \
+		cmd overlay enable com.android.internal.systemui.navbar.gestural >/dev/null 2>&1 || true
+	settings put secure navigation_mode 2 >/dev/null 2>&1 || true
+	if [ "$(settings get secure navigation_mode 2>/dev/null | tr -d '\r\n')" = "2" ]; then
+		: > /data/local/tmp/.qp_nav_gestural_v1
+	fi
+fi
 TARGET_FPS=240
 VID_W=1600
 VID_H=900

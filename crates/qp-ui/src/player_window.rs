@@ -20,7 +20,9 @@ use gtk4::{
 };
 use qp_core::config::{ShortcutAction, ShortcutConfig};
 use qp_core::i18n::{tr, tr_fmt, Locale};
-use qp_core::models::{AppEntry, AppInstallState, BootMilestone, InstanceState, PlayerState, ThemeKind};
+use qp_core::models::{
+    AppEntry, AppInstallState, BootMilestone, InstanceId, InstanceState, PlayerState, ThemeKind,
+};
 use qp_input::macro_engine::PlaybackState;
 use qp_input::qkey::gdk_event_to_canonical;
 use qp_input::sink::GuestOrientation;
@@ -44,8 +46,8 @@ const SIDEBAR_WIDTH_PX: i32 = 60;
 const WINDOW_BORDER_PX: i32 = 1;
 const RESIZE_BORDER_PX: f64 = 5.0;
 const TOOL_SLOT_HEIGHT_PX: i32 = 40;
-const SIDEBAR_LOWER_RESERVE_PX: i32 = 236;
-const INITIAL_DYNAMIC_VISIBLE: usize = 11;
+const SIDEBAR_LOWER_RESERVE_PX: i32 = 276;
+const INITIAL_DYNAMIC_VISIBLE: usize = 10;
 
 /// Computes outer window dimensions so the inner guest viewport matches the guest aspect ratio
 /// without letterbox bars (`1342x762` for 16:9 landscape with the 60 px sidebar expanded).
@@ -160,6 +162,7 @@ pub struct PlayerWindow {
     vol_readout: Label,
     vol_mute_all_cb: CheckButton,
     vol_mute_img: Image,
+    ov_eye_img: Image,
     opacity_scale: Scale,
     opacity_readout: Label,
     macro_bm_box: GtkBox,
@@ -190,6 +193,7 @@ pub struct PlayerWindow {
     syncing_volume: Rc<Cell<bool>>,
     deferred_persist_source: Rc<RefCell<Option<glib::SourceId>>>,
     shutting_down: Rc<Cell<bool>>,
+    pending_relaunch: Rc<RefCell<Option<(InstanceId, bool)>>>,
     shutdown_scrim: GtkBox,
     shutdown_spinner: gtk4::Spinner,
     shutdown_lbl: Label,
@@ -414,16 +418,21 @@ impl PlayerWindow {
         menu_box.set_size_request(240, -1);
 
         let m_settings = make_menu_row("settings", tr(locale, "menu.settings"));
-        let pin_row = GtkBox::new(Orientation::Horizontal, 8);
-        pin_row.set_margin_start(8);
-        pin_row.set_margin_end(8);
-        pin_row.set_margin_top(4);
-        pin_row.set_margin_bottom(4);
-        pin_row.append(&icon_image("pin", 16));
+        let pin_row = GtkBox::new(Orientation::Horizontal, 10);
+        pin_row.set_margin_start(11);
+        pin_row.set_margin_end(11);
+        pin_row.set_margin_top(2);
+        pin_row.set_margin_bottom(2);
+        pin_row.set_size_request(-1, 30);
+        let pin_icon = icon_image("pin", 16);
+        pin_icon.set_valign(Align::Center);
+        pin_row.append(&pin_icon);
         let pin_lbl = Label::new(Some(tr(locale, "menu.pin_to_top")));
         pin_lbl.set_hexpand(true);
         pin_lbl.set_halign(Align::Start);
+        pin_lbl.set_valign(Align::Center);
         let pin_switch = Switch::new();
+        pin_switch.set_valign(Align::Center);
         pin_switch.set_active(pin);
         pin_row.append(&pin_lbl);
         pin_row.append(&pin_switch);
@@ -749,18 +758,20 @@ impl PlayerWindow {
         sidebar.append(&more_tool_btn);
         sidebar.append(&Separator::new(Orientation::Horizontal));
 
-        // 5 Lower Static Utility Slots: Sync, Guide, Settings, Back, Home.
+        // 6 Lower Static Utility Slots: Sync, Guide, Settings, Back, Recent, Home.
         let lower_stack = GtkBox::new(Orientation::Vertical, 2);
         lower_stack.set_halign(Align::Center);
         let sync_btn = make_sidebar_btn("sync", tr(locale, "tool.sync"));
         let guide_btn = make_sidebar_btn("guide", tr(locale, "tool.guide"));
         let settings_btn = make_sidebar_btn("settings", tr(locale, "tool.settings"));
         let back_btn = make_sidebar_btn("nav-back", tr(locale, "tool.nav_back"));
+        let recent_btn = make_sidebar_btn("nav-recent", tr(locale, "tool.nav_recent"));
         let home_btn = make_sidebar_btn("nav-home", tr(locale, "tool.nav_home"));
         lower_stack.append(&sync_btn);
         lower_stack.append(&guide_btn);
         lower_stack.append(&settings_btn);
         lower_stack.append(&back_btn);
+        lower_stack.append(&recent_btn);
         lower_stack.append(&home_btn);
         sidebar.append(&lower_stack);
         body.append(&sidebar);
@@ -788,9 +799,15 @@ impl PlayerWindow {
         let fs_back = Button::new();
         fs_back.add_css_class("qp-win-btn");
         fs_back.set_child(Some(&icon_image("nav-back", 18)));
+        fs_back.set_tooltip_text(Some(tr(locale, "tool.nav_back")));
+        let fs_recent = Button::new();
+        fs_recent.add_css_class("qp-win-btn");
+        fs_recent.set_child(Some(&icon_image("nav-recent", 18)));
+        fs_recent.set_tooltip_text(Some(tr(locale, "tool.nav_recent")));
         let fs_home = Button::new();
         fs_home.add_css_class("qp-win-btn");
         fs_home.set_child(Some(&icon_image("nav-home", 18)));
+        fs_home.set_tooltip_text(Some(tr(locale, "tool.nav_home")));
         let fs_hint = Label::new(Some(&format!(
             "{} F11 {}",
             tr(locale, "fullscreen.exit_banner_prefix"),
@@ -804,6 +821,7 @@ impl PlayerWindow {
         fs_exit.set_child(Some(&icon_image("fullscreen-exit", 18)));
         fs_exit.set_tooltip_text(Some(tr(locale, "tool.fullscreen_exit")));
         fs_bar.append(&fs_back);
+        fs_bar.append(&fs_recent);
         fs_bar.append(&fs_home);
         fs_bar.append(&fs_hint);
         fs_bar.append(&fs_esc_check);
@@ -881,7 +899,8 @@ impl PlayerWindow {
         let ov_row = GtkBox::new(Orientation::Horizontal, 6);
         let ov_eye_btn = Button::new();
         ov_eye_btn.add_css_class("qp-btn-ghost");
-        ov_eye_btn.set_child(Some(&icon_image(if ov_vis { "overlay" } else { "overlay-off" }, 18)));
+        let ov_eye_img = icon_image(if ov_vis { "overlay" } else { "overlay-off" }, 18);
+        ov_eye_btn.set_child(Some(&ov_eye_img));
         let opacity_scale = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.01);
         opacity_scale.set_value(ov_op as f64);
         opacity_scale.set_hexpand(true);
@@ -1008,6 +1027,7 @@ impl PlayerWindow {
             vol_readout,
             vol_mute_all_cb,
             vol_mute_img,
+            ov_eye_img,
             opacity_scale,
             opacity_readout,
             macro_bm_box,
@@ -1038,6 +1058,7 @@ impl PlayerWindow {
             syncing_volume: Rc::new(Cell::new(false)),
             deferred_persist_source: Rc::new(RefCell::new(None)),
             shutting_down: Rc::new(Cell::new(false)),
+            pending_relaunch: Rc::new(RefCell::new(None)),
             shutdown_scrim,
             shutdown_spinner,
             shutdown_lbl,
@@ -1084,9 +1105,10 @@ impl PlayerWindow {
             &guide_btn,
             &settings_btn,
             &back_btn,
+            &recent_btn,
             &home_btn,
         );
-        pw.wire_fullscreen_controls(&fs_banner_close, &aim_hint_close, &aim_hint_pop, &aim_never, &aim_just_close, &fs_back, &fs_home, &fs_exit);
+        pw.wire_fullscreen_controls(&fs_banner_close, &aim_hint_close, &aim_hint_pop, &aim_never, &aim_just_close, &fs_back, &fs_recent, &fs_home, &fs_exit);
         pw.wire_shortcuts();
         pw.start_frame_and_event_loops();
         pw.rebuild_tabs();
@@ -1119,6 +1141,7 @@ impl PlayerWindow {
             if let Some(surface) = win.surface() {
                 if let Ok(toplevel) = surface.downcast::<gdk4::Toplevel>() {
                     if let Some(device) = g.current_event_device() {
+                        g.set_state(gtk4::EventSequenceState::Claimed);
                         toplevel.begin_resize(edge, Some(&device), 1, x, y, g.current_event_time());
                     }
                 }
@@ -1350,8 +1373,7 @@ impl PlayerWindow {
         };
         self.sync_viewport_cache();
         if running.is_empty() {
-            self.force_close.set(true);
-            self.window.close();
+            self.finish_shutdown_or_relaunch();
             return;
         }
         self.topbar.set_sensitive(false);
@@ -1627,6 +1649,7 @@ impl PlayerWindow {
         guide_btn: &Button,
         settings_btn: &Button,
         back_btn: &Button,
+        recent_btn: &Button,
         home_btn: &Button,
     ) {
         for (tool, btn, _img) in &self.dynamic_tool_buttons {
@@ -1839,6 +1862,19 @@ impl PlayerWindow {
         }
         {
             let pw = self.clone();
+            recent_btn.connect_clicked(move |_| {
+                let running = {
+                    let st = pw.state.lock();
+                    st.active_instance_running()
+                };
+                pw.center_stack.set_visible_child_name("guest");
+                if running {
+                    pw.state.lock().nav_recent();
+                }
+            });
+        }
+        {
+            let pw = self.clone();
             home_btn.connect_clicked(move |_| {
                 let (running, id) = {
                     let mut st = pw.state.lock();
@@ -1865,6 +1901,7 @@ impl PlayerWindow {
         aim_never: &Button,
         aim_just_close: &Button,
         fs_back: &Button,
+        fs_recent: &Button,
         fs_home: &Button,
         fs_exit: &Button,
     ) {
@@ -1902,6 +1939,10 @@ impl PlayerWindow {
         {
             let st = Arc::clone(&self.state);
             fs_back.connect_clicked(move |_| st.lock().nav_back());
+        }
+        {
+            let st = Arc::clone(&self.state);
+            fs_recent.connect_clicked(move |_| st.lock().nav_recent());
         }
         {
             let st = Arc::clone(&self.state);
@@ -2413,6 +2454,27 @@ impl PlayerWindow {
                 self.state.lock().install_progress = Some(p);
                 self.rebuild_home_grid();
             }
+            UiEvent::InstallFinished => {
+                self.state.lock().install_progress = None;
+                self.rebuild_home_grid();
+            }
+            UiEvent::AppInstalled { id, entry } => {
+                {
+                    let mut st = self.state.lock();
+                    let list = st.apps_by_instance.entry(id).or_default();
+                    if let Some(existing) = list.iter_mut().find(|a| a.package_id == entry.package_id)
+                    {
+                        existing.label = entry.label;
+                        if entry.icon_path.is_some() {
+                            existing.icon_path = entry.icon_path;
+                        }
+                    } else {
+                        list.push(entry);
+                        list.sort_by_key(|a| a.label.to_lowercase());
+                    }
+                }
+                self.rebuild_home_grid();
+            }
             UiEvent::NotificationAdded(item) => {
                 {
                     let mut st = self.state.lock();
@@ -2744,13 +2806,20 @@ impl PlayerWindow {
                     .set_title(Some(&format!("{} — {name}", tr(loc, "app.name"))));
                 self.sync_fullscreen_stretch();
             }
+            UiEvent::RelaunchApp {
+                instance_id,
+                auto_start,
+            } => {
+                self.pending_relaunch
+                    .replace(Some((instance_id, auto_start)));
+                self.begin_async_shutdown();
+            }
             UiEvent::QuitRequested => {
                 self.begin_async_shutdown();
             }
             UiEvent::ShutdownComplete => {
                 self.shutdown_spinner.stop();
-                self.force_close.set(true);
-                self.window.close();
+                self.finish_shutdown_or_relaunch();
             }
         }
     }
@@ -3247,15 +3316,19 @@ impl PlayerWindow {
                     }
                 }
                 DynamicTool::Overlay => {
-                    set_button_icon(img, if ov_vis { "overlay" } else { "overlay-off" });
-                    if ov_vis {
-                        btn.add_css_class("qp-tool-btn-active");
-                    }
+                    let icon = if ov_vis { "overlay" } else { "overlay-off" };
+                    set_button_icon(img, icon);
+                    set_button_icon(&self.ov_eye_img, icon);
                 }
                 DynamicTool::ControlsSwitch => {
-                    if ctrl_en {
-                        btn.add_css_class("qp-tool-btn-active");
-                    }
+                    set_button_icon(
+                        img,
+                        if ctrl_en {
+                            "controls-switch"
+                        } else {
+                            "controls-switch-off"
+                        },
+                    );
                 }
                 DynamicTool::Record => {
                     if rec {
@@ -3449,6 +3522,32 @@ impl PlayerWindow {
         self.rebuild_tabs();
         self.rebuild_home_grid();
         self.refresh_sidebar_states();
+    }
+    fn finish_shutdown_or_relaunch(&self) {
+        if let Some((inst_id, auto_start)) = self.pending_relaunch.borrow_mut().take() {
+            spawn_relaunch_process(&inst_id, auto_start);
+        }
+        self.force_close.set(true);
+        self.window.close();
+        if let Some(app) = self.window.application() {
+            app.quit();
+        }
+    }
+}
+
+fn spawn_relaunch_process(instance_id: &InstanceId, auto_start: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::error!("failed to locate current executable for relaunch");
+        return;
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args([
+        "--instance",
+        instance_id.as_str(),
+        if auto_start { "--start" } else { "--no-start" },
+    ]);
+    if let Err(err) = cmd.spawn() {
+        tracing::error!(?err, exe = %exe.display(), "failed to spawn relaunched QemuPlay process");
     }
 }
 

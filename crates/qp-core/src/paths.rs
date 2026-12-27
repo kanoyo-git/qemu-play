@@ -242,6 +242,10 @@ impl AppPaths {
         self.instance_runtime_dir(id).join("ctrl.sock")
     }
 
+    pub fn xfer_sock(&self, id: &InstanceId) -> PathBuf {
+        self.instance_runtime_dir(id).join("xfer.sock")
+    }
+
     pub fn audio_profile_file(&self, id: &InstanceId) -> PathBuf {
         self.instance_runtime_dir(id).join("audio_profile")
     }

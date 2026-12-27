@@ -21,6 +21,7 @@ use qp_input::qkey::canonical_name_to_qnum;
 use qp_input::sink::{GuestInputEvent, InputSink, TouchKind};
 use qp_input::InputError;
 
+use crate::lifecycle::GuestCommandSender;
 use crate::qmp::QmpClient;
 use crate::{QemuError, QemuResult};
 
@@ -581,6 +582,7 @@ pub struct QemuInputSender {
     supports_batch_touch: bool,
     in_batch: bool,
     touch_batch: Vec<(u32, u64, f64, f64)>,
+    guest_cmd: Option<GuestCommandSender>,
 }
 
 impl Clone for QemuInputSender {
@@ -591,11 +593,19 @@ impl Clone for QemuInputSender {
             supports_batch_touch: self.supports_batch_touch,
             in_batch: false,
             touch_batch: Vec::new(),
+            guest_cmd: self.guest_cmd.clone(),
         }
     }
 }
 
 impl QemuInputSender {
+    /// Attaches the guest `ctrl.sock` command transport so Unicode `GuestInputEvent::Text`
+    /// events commit directly through the in-guest `QemuPlayIME`.
+    pub fn with_guest_cmd(mut self, cmd: GuestCommandSender) -> Self {
+        self.guest_cmd = Some(cmd);
+        self
+    }
+
     /// Returns `true` when QEMU exposes `org.qemu.Display1.MultiTouch.SendEvents(a(utdd))`.
     pub fn supports_batch_touch(&self) -> bool {
         self.supports_batch_touch
@@ -901,21 +911,15 @@ impl InputSink for QemuInputSender {
                     self.tap_key_name("Home")
                 }
             }
-            GuestInputEvent::NavRecent => {
-                if let (Some(alt), Some(tab)) = (
-                    canonical_name_to_qnum("AltLeft"),
-                    canonical_name_to_qnum("Tab"),
-                ) {
-                    self.send_key(alt, true)
-                        .and_then(|()| self.send_key(tab, true))
-                        .and_then(|()| self.send_key(tab, false))
-                        .and_then(|()| self.send_key(alt, false))
+            GuestInputEvent::NavRecent => self.tap_key_name("AndroidRecent"),
+            GuestInputEvent::Text(text) => {
+                if let Some(ref cmd) = self.guest_cmd {
+                    if let Err(err) = cmd.send_text(&text) {
+                        tracing::debug!(?err, "guest IME text command failed");
+                    }
                 } else {
-                    Ok(())
+                    tracing::debug!("text injection skipped: no guest control channel attached");
                 }
-            }
-            GuestInputEvent::Text(_) => {
-                tracing::debug!("text injection routed outside Display1 keyboard transport");
                 Ok(())
             }
             GuestInputEvent::Tilt { .. } => {
@@ -1076,6 +1080,7 @@ impl DbusDisplayClient {
             supports_batch_touch,
             in_batch: false,
             touch_batch: Vec::with_capacity(MAX_BATCH_TOUCH_EVENTS),
+            guest_cmd: None,
         };
 
         Ok(Self {
@@ -1453,10 +1458,10 @@ fn handle_listener_v1_call(
             };
             if w > 0 && h > 0 {
                 metrics.record_update();
-                // VirGL emits ScanoutDMABUF2 and UpdateDMABUF back-to-back per frame; consume the
-                // 1:1 paired update so neither dbus_fps double-counts nor GTK redraws twice, while
-                // keeping standalone in-place UpdateDMABUF frames intact.
-                if !mailbox.consume_paired_update(Duration::from_millis(8)) {
+                // Stock VirGL emits ScanoutDMABUF2 and UpdateDMABUF back-to-back within ~50-200 us;
+                // consume only that synchronous paired update so patched QEMU standalone in-place
+                // UpdateDMABUF frames at 120-1000 Hz are never swallowed.
+                if !mailbox.consume_paired_update(Duration::from_micros(600)) {
                     metrics.record_frame(w, h);
                     mailbox.push(FrameEvent::DmabufUpdate);
                 }

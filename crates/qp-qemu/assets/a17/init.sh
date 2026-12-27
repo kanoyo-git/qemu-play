@@ -132,6 +132,24 @@ if grep -q 'QP_RAW_SYSTEM=1' /proc/cmdline; then
     cp /tmp/qp_gpu_profile.conf "$stage/.vk_profile.conf"
     mount -o rbind "$stage" "$hw" || qp_fail "Vulkan HAL"
     cp /gki-mods/QemuPlay*Overlay.apk system/product/overlay/ || qp_fail "product overlays"
+    if [ -f /gki-mods/QemuPlayIME.apk ]; then
+        if mkdir -p system/product/app/QemuPlayIME 2>/dev/null; then
+            cp /gki-mods/QemuPlayIME.apk system/product/app/QemuPlayIME/QemuPlayIME.apk || qp_fail "QemuPlayIME"
+            busybox chmod 0755 system/product/app/QemuPlayIME
+            busybox chmod 0644 system/product/app/QemuPlayIME/QemuPlayIME.apk
+        else
+            ime_stage=/dev/.qp_s/.qp_product_app
+            mkdir -p "$ime_stage/QemuPlayIME"
+            for child in system/product/app/*; do
+                [ -e "$child" ] || [ -L "$child" ] || continue
+                qp_bind_entry "$child" "$ime_stage/${child##*/}"
+            done
+            cp /gki-mods/QemuPlayIME.apk "$ime_stage/QemuPlayIME/QemuPlayIME.apk" || qp_fail "QemuPlayIME"
+            busybox chmod 0755 "$ime_stage/QemuPlayIME"
+            busybox chmod 0644 "$ime_stage/QemuPlayIME/QemuPlayIME.apk"
+            mount -o rbind "$ime_stage" system/product/app || qp_fail "QemuPlayIME rbind"
+        fi
+    fi
     . /gki-mods/props.sh
 
     # BlissOS permanently disables the system package if its one-shot
