@@ -73,7 +73,10 @@ fetch_and_extract() {
     fi
 
     echo "[qp-qemu-stack] Extracting ${archive_name}..."
-    tar -xf "${archive_path}" -C "${BUILD_ROOT}"
+    local tmp_extract
+    tmp_extract="$(mktemp -d "${BUILD_ROOT}/.extract-XXXXXX")"
+    tar -xf "${archive_path}" --strip-components=1 -C "${tmp_extract}"
+    mv "${tmp_extract}" "${dest_dir}"
     if [ ! -d "${dest_dir}" ]; then
         echo "[qp-qemu-stack] Expected extracted directory not found: ${dest_dir}" >&2
         exit 1
@@ -85,25 +88,29 @@ apply_patch_idempotent() {
     local patch_file="$2"
     local label="$3"
     local applied_copy="${src_dir}/.qp-applied.patch"
+    local ceiling=""
+    if [ ! -d "${src_dir}/.git" ]; then
+        ceiling="$(dirname "${src_dir}")"
+    fi
 
-    if (cd "${src_dir}" && git apply --reverse --check "${patch_file}" >/dev/null 2>&1); then
+    if (cd "${src_dir}" && GIT_CEILING_DIRECTORIES="${ceiling}" git apply --reverse --check "${patch_file}" >/dev/null 2>&1); then
         echo "[qp-qemu-stack] Patch already applied: ${label}"
         cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
         return 0
     fi
 
-    if (cd "${src_dir}" && git apply --check "${patch_file}" >/dev/null 2>&1); then
+    if (cd "${src_dir}" && GIT_CEILING_DIRECTORIES="${ceiling}" git apply --check "${patch_file}" >/dev/null 2>&1); then
         echo "[qp-qemu-stack] Applying patch: ${label}"
-        (cd "${src_dir}" && git apply "${patch_file}")
+        (cd "${src_dir}" && GIT_CEILING_DIRECTORIES="${ceiling}" git apply "${patch_file}")
         cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
         return 0
     fi
 
     # Cached build trees may already have an older QemuPlay patch applied.
     if [ -f "${applied_copy}" ] &&
-       (cd "${src_dir}" && git apply --reverse --check "${applied_copy}" >/dev/null 2>&1); then
+       (cd "${src_dir}" && GIT_CEILING_DIRECTORIES="${ceiling}" git apply --reverse --check "${applied_copy}" >/dev/null 2>&1); then
         echo "[qp-qemu-stack] Reverting previous patch and applying updated: ${label}"
-        (cd "${src_dir}" && git apply --reverse "${applied_copy}" && git apply "${patch_file}")
+        (cd "${src_dir}" && GIT_CEILING_DIRECTORIES="${ceiling}" git apply --reverse "${applied_copy}" && GIT_CEILING_DIRECTORIES="${ceiling}" git apply "${patch_file}")
         cp "${patch_file}" "${applied_copy}" 2>/dev/null || true
         return 0
     fi
@@ -185,7 +192,7 @@ mkdir -p "${QEMU_SRC}/build"
         --enable-trace-backends=nop \
         --enable-lto \
         --extra-cflags="-O3 -march=${QEMUPLAY_MARCH} -fzero-call-used-regs=skip -ftrivial-auto-var-init=uninitialized -DG_DISABLE_CAST_CHECKS" \
-        --extra-ldflags="-Wl,-rpath,${PREFIX}/lib" \
+        --extra-ldflags="-Wl,-rpath,\$ORIGIN/../lib/qemuplay:\$ORIGIN/../lib:${PREFIX}/lib" \
         --enable-dbus-display --enable-opengl --enable-virglrenderer \
         "${RUTABAGA_FLAGS[@]}" \
         --enable-linux-io-uring --enable-slirp --enable-passt \

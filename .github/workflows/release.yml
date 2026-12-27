@@ -1,0 +1,79 @@
+name: Release AppImage
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git pkg-config build-essential meson ninja-build \
+            python3 python3-venv python3-yaml python3-tomli flex bison \
+            libgtk-4-dev libglib2.0-dev libglib2.0-dev-bin libwayland-dev \
+            libudev-dev liblzma-dev libbz2-dev \
+            libepoxy-dev libdrm-dev libgbm-dev libvulkan-dev libpixman-1-dev \
+            libslirp-dev liburing-dev libpipewire-0.3-dev libpulse-dev \
+            libfdt-dev libaio-dev libcapstone-dev libsnappy-dev liblzo2-dev \
+            libzstd-dev zstd xz-utils file seabios ipxe-qemu qemu-system-data
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo & QEMU build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.cache/qemuplay/qemu
+          key: appimage-u2404-${{ hashFiles('Cargo.lock', 'patches/**') }}
+
+      - name: Build QemuPlay-x86_64.AppImage
+        env:
+          QEMUPLAY_MARCH: x86-64-v3
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          chmod +x scripts/build_appimage.sh
+          ./scripts/build_appimage.sh --output dist/QemuPlay-x86_64.AppImage
+
+      - name: Smoke-test AppImage extract and ELF checks
+        run: |
+          ./dist/QemuPlay-x86_64.AppImage --appimage-extract
+          ls -lh squashfs-root/usr/bin/qemuplay squashfs-root/usr/libexec/qemuplay/qemuplay-qemu squashfs-root/usr/lib/qemuplay/libvirglrenderer.so.1
+          test -f squashfs-root/usr/share/qemuplay/qemu/bios-256k.bin
+          test -f squashfs-root/usr/share/qemuplay/themes/dark.css
+          test -f squashfs-root/usr/share/qemuplay/icons/qemuplay-dark.svg
+          rm -rf squashfs-root
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/QemuPlay-x86_64.AppImage dist/QemuPlay-x86_64.AppImage.sha256 --clobber
+          else
+            gh release create "${TAG}" \
+              --title "QemuPlay ${TAG}" \
+              --generate-notes \
+              dist/QemuPlay-x86_64.AppImage dist/QemuPlay-x86_64.AppImage.sha256
+          fi

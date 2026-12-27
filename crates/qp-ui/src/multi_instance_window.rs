@@ -488,7 +488,7 @@ pub fn show(parent: &ApplicationWindow, state: AppState) {
                         mp.popdown();
                         let desktop = glib::user_special_dir(glib::UserDirectory::Desktop)
                             .unwrap_or_else(|| glib::home_dir().join("Desktop"));
-                        let result = std::env::current_exe()
+                        let result = crate::assets::launcher_executable()
                             .and_then(|exe| write_instance_shortcut(&desktop, &exe, &id, &name));
                         let (style, message) = match result {
                             Ok(path) => (

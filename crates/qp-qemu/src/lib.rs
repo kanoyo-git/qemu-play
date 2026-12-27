@@ -193,7 +193,7 @@ pub use provision::{
     ensure_userdata_project_quota, extract_bliss16_from_iso, initrd_needs_rebuild,
     patch_bliss16_init_script, provision_bliss16_gki61, resolve_a17_kernel_bzimage,
     resolve_custom_qemu_lib_dir, resolve_kernel_bzimage, resolve_qemu_binary,
-    restore_userdata_tar_zst, sha256_file,
+    resolve_qemu_firmware_dir, restore_userdata_tar_zst, sha256_file,
     verify_sha256, ArtifactSpec, InitrdPatchConfig, ProvisionProgress, ProvisionStage,
     ProvisionedAssets, BLISS16_ISO, DEFAULT_DEVICE_PROPS, GKI61_BZIMAGE, GKI61_INITRAMFS,
     HARDENED_DEVICE_PROPS, INITRD_SCHEMA_MARKER_REL, INITRD_SCHEMA_VERSION,

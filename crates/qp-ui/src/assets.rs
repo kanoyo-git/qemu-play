@@ -173,30 +173,67 @@ pub fn refresh_icon_image_colors(kind: ThemeKind) {
     });
 }
 
-pub fn icons_dir() -> PathBuf {
+fn resolve_asset_subdir(subdir: &str) -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("QEMUPLAY_ASSETS_DIR").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(env_dir).join(subdir);
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(appdir)
+            .join("usr/share/qemuplay")
+            .join(subdir);
+        if cand.is_dir() {
+            return cand;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if let Some(parent) = exe_dir.parent() {
+                let cand = parent.join("share/qemuplay").join(subdir);
+                if cand.is_dir() {
+                    return cand;
+                }
+            }
+            let cand = exe_dir.join("assets").join(subdir);
+            if cand.is_dir() {
+                return cand;
+            }
+        }
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_icons = manifest_dir.join("../../assets/icons");
-    if workspace_icons.is_dir() {
-        return workspace_icons;
+    let workspace = manifest_dir.join("../../assets").join(subdir);
+    if workspace.is_dir() {
+        return workspace;
     }
-    let cwd_icons = PathBuf::from("assets/icons");
-    if cwd_icons.is_dir() {
-        return cwd_icons;
+    let cwd = PathBuf::from("assets").join(subdir);
+    if cwd.is_dir() {
+        return cwd;
     }
-    PathBuf::from("/usr/share/qemuplay/icons")
+    PathBuf::from("/usr/share/qemuplay").join(subdir)
+}
+
+pub fn icons_dir() -> PathBuf {
+    resolve_asset_subdir("icons")
 }
 
 pub fn themes_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_themes = manifest_dir.join("../../assets/themes");
-    if workspace_themes.is_dir() {
-        return workspace_themes;
+    resolve_asset_subdir("themes")
+}
+
+/// Returns the user-facing launcher executable path (preferring `$APPIMAGE` when running inside
+/// an AppImage mount, so relaunches and `.desktop` shortcuts survive AppImage unmount).
+pub fn launcher_executable() -> std::io::Result<PathBuf> {
+    for key in ["APPIMAGE", "QEMUPLAY_LAUNCHER_EXE"] {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
     }
-    let cwd_themes = PathBuf::from("assets/themes");
-    if cwd_themes.is_dir() {
-        return cwd_themes;
-    }
-    PathBuf::from("/usr/share/qemuplay/themes")
+    std::env::current_exe()
 }
 
 pub fn install_hicolor_app_icon() {

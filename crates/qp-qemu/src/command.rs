@@ -10,7 +10,9 @@ use qp_core::models::{GpuInfo, NativeBridgeMode, RendererMode};
 use qp_core::paths::AppPaths;
 
 use crate::gpu::vendor_env_vars_for_mode;
-use crate::provision::{resolve_custom_qemu_lib_dir, resolve_qemu_binary};
+use crate::provision::{
+    resolve_custom_qemu_lib_dir, resolve_qemu_binary, resolve_qemu_firmware_dir,
+};
 use crate::{QemuError, QemuResult};
 
 const DEFAULT_SMBIOS_MANUFACTURER: &str = "Google";
@@ -456,8 +458,10 @@ pub fn build_qemu_command(spec: &VmLaunchSpec) -> QemuResult<QemuCommandSpec> {
             ],
         ),
     };
-    if is_custom_qemu && std::path::Path::new("/usr/share/qemu/bios-256k.bin").is_file() {
-        args.extend(["-L".to_string(), "/usr/share/qemu".to_string()]);
+    if is_custom_qemu {
+        if let Some(fw_dir) = resolve_qemu_firmware_dir() {
+            args.extend(["-L".to_string(), fw_dir.display().to_string()]);
+        }
     }
     if let Some(ref lib_dir) = custom_lib_dir {
         let prefix = lib_dir.display().to_string();

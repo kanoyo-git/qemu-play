@@ -3536,7 +3536,7 @@ impl PlayerWindow {
 }
 
 fn spawn_relaunch_process(instance_id: &InstanceId, auto_start: bool) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = crate::assets::launcher_executable() else {
         tracing::error!("failed to locate current executable for relaunch");
         return;
     };

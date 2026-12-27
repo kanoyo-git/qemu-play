@@ -209,22 +209,89 @@ pub fn resolve_a17_kernel_bzimage(paths: &AppPaths) -> PathBuf {
     }
 }
 
+fn bundled_rel_paths(rels: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let root = PathBuf::from(appdir).join("usr");
+        for rel in rels {
+            out.push(root.join(rel));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if let Some(parent) = exe_dir.parent() {
+                for rel in rels {
+                    out.push(parent.join(rel));
+                }
+            }
+            for rel in rels {
+                if let Some(fname) = Path::new(rel).file_name() {
+                    out.push(exe_dir.join(fname));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Returns the custom patched `qemuplay-qemu` binary when present (`true`), otherwise falls back
 /// to stock `qemu-system-x86_64` on `PATH` (`false`).
 pub fn resolve_qemu_binary(paths: &AppPaths) -> (PathBuf, bool) {
+    if let Some(env_bin) = std::env::var_os("QEMUPLAY_QEMU_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return (p, true);
+        }
+    }
     let custom = paths.cache_dir.join(QEMUPLAY_QEMU_REL);
     if custom.is_file() {
-        (custom, true)
-    } else {
-        (PathBuf::from("qemu-system-x86_64"), false)
+        return (custom, true);
     }
+    for cand in bundled_rel_paths(&[
+        "libexec/qemuplay/qemuplay-qemu",
+        "lib/qemuplay/qemuplay-qemu",
+        "bin/qemuplay-qemu",
+    ]) {
+        if cand.is_file() {
+            return (cand, true);
+        }
+    }
+    (PathBuf::from("qemu-system-x86_64"), false)
 }
 
 /// Returns the custom patched `virglrenderer` library directory when present.
 pub fn resolve_custom_qemu_lib_dir(paths: &AppPaths) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("QEMUPLAY_QEMU_LIB_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.join("libvirglrenderer.so.1").is_file() {
+            return Some(p);
+        }
+    }
     let lib_dir = paths.cache_dir.join(QEMUPLAY_LIB_REL);
     if lib_dir.join("libvirglrenderer.so.1").is_file() {
-        Some(lib_dir)
+        return Some(lib_dir);
+    }
+    bundled_rel_paths(&["lib/qemuplay", "lib"])
+        .into_iter()
+        .find(|cand| cand.join("libvirglrenderer.so.1").is_file())
+}
+
+/// Returns the QEMU firmware/BIOS data directory containing `bios-256k.bin` when available.
+pub fn resolve_qemu_firmware_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("QEMUPLAY_QEMU_DATA_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        if p.join("bios-256k.bin").is_file() {
+            return Some(p);
+        }
+    }
+    for cand in bundled_rel_paths(&["share/qemuplay/qemu", "share/qemu"]) {
+        if cand.join("bios-256k.bin").is_file() {
+            return Some(cand);
+        }
+    }
+    let sys = PathBuf::from("/usr/share/qemu");
+    if sys.join("bios-256k.bin").is_file() {
+        Some(sys)
     } else {
         None
     }
@@ -4146,7 +4213,22 @@ fn collect_relative_paths(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Qe
 }
 
 fn require_tool(name: &'static str) -> QemuResult<PathBuf> {
-    which::which(name).map_err(|_| QemuError::MissingHostTool { tool: name })
+    if let Ok(found) = which::which(name) {
+        return Ok(found);
+    }
+    for cand in bundled_rel_paths(&["bin", "libexec/qemuplay"]) {
+        let p = cand.join(name);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    for sbin in ["/usr/sbin", "/sbin"] {
+        let p = Path::new(sbin).join(name);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err(QemuError::MissingHostTool { tool: name })
 }
 
 fn run_checked(cmd: &mut Command, program: &str) -> QemuResult<()> {
